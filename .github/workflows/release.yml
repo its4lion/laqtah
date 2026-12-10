@@ -88,7 +88,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config rpm python3 \
+            build-essential pkg-config rpm python3 ffmpeg \
             libasound2-dev libdbus-1-dev libfontconfig1-dev libfreetype6-dev \
             libudev-dev libwayland-dev libxkbcommon-dev \
             libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
