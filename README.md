@@ -61,15 +61,11 @@ laqtah/
 │   ├── laqtah-controller/   controller, tray/notifications, diagnostics, selftest
 │   ├── laqtah-cli/          the laqtah binary and integration tests
 │   └── laqtah-ui/           the Rune interface (library)
-├── attic/                   archived GPUI Kit UI (reference only, not built)
 ├── packaging/               Linux release tarball, install assets and the Windows installer
-├── docs/                    requirements, architecture, delivery and validation
-└── .agents/skills/          project-local agent skills
+└── docs/                    requirements, architecture, delivery and validation
 ```
 
-Dependencies point downward; no lower crate imports the controller, CLI or UI. `attic/` is not
-a workspace member: it holds the previous `main.rs` and `ui/` modules so the Rune rewrite can
-reuse their behavior and tests as reference. It is never compiled.
+Dependencies point downward; no lower crate imports the controller, CLI or UI.
 
 ## How it fits together
 
@@ -147,14 +143,6 @@ explicitly. The fixture stores its recordings in a temporary private directory.
 LAQTAH_TEST_CAPTURE_TARGET=HDMI-A-1 cargo test -p laqtah-cli --test app \
   the_gsr_selftest_saves_repeated_video_only_replays -- --ignored
 ```
-
-
-## Archived UI (`attic/`)
-
-`attic/` is the old GPUI Kit interface, archived when Rune replaced it. It contains the former
-window, sidebar, library/editor/settings views, viewer and waveform code. It is reference
-material only: not a crate, not in `Cargo.toml`, not compiled, and not used by the build. Keep
-it until the Rune UI has equivalent behavior, then delete it.
 
 ## Documentation
 

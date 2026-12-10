@@ -27,6 +27,12 @@ node_modules
 .idea/
 .vscode/
 
+# Local agent skills and lock files, never committed
+/.agents/
+/skills/
+/skills-lock.json
+/skill.json
+
 # Secrets
 .env
 .env.*

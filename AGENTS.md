@@ -6,9 +6,6 @@
   focused crates under `crates/`; there is no root `src/` and no `laqtah-core`. Do not
   reintroduce either.
 - Use Cargo. There is no website, Tauri, webview or TypeScript frontend.
-- `attic/` is the archived GPUI Kit interface from before the Rune rewrite. It is not a
-  workspace member, is not compiled or tested, and must not be imported or revived. Delete it
-  only when the Rune UI no longer needs it as a behavior reference.
 
 ## Crate layering
 

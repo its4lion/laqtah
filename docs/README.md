@@ -18,8 +18,11 @@ The application is **Rust with Rune** and uses Cargo. The root `Cargo.toml` is a
 focused crates under `crates/`. No website, JavaScript/TypeScript frontend or monorepo of
 unrelated applications.
 
-These seven approved skills are installed project-locally in `.agents/skills/`, which OpenCode
-discovers. Their sources and content hashes are recorded in [skills-lock.json](../skills-lock.json).
+Skills are local developer tooling, not application source. Install them project-locally where
+OpenCode discovers them; `.agents/`, `skills/`, `skill.json` and `skills-lock.json` are ignored
+by Git and are never committed.
+
+These approved skills are guidance for this project:
 
 | Skill | Source |
 | --- | --- |
