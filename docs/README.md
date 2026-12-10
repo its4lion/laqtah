@@ -57,12 +57,20 @@ packaging/linux/verify-package.sh target/packaging/linux/laqtah-0.1.0-linux-x86_
 Output goes to `target/packaging/linux/`. `SKIP_BUILD=1` reuses the existing release binary,
 `VERSION` overrides the package version and `SOURCE_DATE_EPOCH` controls archive timestamps.
 
-Tag pushes matching `v*` run `.github/workflows/release.yml`. The workflow separates build,
-verification, signing and publishing: build jobs have no secrets, verification inspects every
-artifact, signing reads the `release` environment, and only the publish job can write to the
-repository. A manual dispatch builds first and creates the tag during publish. The Windows job
-is a source-check scaffold only; it stages nothing unless the pinned FFmpeg sidecars are
-supplied, and it is not Windows runtime validation.
+Pull requests run `.github/workflows/compile.yml`: format and clippy on Linux and Windows, with
+no build or test step. Full suites are reusable workflows in `check-linux.yml` and
+`check-windows.yml`; release candidates run them for `check` and `stable`.
+
+`.github/workflows/release.yml` is manual (`check`, `dev`, `stable`) and also builds the dev
+channel on pushes to `main` (docs-only pushes are skipped). Linux packages are built on Ubuntu
+22.04 (glibc 2.35) and checked against a glibc 2.36 ceiling. Verification checks the build digest,
+every sidecar, the manifest, the glibc floor and installs the deb/rpm in Debian 12/Fedora
+containers. Signing runs in the `release` environment and is mandatory for stable. Build jobs
+have no secrets; only publish can write, and it creates the tag after verification. The Windows
+workflow is a source check only; no Windows runtime support is claimed.
+
+CLI checks in CI run `cargo clippy --workspace --all-targets --locked -- -D warnings`. Local
+release builds use `scripts/set-version.sh` to stamp one version across the workspace.
 
 User-facing changes belong in [CHANGELOG.md](../CHANGELOG.md). Stable builds show their own
 version's section in **What's New**; dev builds show `Unreleased`. See

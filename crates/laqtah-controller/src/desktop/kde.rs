@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn the_save_key_round_trips_through_qt_key_sequences() {
         let keys = parse_keys("CTRL+SHIFT+F8").unwrap();
-        assert_eq!(keys, vec![CTRL | SHIFT | F1 + 7]);
+        assert_eq!(keys, vec![CTRL | SHIFT | (F1 + 7)]);
         assert_eq!(format_keys(&keys), "Ctrl+Shift+F8");
     }
 

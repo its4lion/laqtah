@@ -74,7 +74,7 @@ Priority: optional
 Architecture: $deb_arch
 Maintainer: $maintainer
 Installed-Size: $installed_kb
-Depends: ffmpeg
+Depends: ffmpeg, libasound2
 Recommends: gpu-screen-recorder
 Homepage: https://github.com/its4lion/laqtah
 Description: Local-first game clipper

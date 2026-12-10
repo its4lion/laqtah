@@ -1,0 +1,45 @@
+name: Check Windows
+
+# Full Windows source suite for a release candidate. This only builds and tests the source; it
+# does not run the packaged application and claims no Windows runtime support.
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: The commit to test
+        required: true
+        type: string
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: Windows x64 source
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - name: Install ffmpeg for the media tests
+        run: choco install ffmpeg -y --no-progress
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Build workspace
+        run: cargo build --workspace --locked
+      - name: Library tests
+        run: cargo test --workspace --lib --locked
+      - name: Compile integration tests
+        run: cargo test --no-run --workspace --locked
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings

@@ -361,12 +361,11 @@ pub fn shortcut(
             let was_active = enabled.swap(2, Ordering::SeqCst) == 1;
             if let Err(error) = result {
                 let message = format!("Global shortcut unavailable: {error:#}");
-                if was_active {
-                    if let Ok(mut s) = status.lock() {
+                if was_active
+                    && let Ok(mut s) = status.lock() {
                         s.shortcut_error = Some(message.clone());
                         s.shortcut = None;
                     }
-                }
                 let _ = tx.send(Err(message));
             }
         })

@@ -6,6 +6,7 @@ License:        MIT
 URL:            https://github.com/its4lion/laqtah
 Source0:        laqtah-%{laqtah_version}-linux-%{_arch}.tar.gz
 Requires:       ffmpeg
+Requires:       alsa-lib
 Recommends:     gpu-screen-recorder
 BuildArch:      %{_arch}
 

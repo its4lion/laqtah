@@ -1,298 +1,310 @@
 name: Release
 
-# Build jobs run repository code without secrets. Verification, signing and publishing are
-# separate jobs: only `publish` may write to the repository, and it treats the downloaded
-# artifacts as data. A manual dispatch builds first and creates the tag only during publish.
+# Builds, verifies, signs and publishes Laqtah from one commit.
+#
+# - compile.yml is the pull-request gate (format + clippy).
+# - check-linux.yml and check-windows.yml are the full suites; release runs them for check and
+#   stable candidates, not for every dev build.
+# - build-linux.yml runs repository code on Ubuntu 22.04 (glibc 2.35) with no secrets and uploads
+#   unsigned artifacts with a SHA-256 digest.
+# - verify, sign and publish download those artifacts and treat them as data. Only publish may
+#   write to the repository. A stable release fails if no signing key is configured.
+# - Tags are created during publish, after verification, never by a tag push.
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
-      version:
-        description: "Version without the leading v (for example 0.2.0 or 0.2.0-dev.1)"
-        required: true
       channel:
-        description: "Update channel"
+        description: "check builds and verifies without publishing; dev publishes a prerelease; stable publishes a release"
         type: choice
-        options:
-          - stable
-          - dev
-        default: stable
+        options: [check, dev, stable]
+        default: check
+      version:
+        description: "Optional version override; empty derives it from the workspace or run number"
+        required: false
+        type: string
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'dev' }}
+  # Releases never cancel each other. A running release finishes; a newer pending release waits.
+  cancel-in-progress: false
+
 jobs:
   plan:
     name: Plan release
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.plan.outputs.version }}
       channel: ${{ steps.plan.outputs.channel }}
       tag: ${{ steps.plan.outputs.tag }}
       prerelease: ${{ steps.plan.outputs.prerelease }}
+      publish: ${{ steps.plan.outputs.publish }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Decide version, channel and tag
         id: plan
         env:
-          INPUT_VERSION: ${{ inputs.version }}
           INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          base="$(python3 - <<'PY'
+          import re, pathlib
+          text = pathlib.Path("crates/laqtah-cli/Cargo.toml").read_text()
+          match = re.search(r'(?ms)^\[package\]\s*$.*?^version\s*=\s*"([^"]+)"', text)
+          if not match:
+              raise SystemExit("laqtah-cli has no package version")
+          print(match.group(1))
+          PY
+          )"
           if [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            tag="$GITHUB_REF_NAME"
-            version="${tag#v}"
-            case "$version" in
-              *-dev.*) channel=dev ;;
-              *) channel=stable ;;
-            esac
+            channel=dev
+            version="${base}-dev.${GITHUB_RUN_NUMBER}"
           else
-            version="$INPUT_VERSION"
             channel="$INPUT_CHANNEL"
-            tag="v$version"
+            version="$INPUT_VERSION"
+            if [ -z "$version" ]; then
+              case "$channel" in
+                check) version="${base}-check.${GITHUB_RUN_NUMBER}" ;;
+                dev) version="${base}-dev.${GITHUB_RUN_NUMBER}" ;;
+                stable) version="$base" ;;
+              esac
+            fi
           fi
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid version: $version" >&2
             exit 1
           fi
           case "$channel" in
-            stable|dev) ;;
+            check|dev|stable) ;;
             *) echo "Invalid channel: $channel" >&2; exit 1 ;;
           esac
           if [ "$channel" = "stable" ] && [[ "$version" == *-* ]]; then
             echo "A stable release cannot use a prerelease version: $version" >&2
             exit 1
           fi
-          if [ "$channel" = "dev" ] && [[ "$version" != *-* ]]; then
-            echo "A dev release needs a prerelease version, for example $version-dev.1" >&2
+          if [ "$channel" != "stable" ] && [[ "$version" != *-* ]]; then
+            echo "A $channel release needs a prerelease version: $version" >&2
             exit 1
           fi
           {
             echo "version=$version"
             echo "channel=$channel"
-            echo "tag=$tag"
-            echo "prerelease=$([ "$channel" = "dev" ] && echo true || echo false)"
+            echo "tag=v$version"
+            echo "prerelease=$([ "$channel" = "stable" ] && echo false || echo true)"
+            echo "publish=$([ "$channel" = "check" ] && echo false || echo true)"
           } >> "$GITHUB_OUTPUT"
 
-  linux:
-    name: Linux build, tests and packages
+  check-linux:
+    name: Full Linux checks
     needs: plan
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
+    if: needs.plan.outputs.channel != 'dev'
+    uses: ./.github/workflows/check-linux.yml
+    with:
+      sha: ${{ github.sha }}
 
-      - name: Install native build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config rpm python3 ffmpeg \
-            libasound2-dev libdbus-1-dev libfontconfig1-dev libfreetype6-dev \
-            libudev-dev libwayland-dev libxkbcommon-dev \
-            libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
-            libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev libssl-dev
+  check-windows:
+    name: Full Windows source checks
+    needs: plan
+    if: needs.plan.outputs.channel != 'dev'
+    uses: ./.github/workflows/check-windows.yml
+    with:
+      sha: ${{ github.sha }}
 
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Format
-        run: cargo fmt --all --check
-
-      - name: Build workspace
-        run: cargo build --workspace --locked
-
-      - name: Library tests
-        run: cargo test --workspace --lib --locked
-
-      - name: Interface tests
-        run: cargo test -p laqtah-ui --locked
-
-      - name: Compile integration tests
-        run: cargo test --no-run --workspace --locked
-
-      - name: Build release tarball and Debian package
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
-          CHANNEL: ${{ needs.plan.outputs.channel }}
-          TAG: ${{ needs.plan.outputs.tag }}
-        run: |
-          set -euo pipefail
-          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          cargo build --release --locked -p laqtah-cli
-          packaging/linux/build-package.sh
-          SKIP_BUILD=1 packaging/linux/build-deb.sh
-          SKIP_BUILD=1 packaging/linux/build-rpm.sh
-          arch="$(uname -m)"
-          case "$arch" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; esac
-          export RELEASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/laqtah-${VERSION}-linux-${arch}.tar.gz"
-          packaging/linux/build-manifest.sh
-
-      - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: laqtah-linux
-          path: |
-            target/packaging/linux/*.tar.gz
-            target/packaging/linux/*.deb
-            target/packaging/linux/*.rpm
-            target/packaging/linux/*.sha256
-            target/packaging/linux/laqtah-*-*.json
-          if-no-files-found: error
+  build:
+    name: Build Linux packages
+    needs: plan
+    uses: ./.github/workflows/build-linux.yml
+    with:
+      sha: ${{ github.sha }}
+      version: ${{ needs.plan.outputs.version }}
+      # The manifest document only has stable and dev channels; a check build is not published.
+      channel: ${{ needs.plan.outputs.channel == 'stable' && 'stable' || 'dev' }}
+      artifact-prefix: release
+      retention-days: 14
 
   verify:
     name: Verify artifacts
-    needs: [plan, linux]
+    needs: [plan, build]
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install verification tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dpkg-dev rpm python3
-
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          name: laqtah-linux
-          path: artifacts/laqtah-linux
-
-      - name: Check every sidecar checksum
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-linux-x86_64
+          path: artifacts/release-linux-x86_64
+      - name: Check the build digest and every sidecar
+        env:
+          EXPECTED: ${{ needs.build.outputs.digest }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          for file in artifacts/laqtah-linux/*.sha256; do
+          tarball="artifacts/release-linux-x86_64/laqtah-${VERSION}-linux-x86_64.tar.gz"
+          actual="$(sha256sum "$tarball" | cut -d' ' -f1)"
+          test "$actual" = "$EXPECTED"
+          for file in artifacts/release-linux-x86_64/*.sha256; do
             (cd "$(dirname "$file")" && sha256sum -c "$(basename "$file")")
           done
-
-      - name: Verify packages and shell syntax
-        run: |
-          set -euo pipefail
-          packaging/linux/verify-package.sh artifacts/laqtah-linux/*.tar.gz
-          packaging/linux/verify-package.sh artifacts/laqtah-linux/*.deb
-          packaging/linux/verify-package.sh artifacts/laqtah-linux/*.rpm
-          bash -n packaging/linux/*.sh
-          bash -n packaging/aur/PKGBUILD
-
-      - name: Check the manifest matches the artifact
+          packaging/linux/verify-package.sh "$tarball"
+          packaging/linux/verify-package.sh artifacts/release-linux-x86_64/*.deb
+          packaging/linux/verify-package.sh artifacts/release-linux-x86_64/*.rpm
+      - name: Check the glibc floor and binary version
         env:
           VERSION: ${{ needs.plan.outputs.version }}
-          CHANNEL: ${{ needs.plan.outputs.channel }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/unpack"
+          tar -xzf artifacts/release-linux-x86_64/laqtah-${VERSION}-linux-x86_64.tar.gz \
+            -C "$RUNNER_TEMP/unpack"
+          binary="$(find "$RUNNER_TEMP/unpack" -name laqtah -type f -print -quit)"
+          packaging/linux/check-glibc-floor.sh "$binary" 2.36
+          "$binary" --version
+      - name: Check the manifest
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          CHANNEL: ${{ needs.plan.outputs.channel == 'stable' && 'stable' || 'dev' }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, pathlib, sys
-          root = pathlib.Path("artifacts/laqtah-linux")
+          import hashlib, json, os, pathlib
+          root = pathlib.Path("artifacts/release-linux-x86_64")
           manifest = next(root.glob("laqtah-*-*.json"))
-          data = json.loads(manifest.read_text())
           tarball = next(root.glob("laqtah-*-linux-*.tar.gz"))
-          digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
-          import os
+          data = json.loads(manifest.read_text())
           assert data["version"] == os.environ["VERSION"], data
           assert data["channel"] == os.environ["CHANNEL"], data
-          assert data["sha256"] == digest, data
+          assert data["sha256"] == hashlib.sha256(tarball.read_bytes()).hexdigest(), data
           assert data["url"].startswith("https://"), data
           assert data["notes"].strip(), data
           PY
+      - name: Install the Debian package
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/artifacts/release-linux-x86_64:/dist:ro" debian:12 sh -euc '
+            apt-get update -qq
+            apt-get install -y -qq /dist/*.deb >/dev/null
+            laqtah --version
+          '
+      - name: Install the RPM
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/artifacts/release-linux-x86_64:/dist:ro" fedora:42 sh -euc '
+            dnf install -y -q alsa-lib >/dev/null
+            rpm -i --nodeps /dist/*.rpm
+            laqtah --version
+          '
 
   sign:
     name: Sign checksums
-    needs: [plan, verify]
+    needs: [plan, build, verify]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     environment: release
-    permissions:
-      contents: read
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: laqtah-linux
-          path: artifacts/laqtah-linux
-
+          name: release-linux-x86_64
+          path: artifacts/release-linux-x86_64
       - name: Verify before signing
+        env:
+          EXPECTED: ${{ needs.build.outputs.digest }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          for file in artifacts/laqtah-linux/*.sha256; do
+          tarball="artifacts/release-linux-x86_64/laqtah-${VERSION}-linux-x86_64.tar.gz"
+          test "$(sha256sum "$tarball" | cut -d' ' -f1)" = "$EXPECTED"
+          for file in artifacts/release-linux-x86_64/*.sha256; do
             (cd "$(dirname "$file")" && sha256sum -c "$(basename "$file")")
           done
-
-      - name: Sign checksums when a key is configured
+      - name: Sign checksums
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
         run: |
           set -euo pipefail
           if [ -z "$MINISIGN_SECRET_KEY" ]; then
-            echo "No MINISIGN_SECRET_KEY is configured; publishing unsigned checksums." >> "$GITHUB_STEP_SUMMARY"
+            if [ "$CHANNEL" = "stable" ]; then
+              echo "::error::A stable release needs MINISIGN_SECRET_KEY in the release environment."
+              exit 1
+            fi
+            echo "No MINISIGN_SECRET_KEY is configured; this non-stable build is unsigned." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends minisign
           printf '%s' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
           chmod 600 "$RUNNER_TEMP/minisign.key"
-          for file in artifacts/laqtah-linux/*.sha256 artifacts/laqtah-linux/*.json; do
+          for file in artifacts/release-linux-x86_64/*.sha256 artifacts/release-linux-x86_64/*.json; do
             minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$file" -x "$file.minisig"
           done
           rm -f "$RUNNER_TEMP/minisign.key"
-
       - name: Upload signatures
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: laqtah-signatures
-          path: artifacts/laqtah-linux/*.minisig
+          name: release-signatures
+          path: artifacts/release-linux-x86_64/*.minisig
           if-no-files-found: ignore
 
   publish:
     name: Publish verified release
-    needs: [plan, verify, sign]
-    if: >-
-      always() &&
-      needs.plan.result == 'success' &&
-      needs.verify.result == 'success' &&
-      (needs.sign.result == 'success' || needs.sign.result == 'skipped')
+    needs: [plan, build, verify, sign]
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     environment: release
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
-
       - name: Verify the downloaded data again
+        env:
+          EXPECTED: ${{ needs.build.outputs.digest }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          for file in artifacts/laqtah-linux/*.sha256; do
+          tarball="artifacts/release-linux-x86_64/laqtah-${VERSION}-linux-x86_64.tar.gz"
+          test "$(sha256sum "$tarball" | cut -d' ' -f1)" = "$EXPECTED"
+          for file in artifacts/release-linux-x86_64/*.sha256; do
             (cd "$(dirname "$file")" && sha256sum -c "$(basename "$file")")
           done
-
       - name: Prepare release notes from the verified manifest
-        env:
-          TAG: ${{ needs.plan.outputs.tag }}
-          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
         run: |
           python3 - <<'PY'
           import json, os, pathlib
-          manifest = next(pathlib.Path("artifacts/laqtah-linux").glob("laqtah-*-*.json"))
+          manifest = next(pathlib.Path("artifacts/release-linux-x86_64").glob("laqtah-*-*.json"))
           notes = json.loads(manifest.read_text())["notes"].strip() + "\n"
           pathlib.Path(os.environ["RUNNER_TEMP"], "notes.md").write_text(notes, encoding="utf-8")
           PY
-          echo "RELEASE_NOTES=$RUNNER_TEMP/notes.md" >> "$GITHUB_ENV"
-
       - name: Create the release and upload assets
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
           PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+          RELEASE_NOTES: ${{ runner.temp }}/notes.md
         run: |
           set -euo pipefail
           shopt -s nullglob
-          assets=(artifacts/laqtah-linux/*.tar.gz artifacts/laqtah-linux/*.deb artifacts/laqtah-linux/*.rpm artifacts/laqtah-linux/*.sha256 artifacts/laqtah-linux/*.json artifacts/laqtah-signatures/*.minisig)
+          assets=(artifacts/release-linux-x86_64/*.tar.gz artifacts/release-linux-x86_64/*.deb artifacts/release-linux-x86_64/*.rpm artifacts/release-linux-x86_64/*.sha256 artifacts/release-linux-x86_64/*.json artifacts/release-signatures/*.minisig)
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             args=(--title "Laqtah $TAG" --notes-file "$RELEASE_NOTES")
             if [ "$PRERELEASE" = "true" ]; then
               args+=(--prerelease)
             fi
-            # A manual dispatch creates the tag here, after every artifact passed verification.
+            # Tags are created here, after every artifact passed verification.
             if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
               args+=(--target "$GITHUB_SHA")
             fi
@@ -301,45 +313,3 @@ jobs:
           if [ "${#assets[@]}" -gt 0 ]; then
             gh release upload "$TAG" "${assets[@]}" --clobber
           fi
-
-  windows:
-    # Scaffold only. This job type-checks and tests the Windows source; it never runs a
-    # packaged application, so it is not runtime validation and claims no Windows support.
-    name: Windows source check (not runtime validated)
-    runs-on: windows-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install ffmpeg for the media tests
-        run: choco install ffmpeg -y --no-progress
-
-      - name: Format
-        run: cargo fmt --all --check
-
-      - name: Build workspace
-        run: cargo build --workspace --locked
-
-      - name: Library tests
-        run: cargo test --workspace --lib --locked
-
-      - name: Stage package when the pinned FFmpeg sidecars are present
-        shell: pwsh
-        run: |
-          $ffmpeg = Join-Path "third_party\ffmpeg" "ffmpeg.exe"
-          $ffprobe = Join-Path "third_party\ffmpeg" "ffprobe.exe"
-          if ((Test-Path $ffmpeg) -and (Test-Path $ffprobe)) {
-            pwsh -File packaging\windows\package.ps1 -FfmpegDir third_party\ffmpeg
-          } else {
-            Add-Content $env:GITHUB_STEP_SUMMARY "Windows package was not staged: the pinned ffmpeg.exe/ffprobe.exe sidecars are not present. No Windows runtime validation was performed."
-          }
-
-      - name: Upload staged Windows package when present
-        uses: actions/upload-artifact@v4
-        with:
-          name: laqtah-windows-stage
-          path: target/packaging/windows/
-          if-no-files-found: ignore

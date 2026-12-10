@@ -105,40 +105,49 @@ or applies it. `packaging/linux/build-manifest.sh` writes the single-release for
 version's section in **What's New**; a dev build shows `Unreleased`. The release workflow copies
 the same text into the update manifest, so the app and the feed agree.
 
-- `stable` — tags such as `v0.2.0`; plain `MAJOR.MINOR.PATCH` versions.
-- `dev` — tags or dispatches such as `v0.3.0-dev.1`; prerelease versions.
+- `stable` — releases such as `v0.2.0`; plain `MAJOR.MINOR.PATCH` versions.
+- `dev` — builds such as `v0.3.0-dev.1`; prerelease versions.
 
-The manual dispatch path builds first and creates the tag only during publish. A tag push has
-already created its tag; the workflow still verifies every artifact before publishing.
+Every tag is created during publish, after verification. There is no tag-push release path.
 
-## Tag releases
+## Release workflow
 
-`.github/workflows/release.yml` separates the release into jobs:
+`.github/workflows/release.yml` is manual (`check`, `dev`, `stable`) and builds the dev channel
+on pushes to `main`. Pull requests run only `.github/workflows/compile.yml` (format + clippy);
+the full suites are reusable workflows called for `check` and `stable` release candidates.
 
-1. **plan** — derives version, channel and tag from the tag or dispatch input.
-2. **linux** — format, build, library/UI tests, integration-test compilation, tarball, deb, RPM
-   and manifest. This job has no secrets and read-only repository access.
-3. **verify** — downloads the artifacts, checks every sidecar, inspects each package and checks
-   that the manifest version/channel/checksum match the tarball.
-4. **sign** — runs in the `release` environment, verifies again and signs the checksums with
-   `MINISIGN_SECRET_KEY` when that secret is configured (an unencrypted minisign secret key).
-   Without a key it publishes unsigned checksums and says so in the job summary.
-5. **publish** — the only job with `contents: write`. It downloads verified artifacts, checks
-   the sidecars again, writes the release notes from the manifest and uploads the assets.
+1. **plan** — derives the version, channel and tag. `check` and `dev` get a prerelease version;
+   `stable` uses the workspace version.
+2. **check-linux / check-windows** — full Linux unit/UI tests, integration-test compilation,
+   clippy and the reusable Windows source check. They run for `check` and `stable`, not `dev`.
+3. **build** — `build-linux.yml` runs on Ubuntu 22.04 (glibc 2.35), stamps the version with
+   `scripts/set-version.sh`, builds the release binary, checks the glibc 2.36 ceiling, and writes
+   the tarball, deb, RPM and manifest. No secrets, read-only repository access, unsigned output.
+4. **verify** — checks the build's digest output, every sidecar, the manifest and the glibc
+   floor, then installs the deb on Debian 12 and the RPM on Fedora 42.
+5. **sign** — runs in the `release` environment and signs the checksums and manifest with
+   `MINISIGN_SECRET_KEY` (an unencrypted minisign key). A stable release fails without a key;
+   non-stable builds may be unsigned and say so in the job summary.
+6. **publish** — the only job with `contents: write`. It downloads verified artifacts, checks the
+   digest and sidecars again, writes the notes from the manifest, creates the tag during publish
+   and uploads the assets. `check` never publishes or tags.
 
-The Windows job is a source-check scaffold: it type-checks and tests the source and only stages
-a package when the pinned FFmpeg sidecars are present in `third_party/ffmpeg/`. It never runs
-the packaged application, so it is not runtime validation.
+The Windows workflow is a source check only. It builds, runs library tests, compiles integration
+tests and runs clippy; it never runs the packaged application, so it is not runtime validation.
 
-Run the same local checks before tagging:
+Run the same local checks before dispatching a release:
 
 ```sh
 cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --workspace --locked
 cargo test --workspace --lib
 cargo test -p laqtah-ui
 cargo test --no-run --workspace
 ```
+
+The Nix package is checked in `check-linux.yml` with `nix flake check --no-build` and
+`nix build .#packages.x86_64-linux.default`.
 
 ## Windows package
 

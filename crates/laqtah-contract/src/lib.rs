@@ -1405,7 +1405,7 @@ mod capture_mode_tests {
         };
         // (15000 + 320) kbps for 3600 seconds = 6,894 MB.
         assert!((settings.session_hour_megabytes() - 6894.0).abs() < 0.001);
-        assert!(CaptureSettings::SESSION_MIN_DISK_MB >= 2048.0);
+        const { assert!(CaptureSettings::SESSION_MIN_DISK_MB >= 2048.0) };
     }
 }
 

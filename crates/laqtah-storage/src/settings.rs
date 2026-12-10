@@ -589,13 +589,15 @@ mod tests {
 
     #[test]
     fn updater_settings_survive_the_round_trip_and_a_stale_window_merge() {
-        let mut stored = StoredSettings::default();
-        stored.updater = UpdaterSettings {
-            feed_url: "https://example.com/laqtah.json".into(),
-            channel: UpdateChannel::Dev,
-            enabled: true,
-            last_check_unix: Some(1_700_000_000),
-            skipped_version: Some("1.2.3".into()),
+        let stored = StoredSettings {
+            updater: UpdaterSettings {
+                feed_url: "https://example.com/laqtah.json".into(),
+                channel: UpdateChannel::Dev,
+                enabled: true,
+                last_check_unix: Some(1_700_000_000),
+                skipped_version: Some("1.2.3".into()),
+            },
+            ..StoredSettings::default()
         };
         let restored: StoredSettings =
             serde_json::from_str(&serde_json::to_string(&stored).unwrap()).unwrap();

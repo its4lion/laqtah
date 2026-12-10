@@ -314,7 +314,7 @@ fn viewer_player(t: &tok::Theme, kit: &Kit, s: &State, cx: &Cx<State>, clip: &Cl
     let footer_height = cx.layout_with("viewer-player-footer", |rect| rect[3]).unwrap_or(144.0);
     // Keep the player a clip card rather than a full-page wall: the page background shows
     // around it on tall windows, and the controls remain usable on shallow ones.
-    let picture_room = (available_height - footer_height).max(0.0).min(540.0);
+    let picture_room = (available_height - footer_height).clamp(0.0, 540.0);
     let width = (picture_room * ratio).max(400.0).min(available_width);
     let height = (width / ratio).min(picture_room);
     let position = s.viewer_scrub.unwrap_or_else(|| s.playhead());
@@ -3389,10 +3389,10 @@ fn settings_desktop(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>
             },
         ),
     ];
-    if let Some(status) = desktop {
-        if let Some(message) = &status.notification_error {
-            desktop_rows.push(settings_message(message, tok::accent(2, true)));
-        }
+    if let Some(status) = desktop
+        && let Some(message) = &status.notification_error
+    {
+        desktop_rows.push(settings_message(message, tok::accent(2, true)));
     }
 
     let save_sound = desktop.is_some_and(|status| status.save_sound);
@@ -3733,7 +3733,7 @@ fn status_copy(t: &tok::Theme, s: &State) -> StatusCopy {
     } else {
         None
     };
-    StatusCopy { title: title.into(), detail, color }
+    StatusCopy { title, detail, color }
 }
 
 fn page_header(t: &tok::Theme, title: &str, subtitle: &str, right: El) -> El {

@@ -1,0 +1,125 @@
+name: Check Linux
+
+# Full Linux suite for a release candidate: unit/UI tests, integration-test compilation,
+# clippy, a Debian-built package, package-install smoke tests and the Nix package.
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: The commit to test
+        required: true
+        type: string
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests and clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config ffmpeg \
+            libasound2-dev libdbus-1-dev libfontconfig1-dev libfreetype6-dev \
+            libudev-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcursor-dev libxi-dev libxrandr-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev libssl-dev
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Build workspace
+        run: cargo build --workspace --locked
+      - name: Library tests
+        run: cargo test --workspace --lib --locked
+      - name: Interface tests
+        run: cargo test -p laqtah-ui --locked
+      - name: Compile integration tests
+        run: cargo test --no-run --workspace --locked
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  packages:
+    name: Build packages
+    uses: ./.github/workflows/build-linux.yml
+    with:
+      sha: ${{ inputs.sha || github.sha }}
+      version: 0.1.0-check.${{ github.run_number }}
+      channel: dev
+      artifact-prefix: check-linux
+      retention-days: 7
+
+  package-smoke:
+    name: Install packages
+    needs: packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: check-linux-linux-x86_64
+          path: artifacts/check-linux
+      - name: Verify the packages
+        run: |
+          set -euo pipefail
+          packaging/linux/verify-package.sh artifacts/check-linux/*.tar.gz
+          packaging/linux/verify-package.sh artifacts/check-linux/*.deb
+          packaging/linux/verify-package.sh artifacts/check-linux/*.rpm
+      - name: Install the Debian package on Debian 12
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/artifacts/check-linux:/dist:ro" debian:12 sh -euc '
+            apt-get update -qq
+            apt-get install -y -qq /dist/*.deb >/dev/null
+            laqtah --version
+          '
+      - name: Install the RPM on Fedora 42
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/artifacts/check-linux:/dist:ro" fedora:42 sh -euc '
+            dnf install -y -q alsa-lib >/dev/null
+            rpm -i --nodeps /dist/*.rpm
+            laqtah --version
+          '
+
+  nix:
+    name: Nix package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31
+      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-gha-cache: enabled
+          use-flakehub: disabled
+          diagnostic-endpoint: ""
+      - name: Check the flake
+        run: nix flake check --no-build
+      - name: Build the package
+        run: nix build --no-link --print-build-logs .#packages.x86_64-linux.default

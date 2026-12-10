@@ -139,12 +139,11 @@ fn run_selftest(arguments: &Arguments) -> anyhow::Result<()> {
     let mut config = laqtah_storage::config::CaptureConfig::default();
     if let Some(target) = arguments.value("target") {
         config.capture_target = target.to_string();
-    } else if let Ok(targets) = laqtah_capabilities::capture_targets() {
-        if let Some(monitor) =
+    } else if let Ok(targets) = laqtah_capabilities::capture_targets()
+        && let Some(monitor) =
             targets.iter().find(|target| target.kind == laqtah_contract::CaptureTargetKind::Monitor)
-        {
-            config.capture_target = monitor.id.clone();
-        }
+    {
+        config.capture_target = monitor.id.clone();
     }
     config.audio_sources = arguments.values("audio").iter().map(|s| s.to_string()).collect();
     if let Some(seconds) = arguments.value("replay-seconds") {

@@ -76,8 +76,8 @@ impl Fixture {
             .unwrap()
             .path
             .into();
-        let mut capture = CaptureSettings::default();
-        capture.target_id = "fixture-monitor".into();
+        let capture =
+            CaptureSettings { target_id: "fixture-monitor".into(), ..CaptureSettings::default() };
         let settings = StoredSettings::from_capture(&capture);
         storage::write_json(&root.join("config/settings.json"), &settings).unwrap();
         storage::write_json(&root.join("config/resume.json"), &false).unwrap();

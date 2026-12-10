@@ -113,11 +113,13 @@ fn verify_capture_layout(distinct: &[AudioSource], mixed: bool) {
     };
 
     // A small RAM buffer with six tracks stays light on the machine.
-    let mut settings = CaptureSettings::default();
-    settings.target_id = target;
-    settings.audio_source_ids = sources.clone();
-    settings.audio_mix_first = mixed;
-    settings.replay_seconds = 45;
+    let settings = CaptureSettings {
+        target_id: target,
+        audio_source_ids: sources.clone(),
+        audio_mix_first: mixed,
+        replay_seconds: 45,
+        ..CaptureSettings::default()
+    };
     let started = send(&laqtah_contract::Command::StartCapture { settings });
     assert!(matches!(started, Reply::Started { .. }), "{started:?}");
     std::thread::sleep(Duration::from_secs(4));

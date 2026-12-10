@@ -179,12 +179,12 @@ impl Feedback {
                 tokio::runtime::Runtime::new().unwrap().block_on(async move {
                     while !stop.load(Ordering::SeqCst) {
                         let result = serve(&controller, &status, &stop, &mut rx).await;
-                        if let Err(error) = result {
-                            if let Ok(mut status) = status.lock() {
-                                status.notifications = false;
-                                status.notification_error =
-                                    Some(format!("Desktop notifications unavailable: {error:#}"));
-                            }
+                        if let Err(error) = result
+                            && let Ok(mut status) = status.lock()
+                        {
+                            status.notifications = false;
+                            status.notification_error =
+                                Some(format!("Desktop notifications unavailable: {error:#}"));
                         }
                         for _ in 0..60 {
                             if stop.load(Ordering::SeqCst) {
@@ -202,10 +202,10 @@ impl Feedback {
 
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Ok(mut worker) = self.worker.lock() {
-            if let Some(worker) = worker.take() {
-                let _ = worker.join();
-            }
+        if let Ok(mut worker) = self.worker.lock()
+            && let Some(worker) = worker.take()
+        {
+            let _ = worker.join();
         }
     }
 }
@@ -228,12 +228,11 @@ impl Policy {
         if self.recent.contains_key(&key) {
             return false;
         }
-        if self.recent.len() >= 64 {
-            if let Some(oldest) =
+        if self.recent.len() >= 64
+            && let Some(oldest) =
                 self.recent.iter().min_by_key(|(_, at)| **at).map(|(key, _)| key.clone())
-            {
-                self.recent.remove(&oldest);
-            }
+        {
+            self.recent.remove(&oldest);
         }
         self.recent.insert(key, now);
         true
@@ -326,10 +325,11 @@ async fn serve(
             }
             Event::Action(None) | Event::Notice(None) => break,
             Event::Token(Some(message)) => {
-                if let Ok((id, token)) = message.body().deserialize::<(u32, String)>() {
-                    if routes.contains_key(&id) && token.len() <= 4096 {
-                        activation_tokens.insert(id, token);
-                    }
+                if let Ok((id, token)) = message.body().deserialize::<(u32, String)>()
+                    && routes.contains_key(&id)
+                    && token.len() <= 4096
+                {
+                    activation_tokens.insert(id, token);
                 }
             }
             Event::Token(None) => break,
@@ -346,10 +346,11 @@ async fn serve(
                     tray,
                 });
             }
-            if state.status == CaptureStatus::Failed && state.error != last_error {
-                if let Some(message) = &state.error {
-                    outgoing.push(Notice::Error { message: message.clone(), always: false });
-                }
+            if state.status == CaptureStatus::Failed
+                && state.error != last_error
+                && let Some(message) = &state.error
+            {
+                outgoing.push(Notice::Error { message: message.clone(), always: false });
             }
             last_error = state.error;
         }
