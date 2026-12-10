@@ -122,9 +122,9 @@ cargo run -p laqtah-cli -- selftest --target DP-2 --report /tmp/selftest.json
 ```bash
 cargo fmt --all --check
 cargo build --workspace
-cargo test --workspace --lib
-cargo test -p laqtah-ui
-cargo test --no-run --workspace
+cargo nextest run --workspace --lib --locked
+cargo nextest run -p laqtah-ui --lib --locked
+cargo nextest list --workspace --locked
 
 # headless UI render
 cargo run -p laqtah-cli -- --snap /tmp/opencode/laqtah.png --scene library
@@ -142,8 +142,8 @@ To validate a few seconds of real GSR replay capture with video only, select the
 explicitly. The fixture stores its recordings in a temporary private directory.
 
 ```bash
-LAQTAH_TEST_CAPTURE_TARGET=HDMI-A-1 cargo test -p laqtah-cli --test app \
-  the_gsr_selftest_saves_repeated_video_only_replays -- --ignored
+LAQTAH_TEST_CAPTURE_TARGET=HDMI-A-1 cargo nextest run -p laqtah-cli --test app --locked \
+  -E 'test(the_gsr_selftest_saves_repeated_video_only_replays)' --run-ignored only
 ```
 
 ## Documentation
