@@ -1,0 +1,3646 @@
+//! The Rune view: a quiet desktop shell around one live recorder.
+//!
+//! Controls are ordinary Rune elements with stable keys, so the headless runtime can press the
+//! same buttons a person does. Media surfaces, when the editor lands, are the only places that
+//! will draw custom content.
+
+use crate::preview::TIMELINE_FRAMES;
+use crate::state::{
+    Connection, GameFilter, HOVER_PREVIEW_DELAY, LibrarySort, NO_GAME_LABEL, Pending,
+    SettingsSection, State, View, bytes_label, clip_title, duration_label, relative_time,
+};
+use laqtah_contract::{
+    CaptureMode, CaptureStatus, ClipSummary, EditModel, MemoryInfo, PreparedClip, PreparedTrack,
+    Quality, RecordingChange, ReplayStorage, VideoCodec, VideoEncoder,
+};
+use laqtah_media::edits::MIN_TRIM_SECONDS;
+use rune::tok::{self, type_};
+use rune::{Color, Cursor, Cx, El, Phase, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, DescriptionList,
+    DescriptionListLayout, IconButton, IconButtonVariant, Keybind, Kit, ProgressCircle,
+    RangeSlider, Select, SelectAppearance, SelectOption, Sidebar, SidebarRow, Skeleton, Slider,
+    Switch, TextInput, Toast, ToastRegion, WindowTitlebar,
+};
+
+const DISPLAY: TextStyle = TextStyle::new(27.0, 700.0);
+const HEADING: TextStyle = TextStyle::new(19.0, 650.0);
+const SUBTITLE: TextStyle = TextStyle::new(13.5, 450.0);
+const CAPTION: TextStyle = TextStyle::new(11.5, 500.0);
+const NAV_WIDTH: f32 = 64.0;
+const MONO: TextStyle = TextStyle::new(12.0, 550.0);
+
+/// The height of the app's own title bar, where the recording controls sit.
+pub const TITLEBAR_HEIGHT: f32 = 46.0;
+
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let t = tok::theme(cx.system_dark());
+    let kit = Kit::neutral(cx.system_dark());
+    let compact = cx.window_layout_with("workspace", |rect| rect[2] < 860.0).unwrap_or(false);
+    let columns = cx
+        .window_layout_with("workspace", |rect| match rect[2] {
+            width if width >= 1300.0 => 4,
+            width if width >= 760.0 => 3,
+            _ => 2,
+        })
+        .unwrap_or(3);
+    let mut overlays = Vec::new();
+    let body = match s.view {
+        View::Library | View::Viewer => library(&t, &kit, s, columns, &mut overlays),
+        View::Editor => editor(&t, &kit, s),
+        View::Settings => settings(&t, &kit, s, &mut overlays),
+    };
+    let mut workspace = el().key("workspace").grow(1.0).min_w(0.0).h_full().child(body);
+    if s.view == View::Viewer && !s.viewer_fullscreen && s.selected().is_some() {
+        workspace = workspace.child(
+            el().key("viewer-overlay")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .child(viewer(&t, &kit, s, cx, compact)),
+        );
+    }
+    if s.recording_menu_open {
+        let panel = recording_menu(&t, &kit, s, &mut overlays);
+        overlays.insert(
+            0,
+            rune_kit::popover::anchored(
+                &kit,
+                panel,
+                "bar-recording-tab",
+                rune_kit::Placement::BottomStart,
+                0.0,
+            ),
+        );
+    }
+    let title = title_bar(&t, &kit, s, cx, &mut overlays);
+    if s.settings_saved_until.is_some() {
+        let toast = Toast::new("settings-saved-toast", "Settings saved")
+            .icon(&kit, &rune_theme_opencode::icons::CIRCLE_CHECK)
+            .build(&kit);
+        overlays.push(ToastRegion::new().toast(toast).build(&kit));
+    }
+    let main = row().grow(1.0).min_w(0.0).min_h(0.0).child(sidebar(&t, &kit, s)).child(workspace);
+    let mut root = col().w_full().h_full().fill(t.bg).child(title).child(main).children(overlays);
+    if cfg!(target_os = "linux") {
+        for handle in resize_handles(s) {
+            root = root.child(handle);
+        }
+    }
+    if s.view == View::Viewer && s.viewer_fullscreen {
+        root = root.child(fullscreen_player(&tok::theme(true), &Kit::neutral(true), s, cx));
+    }
+    root.on_layout(|s: &mut State, rect| s.window = (rect[2], rect[3]))
+}
+
+/// The window's own edges: a borderless window has no system resize grips. Edges are 6
+/// points thick; corners are 12 point squares on top of them.
+fn resize_handles(s: &State) -> Vec<El> {
+    let (width, height) = s.window;
+    if width <= 24.0 || height <= 24.0 {
+        return Vec::new();
+    }
+    const EDGE: f32 = 6.0;
+    const CORNER: f32 = 12.0;
+    const RIGHT: u8 = 1;
+    const LEFT: u8 = 2;
+    const BOTTOM: u8 = 4;
+    const TOP: u8 = 8;
+    let grip =
+        |key: &'static str, left: f32, top: f32, w: f32, h: f32, cursor: Cursor, sides: u8| {
+            el().key(key).absolute(left, top).w(w).h(h).cursor(cursor).no_window_drag().on_drag(
+                move |s: &mut State, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+                    let (width, height) = match drag.phase {
+                        rune::Phase::Down => {
+                            s.resize_base = Some(s.window);
+                            s.window
+                        }
+                        _ => s.resize_base.unwrap_or(s.window),
+                    };
+                    let mut new_width = width;
+                    let mut new_height = height;
+                    if sides & RIGHT != 0 {
+                        new_width = width + drag.dx;
+                    }
+                    if sides & LEFT != 0 {
+                        new_width = width - drag.dx;
+                    }
+                    if sides & BOTTOM != 0 {
+                        new_height = height + drag.dy;
+                    }
+                    if sides & TOP != 0 {
+                        new_height = height - drag.dy;
+                    }
+                    tx.resize_window_instant((
+                        new_width.max(MIN_WINDOW.0),
+                        new_height.max(MIN_WINDOW.1),
+                    ));
+                },
+            )
+        };
+    let column = Cursor::ResizeColumn;
+    let row_cursor = Cursor::ResizeRow;
+    vec![
+        grip("resize-left", 0.0, 0.0, EDGE, height, column, LEFT),
+        grip("resize-right", width - EDGE, 0.0, EDGE, height, column, RIGHT),
+        grip("resize-top", 0.0, 0.0, width, EDGE, row_cursor, TOP),
+        grip("resize-bottom", 0.0, height - EDGE, width, EDGE, row_cursor, BOTTOM),
+        grip("resize-top-left", 0.0, 0.0, CORNER, CORNER, column, LEFT | TOP),
+        grip("resize-top-right", width - CORNER, 0.0, CORNER, CORNER, column, RIGHT | TOP),
+        grip("resize-bottom-left", 0.0, height - CORNER, CORNER, CORNER, column, LEFT | BOTTOM),
+        grip(
+            "resize-bottom-right",
+            width - CORNER,
+            height - CORNER,
+            CORNER,
+            CORNER,
+            column,
+            RIGHT | BOTTOM,
+        ),
+    ]
+}
+
+fn fullscreen_player(t: &tok::Theme, kit: &Kit, s: &State, cx: &Cx<State>) -> El {
+    let player = col()
+        .key("fullscreen-player")
+        .role("dialog")
+        .label("Fullscreen playback")
+        .modal_tx(true, State::back_to_library)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .padding(12.0)
+        .fill(Color::BLACK);
+    if let Some(clip) = s.selected() {
+        player.child(viewer_player(t, kit, s, cx, clip))
+    } else {
+        player.child(fullscreen_button(kit, s))
+    }
+}
+
+fn fullscreen_button(kit: &Kit, s: &State) -> El {
+    use rune_theme_opencode::icons;
+    let (icon, label) = if s.viewer_fullscreen {
+        (&icons::CLOSE, "Exit fullscreen (Esc)")
+    } else {
+        (&icons::OUTLINE_EXPAND, "Fullscreen")
+    };
+    IconButton::new(icon)
+        .variant(IconButtonVariant::Ghost)
+        .help(label)
+        .disabled(s.renaming_clip)
+        .on_press_tx(State::toggle_viewer_fullscreen)
+        .build(kit)
+        .key("viewer-fullscreen")
+}
+
+/// Watches one saved clip within the Library.
+fn viewer(t: &tok::Theme, kit: &Kit, s: &State, cx: &Cx<State>, compact: bool) -> El {
+    let Some(clip) = s.selected() else { return el() };
+    let title = clip_title(clip);
+    let mut header = row().gap(8.0).center_y();
+    if s.renaming_clip {
+        header = header
+            .child(
+                TextInput::new(&s.clip_name)
+                    .width(None)
+                    .label("Clip name")
+                    .on_edit(|s: &mut State| &mut s.clip_name)
+                    .on_submit(|s: &mut State, _| s.save_clip_name())
+                    .build(kit)
+                    .key("clip-name-input")
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                Button::new("Save name")
+                    .on_press(State::save_clip_name)
+                    .build(kit)
+                    .key("save-clip-name"),
+            )
+            .child(
+                Button::new("Cancel").on_press(|s: &mut State| s.renaming_clip = false).build(kit),
+            );
+    } else {
+        header = header
+            .child(text(&title).grow(1.0).min_w(0.0).font(HEADING).color(t.text).truncate())
+            .child(
+                Button::new("Rename")
+                    .disabled(s.connection != Connection::Ready)
+                    .on_press_tx(State::begin_clip_rename)
+                    .build(kit)
+                    .key("rename-clip"),
+            );
+    }
+    if compact {
+        header = header.child(
+            Button::new(if s.viewer_details { "Hide details" } else { "Details" })
+                .on_press(|s: &mut State| s.viewer_details = !s.viewer_details)
+                .build(kit)
+                .key("viewer-toggle-details"),
+        );
+    }
+
+    header = header.child(
+        Button::new("Close")
+            .help("Close viewer (Esc)")
+            .on_press_tx(State::back_to_library)
+            .build(kit)
+            .key("viewer-back"),
+    );
+
+    let (previous, next) = s.viewer_neighbors();
+    let player = row()
+        .key("viewer-player")
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .padding(16.0)
+        .center_y()
+        .gap(8.0)
+        .child(viewer_arrow(kit, previous, false, s.renaming_clip))
+        .child(viewer_player(t, kit, s, cx, clip).h_full())
+        .child(viewer_arrow(kit, next, true, s.renaming_clip));
+    let content = if compact {
+        let mut content = col().grow(1.0).min_h(0.0).gap(12.0).child(player);
+        if s.viewer_details {
+            content = content.child(
+                col()
+                    .key("viewer-compact-scroll")
+                    .h(154.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(clip_details(t, kit, clip)),
+            );
+        }
+        content
+    } else {
+        row().grow(1.0).min_h(0.0).child(player).child(
+            col()
+                .key("viewer-details-scroll")
+                .w(300.0)
+                .min_h(0.0)
+                .fill(t.card)
+                .border_sides([0.0, 0.0, 0.0, 1.0], t.card_border)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(clip_details(t, kit, clip)),
+        )
+    };
+
+    let mut body = col()
+        .key("clip-viewer")
+        .role("dialog")
+        .label(title)
+        .modal_tx(true, State::back_to_library)
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(t.bg)
+        .child(header.padding(16.0).border_sides([0.0, 0.0, 1.0, 0.0], t.card_border));
+    if let Some(notice) = &s.notice {
+        body = body.child(notice_bar(kit, notice));
+    }
+    body.child(content)
+}
+
+fn viewer_player(t: &tok::Theme, kit: &Kit, s: &State, cx: &Cx<State>, clip: &ClipSummary) -> El {
+    let ratio = if clip.width > 0 && clip.height > 0 {
+        clip.width as f32 / clip.height as f32
+    } else {
+        16.0 / 9.0
+    };
+    let [available_width, available_height] =
+        cx.layout_size("viewer-player-space").unwrap_or([560.0, 460.0]);
+    let footer_height = cx.layout_with("viewer-player-footer", |rect| rect[3]).unwrap_or(144.0);
+    // Keep the player a clip card rather than a full-page wall: the page background shows
+    // around it on tall windows, and the controls remain usable on shallow ones.
+    let picture_room = (available_height - footer_height).max(0.0).min(540.0);
+    let width = (picture_room * ratio).max(400.0).min(available_width);
+    let height = (width / ratio).min(picture_room);
+    let position = s.viewer_scrub.unwrap_or_else(|| s.playhead());
+    let duration = clip.duration_seconds;
+    let ready = preview_ready(s);
+
+    let mut footer = col()
+        .key("viewer-player-footer")
+        .child(viewer_controls(t, kit, s, clip, position, ready))
+        .child(col().padding(8.0).child(viewer_timeline(t, s, position, duration, ready)));
+    if let (Some(edits), Some(prepared)) = (&s.edits, &s.prepared) {
+        footer = footer.child(viewer_trim(t, kit, s, edits, prepared.duration_seconds));
+    }
+    if !s.viewer_fullscreen || s.edits.is_some() {
+        footer = footer.child(viewer_actions(kit, s));
+    }
+    col().key("viewer-player-space").grow(1.0).min_w(0.0).min_h(0.0).center().child(
+        col()
+            .w(width)
+            .fill(t.card)
+            .radius(tok::radius::MD)
+            .clip_rounded(tok::radius::MD)
+            .child(col().h(height).child(picture_area(t, kit, s, clip, None)))
+            .child(footer),
+    )
+}
+
+/// The viewer's trim handles. Moving them changes the in-memory edit and enables Save edits.
+fn viewer_trim(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    edits: &EditModel,
+    duration_seconds: f64,
+) -> El {
+    let start = edits.trim_start as f32;
+    let end = edits.trim_end as f32;
+    let duration = duration_seconds.max(0.1) as f32;
+    let slider = RangeSlider::new("viewer-trim", start, end)
+        .range(0.0..=duration)
+        .step(0.1)
+        .min_gap(laqtah_media::edits::MIN_TRIM_SECONDS as f32)
+        .hide_label()
+        .low_value_text(format!("{start:.2} s"))
+        .high_value_text(format!("{end:.2} s"))
+        .fill()
+        .on_change(|s: &mut State, handle, value, _| {
+            let Some(edits) = &s.edits else { return };
+            let (mut low, mut high) = (edits.trim_start, edits.trim_end);
+            match handle {
+                rune_kit::RangeHandle::Low => low = f64::from(value),
+                rune_kit::RangeHandle::High => high = f64::from(value),
+            }
+            s.set_viewer_trim(low, high);
+        })
+        .build(kit);
+    col().key("viewer-trim-row").w_full().px(8.0).gap(2.0).child(slider).child(
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(format!(
+                    "{} – {}",
+                    duration_label(edits.trim_start),
+                    duration_label(edits.trim_end)
+                ))
+                .font(MONO)
+                .color(t.text_secondary),
+            )
+            .child(el().grow(1.0))
+            .child(
+                text(if s.viewer_trim_dirty { "Unsaved trim" } else { "Trim saved" })
+                    .font(CAPTION)
+                    .color(if s.viewer_trim_dirty {
+                        tok::accent(3, true)
+                    } else {
+                        t.text_secondary
+                    }),
+            ),
+    )
+}
+
+fn viewer_actions(kit: &Kit, s: &State) -> El {
+    let mut actions = row().w_full().gap(8.0).center_y().px(8.0).pb(8.0);
+    if !s.viewer_fullscreen {
+        actions = actions.child(
+            Button::new("Open in Editor")
+                .disabled(s.connection != Connection::Ready)
+                .on_press(State::edit_clip)
+                .build(kit)
+                .key("viewer-edit"),
+        );
+    }
+    actions = actions.child(el().grow(1.0));
+    if s.edits.is_some() {
+        actions = actions.child(
+            Button::new("Save edits")
+                .variant(ButtonVariant::Contrast)
+                .disabled(!s.viewer_trim_dirty)
+                .on_press(State::save_viewer_edits)
+                .build(kit)
+                .key("viewer-save-edits"),
+        );
+    }
+    actions
+}
+
+fn viewer_arrow(kit: &Kit, clip: Option<&ClipSummary>, forward: bool, renaming: bool) -> El {
+    use rune_theme_opencode::icons;
+    let (label, key, icon) = if forward {
+        ("Next clip", "viewer-next", &icons::CHEVRON_RIGHT)
+    } else {
+        ("Previous clip", "viewer-previous", &icons::CHEVRON_LEFT)
+    };
+    let id = clip.map(|clip| clip.clip_id.clone());
+    IconButton::new(icon)
+        .help(label)
+        .control_size(ControlSize::ExtraLarge)
+        .variant(IconButtonVariant::Ghost)
+        .disabled(id.is_none() || renaming)
+        .on_press(move |s: &mut State| {
+            if let Some(id) = &id {
+                let show_details = s.viewer_details;
+                s.open_viewer(id.clone());
+                s.viewer_details = show_details;
+            }
+        })
+        .build(kit)
+        .key(key)
+}
+
+fn clip_details(t: &tok::Theme, kit: &Kit, clip: &ClipSummary) -> El {
+    let date = i64::try_from(clip.created_at_unix)
+        .ok()
+        .filter(|time| *time != 0)
+        .and_then(|time| chrono::DateTime::from_timestamp(time, 0))
+        .map_or_else(|| "Unknown".into(), |time| time.format("%d %b %Y, %H:%M UTC").to_string());
+    let picture = if clip.width == 0 || clip.height == 0 {
+        "Unknown".into()
+    } else if clip.fps == 0 {
+        format!("{} × {}", clip.width, clip.height)
+    } else {
+        format!("{} × {} · {} fps", clip.width, clip.height, clip.fps)
+    };
+    let duration = if clip.duration_seconds > 0.0 {
+        duration_label(clip.duration_seconds)
+    } else {
+        "Unknown".into()
+    };
+    let file_size = bytes_label(clip.size_bytes);
+    let details = DescriptionList::new()
+        .key("clip-details")
+        .control_size(ControlSize::Small)
+        .layout(DescriptionListLayout::Stacked)
+        .label("Clip details")
+        .item("Game", clip.game.as_deref().unwrap_or("Unknown"))
+        .item("Recorded", date)
+        .item("Duration", duration)
+        .item("Video", picture)
+        .item("File size", file_size)
+        .item("File location", clip.path.as_str())
+        .build(kit);
+    col()
+        .key("clip-details")
+        .padding(16.0)
+        .gap(12.0)
+        .child(text("Clip details").font(type_::TITLE).color(t.text))
+        .child(details)
+        .child(
+            Button::new("Open Folder")
+                .disabled(!std::path::Path::new(&clip.path).is_absolute())
+                .on_press(State::open_clip_folder)
+                .build(kit)
+                .key("viewer-open-folder"),
+        )
+}
+
+/// The smallest the window may become.
+pub const MIN_WINDOW: (f32, f32) = (760.0, 520.0);
+
+// ------------------------------------------------------------------ title bar
+
+/// The app's strip under the window's title bar: the mark, the recording controls and the
+/// state of the buffer. The empty part of the band moves the window, and a double press there
+/// maximizes it, as a title bar does.
+fn title_bar(t: &tok::Theme, kit: &Kit, s: &State, cx: &Cx<State>, overlays: &mut Vec<El>) -> El {
+    let insets = cx.chrome_insets();
+    let status = status_copy(t, s);
+    let capture = if s.running() {
+        s.capture_settings()
+    } else {
+        s.defaults.as_ref().map(|defaults| &defaults.capture)
+    };
+
+    let open = s.recording_menu_open;
+    let menu_label = if s.connection == Connection::Offline {
+        "Offline"
+    } else if s.running() {
+        "Recording"
+    } else if s.status() == CaptureStatus::Failed {
+        "Recording failed"
+    } else {
+        "Choose game window"
+    };
+    let tab = toolbar_tab(
+        t,
+        "bar-recording-tab",
+        open,
+        Button::new(format!("Recording menu, {menu_label}"))
+            .label_with({
+                let label = menu_label.to_owned();
+                move |font, ink| {
+                    row()
+                        .gap(7.0)
+                        .center_y()
+                        .child(dot(status.color))
+                        .child(text(label).font(font).color(ink))
+                }
+            })
+            .variant(ButtonVariant::Ghost)
+            .on_press(State::toggle_recording_menu)
+            .build(kit)
+            .expanded(open)
+            .key("bar-recording-menu")
+            .no_window_drag(),
+    );
+    let replay = replay_control(t, kit, s, capture.map(|capture| capture.replay_seconds), overlays);
+    let quality = capture.map(|capture| quality_control(t, kit, s, capture, overlays));
+    let session = capture.is_some_and(|capture| capture.mode.is_session());
+
+    // The status bar carries the recording menus and the window's own buttons; the live
+    // buffer and save controls stay on the page that owns them.
+    let mut right = row().gap(2.0).center_y();
+    if cfg!(target_os = "linux") {
+        right = right.child(window_buttons(kit));
+    }
+
+    let mut tabs = vec![tab];
+    // Full session mode has no replay buffer, length, or save key; keeping the replay menu
+    // visible there would offer controls that cannot apply.
+    if !session {
+        tabs.push(replay);
+    }
+    tabs.extend(quality);
+    WindowTitlebar::from_insets(insets)
+        .key("title-bar")
+        .height(TITLEBAR_HEIGHT)
+        .fill(t.bg)
+        .gap(6.0)
+        .leading_padding(20.0)
+        .trailing_padding(10.0)
+        .leading(brand_mark())
+        .tabs(row().gap(0.0).children(tabs))
+        .trailing(right)
+        .build(kit)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.card_border)
+}
+
+/// The window's own buttons: the borderless window has no compositor frame to draw them.
+fn window_buttons(kit: &Kit) -> El {
+    let button = |label: &'static str, key: &'static str| {
+        Button::new(label)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .build(kit)
+            .key(key)
+            .no_window_drag()
+    };
+    row()
+        .gap(2.0)
+        .center_y()
+        .child(button("–", "window-minimize").on_press_tx(|_: &mut State, tx| tx.minimize()))
+        .child(
+            button("▢", "window-maximize").on_press_tx(|_: &mut State, tx| tx.toggle_maximized()),
+        )
+        .child(button("✕", "window-close").on_press_tx(|_: &mut State, tx| tx.close_window()))
+}
+
+fn quality_control(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    capture: &laqtah_contract::CaptureSettings,
+    overlays: &mut Vec<El>,
+) -> El {
+    let open = s.quality_menu_open;
+    let quality = capture.quality;
+    let trigger = Button::new(format!("{} · {}", resolution_label(quality), fps_label(quality)))
+        .help("Change recording quality")
+        .variant(ButtonVariant::Ghost)
+        .on_press(|s: &mut State| {
+            s.quality_menu_open = !s.quality_menu_open;
+            s.settings_menu = None;
+        })
+        .build(kit)
+        .expanded(open)
+        .key("bar-quality-menu")
+        .no_window_drag();
+    let tab = toolbar_tab(t, "bar-quality-tab", open, trigger);
+    if !open {
+        return tab;
+    }
+
+    let panel_index = overlays.len();
+    let preset = quality_preset_select(
+        kit,
+        s,
+        "bar-quality-preset",
+        capture,
+        SelectAppearance::Field,
+        overlays,
+    );
+    let [resolution, fps] = quality_selects(
+        kit,
+        s,
+        (["bar-resolution", "bar-fps"], SelectAppearance::Field),
+        quality,
+        overlays,
+    );
+    let codec = codec_select(kit, s, "bar-codec", SelectAppearance::Field, capture.codec, overlays);
+    let encoder =
+        encoder_select(kit, s, "bar-encoder", SelectAppearance::Field, capture.encoder, overlays);
+    let bitrate = bitrate_select(
+        kit,
+        s,
+        "bar-bitrate",
+        SelectAppearance::Field,
+        capture.video_bitrate_kbps,
+        overlays,
+    );
+    let panel = col()
+        .key("quality-menu")
+        .role("dialog")
+        .label("Recording quality")
+        .focus_return("bar-quality-menu")
+        .modal(true, State::close_quality_menu)
+        .w(380.0)
+        .padding(12.0)
+        .gap(8.0)
+        .fill(t.card)
+        .corners([0.0, 0.0, tok::radius::LG, tok::radius::LG])
+        .border_sides([0.0, 1.0, 1.0, 1.0], t.card_border)
+        .child(settings_row(t, "Quality preset", preset))
+        .child(settings_row(t, "Resolution", resolution))
+        .child(settings_row(t, "Frame rate", fps))
+        .child(settings_row(t, "Codec", codec))
+        .child(settings_row(t, "Encoder", encoder))
+        .child(settings_row(t, "Video bitrate", bitrate));
+    overlays.insert(
+        panel_index,
+        rune_kit::popover::anchored(
+            kit,
+            panel,
+            "bar-quality-tab",
+            rune_kit::Placement::BottomStart,
+            0.0,
+        ),
+    );
+    tab
+}
+
+fn toolbar_tab(t: &tok::Theme, key: &'static str, open: bool, trigger: El) -> El {
+    // Leave the toolbar's one-point divider outside the hover fill.
+    let trigger = trigger.h(TITLEBAR_HEIGHT - 1.0).px(14.0).radius(0.0);
+    let tab = row().key(key).h_full().items_start().child(trigger);
+    if open { tab.fill(t.card).border_sides([0.0, 1.0, 0.0, 1.0], t.card_border) } else { tab }
+}
+
+fn replay_control(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    duration: Option<u32>,
+    overlays: &mut Vec<El>,
+) -> El {
+    let open = s.replay_menu_open;
+    let desktop = s.desktop.as_ref();
+    let displayed_shortcuts = s.displayed_shortcuts();
+    let primary_shortcut =
+        displayed_shortcuts.iter().find(|shortcut| shortcut.is_primary()).cloned();
+    let shortcut = primary_shortcut.as_ref().map(|shortcut| shortcut.trigger.as_str());
+    let duration_text = duration.map(|seconds| duration_label(f64::from(seconds)));
+    let label =
+        duration_text.as_ref().map_or_else(|| "Replay".into(), |time| format!("Replay {time}"));
+    let accessible_label = shortcut
+        .map_or_else(|| format!("{label}, save key unassigned"), |key| format!("{label}, {key}"));
+    let displayed_keys = shortcut.map_or_else(Vec::new, |key| {
+        key.parse::<rune::Shortcut>().map_or_else(|_| vec![key.to_owned()], |key| key.keycaps())
+    });
+    let keycaps = (!displayed_keys.is_empty()).then(|| {
+        Keybind::new(&displayed_keys)
+            .build(kit)
+            .key("replay-keycaps")
+            .opacity(if shortcut.is_some() { 1.0 } else { 0.5 })
+    });
+    let trigger = Button::new(accessible_label)
+        .label_with(move |font, ink| {
+            row().gap(6.0).center_y().children(keycaps).child(text(label).font(font).color(ink))
+        })
+        .help("Replay settings")
+        .variant(ButtonVariant::Ghost)
+        .on_press(State::toggle_replay_menu)
+        .build(kit)
+        .expanded(open)
+        .key("bar-replay-trigger")
+        .no_window_drag();
+    let tab = toolbar_tab(t, "bar-replay-tab", open, trigger);
+    if !open {
+        return tab;
+    }
+
+    let panel_index = overlays.len();
+    let duration_control = if let Some(seconds) = duration {
+        recording_select(
+            kit,
+            s,
+            ("bar-replay-length", "Replay length", SelectAppearance::Field),
+            s.capabilities.as_ref().map_or_else(Vec::new, replay_options),
+            RecordingChange::ReplaySeconds(seconds),
+            duration_text.unwrap_or_default(),
+            overlays,
+        )
+    } else {
+        text("Unavailable").font(type_::BODY).color(t.text_secondary)
+    };
+    let pending = desktop.is_some_and(|status| status.shortcut_pending);
+    let capturing = s.capturing_primary_shortcut();
+    let field_keys = s
+        .replay_shortcut_modifiers
+        .filter(|_| capturing)
+        .map_or(displayed_keys, rune::modifier_keycaps);
+    let field_label = if capturing { "Press shortcut" } else { "Record shortcut" };
+    let field_keycaps = (!field_keys.is_empty()).then(|| Keybind::new(&field_keys).build(kit));
+    let control = Button::new(format!(
+        "Save replay shortcut, {}",
+        if field_keys.is_empty() { field_label.to_owned() } else { field_keys.join(" ") }
+    ))
+    .variant(ButtonVariant::Outline)
+    .help("Click to record a shortcut. Press Esc while recording to clear it.")
+    .disabled(s.connection != Connection::Ready || pending)
+    .label_with(move |font, ink| {
+        field_keycaps.unwrap_or_else(|| text(field_label).font(font).color(ink))
+    })
+    .on_press(State::begin_replay_shortcut_capture)
+    .build(kit)
+    .on_physical_input(|s: &mut State, event, _| s.capture_replay_shortcut(event))
+    .key("replay-configure-key")
+    .w(218.0)
+    .h(32.0)
+    .justify_start();
+
+    let mut shortcut_summary = col().key("replay-shortcut-list").w_full().gap(4.0).px(12.0);
+    for (index, shortcut) in displayed_shortcuts.iter().take(4).enumerate() {
+        let keys = shortcut
+            .trigger
+            .parse::<rune::Shortcut>()
+            .map_or_else(|_| vec![shortcut.trigger.clone()], |key| key.keycaps());
+        shortcut_summary = shortcut_summary.child(
+            row()
+                .key(format!("replay-shortcut-{index}"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(Keybind::new(&keys).build(kit))
+                .child(
+                    text(shortcut_length_label(shortcut.seconds))
+                        .font(CAPTION)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
+    if displayed_shortcuts.len() > 4 {
+        shortcut_summary = shortcut_summary.child(
+            text(format!("+{} more keys", displayed_shortcuts.len() - 4))
+                .font(CAPTION)
+                .color(t.text_secondary),
+        );
+    }
+
+    let mut panel = col()
+        .key("replay-menu")
+        .role("dialog")
+        .label("Replay settings")
+        .focus_return("bar-replay-trigger")
+        .modal(true, State::close_replay_menu)
+        .w(380.0)
+        .padding(12.0)
+        .gap(8.0)
+        .fill(t.card)
+        .corners([0.0, 0.0, tok::radius::LG, tok::radius::LG])
+        .border_sides([0.0, 1.0, 1.0, 1.0], t.card_border)
+        .child(settings_row(t, "Replay length", duration_control))
+        .child(settings_row(t, "Shortcut", control));
+    if !displayed_shortcuts.is_empty() {
+        panel = panel.child(shortcut_summary);
+    }
+    panel = panel.child(
+        row().justify_end().child(
+            Button::new("Desktop shortcuts")
+                .variant(ButtonVariant::Ghost)
+                .disabled(s.connection != Connection::Ready || pending)
+                .on_press(State::configure_shortcut)
+                .build(kit)
+                .key("replay-desktop-shortcuts"),
+        ),
+    );
+    if let Some(error) = &s.replay_shortcut_error {
+        panel = panel.child(settings_message(error, tok::accent(2, true)));
+    }
+    if pending {
+        panel = panel.child(settings_message("Waiting for desktop approval…", t.text_secondary));
+    }
+    if let Some(error) = desktop.and_then(|status| status.shortcut_error.as_deref()) {
+        panel = panel.child(settings_message(error, tok::accent(2, true)));
+    }
+    overlays.insert(
+        panel_index,
+        rune_kit::popover::anchored(
+            kit,
+            panel,
+            "bar-replay-tab",
+            rune_kit::Placement::BottomStart,
+            0.0,
+        ),
+    );
+    tab
+}
+
+fn recording_menu(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+    let status = status_copy(t, s);
+    let capture = if s.running() {
+        s.capture_settings()
+    } else {
+        s.defaults.as_ref().map(|defaults| &defaults.capture)
+    };
+    let session = capture.is_some_and(|capture| capture.mode.is_session());
+    let mut content = col().gap(8.0).padding(12.0).w(380.0).child(
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(dot(status.color))
+            .child(text(&status.title).font(type_::TITLE).color(t.text).grow(1.0).truncate()),
+    );
+    if let Some(detail) = status
+        .detail
+        .filter(|detail| s.notice.as_ref().is_none_or(|notice| notice.message != *detail))
+    {
+        content = content.child(settings_message(&detail, status.color));
+    }
+    if s.running()
+        && let Some(capture) = &s.capture
+    {
+        content = content.child(
+            text(session_line(capture))
+                .font(CAPTION)
+                .color(t.text_secondary)
+                .key("recording-session-line"),
+        );
+    }
+    if let Some(capture) = capture {
+        content = content.child(quick_capture_mode(t, kit, s, capture, overlays));
+        if session
+            && !s.running()
+            && let Some(warning) = session_disk_warning_copy(
+                capture,
+                s.capabilities.as_ref().and_then(|caps| caps.memory.as_ref()),
+            )
+        {
+            content = content.child(settings_message(&warning, tok::accent(3, true)));
+        }
+    }
+    if !session && s.connection != Connection::Offline {
+        content =
+            content.child(settings_row(t, "Save length", save_length_control(kit, s, overlays)));
+    }
+    if session && s.running() {
+        content = content.child(settings_message(
+            "The full session is written continuously. Stop recording to finish and save it.",
+            t.text_secondary,
+        ));
+    }
+    if !s.running() && s.connection != Connection::Offline {
+        content = content.child(
+            Button::new(if capture.is_some_and(|capture| capture.target_id == "portal") {
+                "Choose window…"
+            } else if session {
+                "Start session"
+            } else {
+                "Start recording"
+            })
+            .variant(ButtonVariant::Contrast)
+            .disabled(
+                !s.can_start()
+                    || s.settings_saving
+                    || capture.is_none_or(|capture| capture.target_id.is_empty()),
+            )
+            .on_press(State::start)
+            .build(kit)
+            .key("quick-start")
+            .w_full(),
+        );
+    }
+    if let Some(notice) = &s.notice {
+        content = content.child(settings_message(
+            &notice.message,
+            if notice.error { tok::accent(2, true) } else { t.text_secondary },
+        ));
+    }
+    let mut actions = row().gap(8.0).center_y();
+    if s.connection == Connection::Offline {
+        actions = actions.child(Button::new("Retry connection").on_press(State::retry).build(kit));
+    } else if s.running() {
+        actions = actions.child(
+            Button::new(if session { "Stop session" } else { "Stop recording" })
+                .disabled(!s.can_stop())
+                .on_press(State::stop)
+                .build(kit)
+                .key("quick-stop"),
+        );
+        if !session {
+            actions = actions.child(
+                Button::new(if matches!(s.pending, Some(Pending::Save)) {
+                    "Saving…".to_string()
+                } else {
+                    format!("Save replay · {}", save_length_label(s.save_length_seconds()))
+                })
+                .variant(ButtonVariant::Contrast)
+                .disabled(!s.can_save())
+                .on_press(State::save)
+                .build(kit)
+                .key("quick-save"),
+            );
+        }
+    }
+    content = content.child(
+        actions.child(el().grow(1.0)).child(
+            Button::new("Manage audio")
+                .on_press(|s: &mut State| {
+                    s.select_settings_section(SettingsSection::Audio);
+                    s.show(View::Settings);
+                })
+                .build(kit)
+                .key("quick-manage-audio"),
+        ),
+    );
+    content
+        .key("recording-menu")
+        .role("dialog")
+        .label("Recording")
+        .focus_return("bar-recording-menu")
+        .modal(true, State::close_recording_menu)
+        .fill(t.card)
+        .corners([0.0, 0.0, tok::radius::LG, tok::radius::LG])
+        .border_sides([0.0, 1.0, 1.0, 1.0], t.card_border)
+}
+
+/// The persisted save lengths offered next to the Save button.
+pub(crate) const SAVE_LENGTH_CHOICES: [(&str, Option<u32>); 4] = [
+    ("Full buffer", None),
+    ("Last 30 s", Some(30)),
+    ("Last 60 s", Some(60)),
+    ("Last 120 s", Some(120)),
+];
+
+/// The chosen save length, in the short form the Save button and the select show.
+pub(crate) fn save_length_label(seconds: Option<u64>) -> String {
+    SAVE_LENGTH_CHOICES
+        .iter()
+        .find(|(_, value)| value.map(u64::from) == seconds)
+        .map_or_else(|| "Full buffer".into(), |(label, _)| (*label).into())
+}
+
+/// The compact length shown next to one configured save key.
+pub(crate) fn shortcut_length_label(seconds: Option<u32>) -> String {
+    seconds.map_or_else(|| "Full buffer".into(), |seconds| format!("{seconds} s"))
+}
+
+fn save_length_control(kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+    const KEY: &str = "save-length";
+    let labels: Vec<&str> = SAVE_LENGTH_CHOICES.iter().map(|(label, _)| *label).collect();
+    let current = s.save_length_seconds();
+    let selected = SAVE_LENGTH_CHOICES
+        .iter()
+        .find(|(_, value)| value.map(u64::from) == current)
+        .map(|(label, _)| *label);
+    Select::new(KEY, &labels)
+        .appearance(SelectAppearance::Field)
+        .width(218.0)
+        .label("Save length")
+        .current(selected)
+        .placeholder(save_length_label(current))
+        .disabled(s.connection != Connection::Ready || s.settings_saving)
+        .open(s.settings_menu.as_deref() == Some(KEY))
+        .on_toggle(|s: &mut State| {
+            s.settings_menu = (s.settings_menu.as_deref() != Some(KEY)).then(|| KEY.to_string());
+        })
+        .on_close(|s: &mut State| s.settings_menu = None)
+        .on_choose(move |s: &mut State, choice, _| {
+            s.settings_menu = None;
+            if let Some((_, seconds)) =
+                SAVE_LENGTH_CHOICES.iter().find(|(label, _)| *label == choice)
+            {
+                s.set_save_length(*seconds);
+            }
+        })
+        .build(kit, overlays)
+}
+
+fn quick_capture_mode(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    capture: &laqtah_contract::CaptureSettings,
+    overlays: &mut Vec<El>,
+) -> El {
+    let targets = s.capabilities.as_ref().map_or(&[][..], |caps| caps.capture_targets.as_slice());
+    let game = capture.target_id == "portal";
+    let selected = targets.iter().find(|target| target.id == capture.target_id);
+    let title = if game {
+        "Game window".into()
+    } else {
+        selected.map(quick_target_label).unwrap_or_else(|| {
+            if capture.target_id.is_empty() {
+                "Choose a capture mode".into()
+            } else {
+                capture.target_id.clone()
+            }
+        })
+    };
+    let mut mode = col()
+        .gap(6.0)
+        .child(text(title).font(type_::LABEL).color(t.text).wrap())
+        .padding(12.0)
+        .radius(tok::radius::MD)
+        .fill(t.bg);
+    if game && !s.running() {
+        mode = mode.child(
+            text("Choose your game in the desktop picker when you start.")
+                .font(CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+    let mut result = col().gap(6.0).child(mode);
+    if s.running() {
+        return result;
+    }
+    let displays: Vec<_> = targets.iter().filter(|target| is_full_screen_target(target)).collect();
+    let portal =
+        targets.iter().find(|target| target.kind == laqtah_contract::CaptureTargetKind::Portal);
+    let display = displays
+        .iter()
+        .copied()
+        .find(|target| s.last_screen_target.as_deref() == Some(&target.id))
+        .or_else(|| displays.first().copied());
+    let (label, next_icon, next) = if game || portal.is_none() {
+        ("Switch to Screen Recording", &rune_theme_opencode::icons::MONITOR, display)
+    } else {
+        ("Switch to Game Window", &rune_theme_opencode::icons::OUTLINE_VIDEO, portal)
+    };
+    if let Some(next) = next.filter(|next| next.id != capture.target_id) {
+        let id = next.id.clone();
+        result = result.child(
+            Button::new(label)
+                .icon(next_icon)
+                .variant(ButtonVariant::Outline)
+                .disabled(!s.can_change_capture())
+                .on_press(move |s: &mut State| {
+                    s.change_recording(RecordingChange::Target(id.clone()))
+                })
+                .build(kit)
+                .key("quick-switch-capture")
+                .w_full()
+                .center(),
+        );
+    }
+    if !game && displays.len() > 1 {
+        let options = displays
+            .into_iter()
+            .map(|target| (target.label.clone(), RecordingChange::Target(target.id.clone())))
+            .collect();
+        result = result.child(settings_row(
+            t,
+            "Display",
+            recording_select(
+                kit,
+                s,
+                ("quick-display", "Display", SelectAppearance::Field),
+                options,
+                RecordingChange::Target(capture.target_id.clone()),
+                "Choose a display".into(),
+                overlays,
+            ),
+        ));
+    }
+    result
+}
+
+fn is_full_screen_target(target: &laqtah_contract::CaptureTarget) -> bool {
+    target.kind == laqtah_contract::CaptureTargetKind::Monitor
+        && (target.id == "screen"
+            || (target.native_width.is_some()
+                && target.native_height.is_some()
+                && !target.id.starts_with('/')))
+}
+
+fn quick_target_label(target: &laqtah_contract::CaptureTarget) -> String {
+    use laqtah_contract::CaptureTargetKind::*;
+    match target.kind {
+        Portal => "Game window (desktop picker)".into(),
+        Monitor if target.id == "screen" || target.native_width.is_some() => {
+            format!("Full screen · {}", target.label)
+        }
+        _ => target.label.clone(),
+    }
+}
+
+/// The app's mark, where a window's own icon sits.
+fn brand_mark() -> El {
+    // Laqtah's own mark: the accent square with the lens dot, drawn rather than borrowed from
+    // a generic icon set.
+    el().w(24.0)
+        .h(24.0)
+        .radius(7.0)
+        .fill(tok::accent(0, true))
+        .center()
+        .child(el().w(9.0).h(9.0).radius(4.5).fill(Color::WHITE))
+}
+
+// ------------------------------------------------------------------ shell
+
+fn sidebar(t: &tok::Theme, kit: &Kit, s: &State) -> El {
+    use rune_theme_opencode::icons;
+
+    Sidebar::new()
+        .label("Workspace")
+        .inset(6.0)
+        .header_padding(10.0, 0.0)
+        .header(el())
+        .row_gap(8.0)
+        .child(row().w_full().center().child(nav(kit, s, View::Library, &icons::OUTLINE_VIDEO)))
+        .child(row().w_full().center().child(nav(kit, s, View::Editor, &icons::EDIT)))
+        .footer(
+            col()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .children(s.library.as_ref().map(|info| storage_indicator(t, kit, info)))
+                .child(nav(kit, s, View::Settings, &icons::SETTINGS_GEAR)),
+        )
+        .build(kit)
+        .role("navigation")
+        .label("Workspace")
+        .w(NAV_WIDTH)
+        .fill(t.bg)
+        .border_sides([0.0, 1.0, 0.0, 0.0], t.card_border)
+}
+
+fn storage_indicator(t: &tok::Theme, kit: &Kit, info: &crate::state::LibraryInfo) -> El {
+    let used = bytes_label(info.used_bytes);
+    let limit = storage_limit_label(info.limit_bytes);
+    let fraction = match (info.used_bytes, info.limit_bytes) {
+        (Some(used), Some(limit)) if limit > 0 => (used as f64 / limit as f64).min(1.0) as f32,
+        _ => 0.0,
+    };
+    let ring = ProgressCircle::new(fraction).size(22.0).build(kit);
+    let label = format!("Library storage, {used} used, {limit}");
+    Button::new(label.clone())
+        .help(label)
+        .variant(ButtonVariant::Ghost)
+        .label_with({
+            let ink = t.text_secondary;
+            move |_, _| {
+                col()
+                    .items_center()
+                    .gap(3.0)
+                    .min_w(0.0)
+                    .child(ring)
+                    .child(text(used).font(CAPTION).color(ink).truncate())
+                    .child(el().h(1.0).w(28.0).fill(ink.alpha(0.25)))
+                    .child(text(limit).font(CAPTION).color(ink).truncate())
+            }
+        })
+        .on_press(|s: &mut State| {
+            s.select_settings_section(SettingsSection::Library);
+            s.show(View::Settings);
+        })
+        .build(kit)
+        .key("library-storage-indicator")
+        .help_side(rune::Side::Right)
+        .w_full()
+        .h(72.0)
+        .px(0.0)
+}
+
+fn storage_limit_label(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(0) => "No limit".into(),
+        _ => bytes_label(bytes),
+    }
+}
+
+fn nav(kit: &Kit, s: &State, target: View, icon: &'static rune::Icon) -> El {
+    let active = s.view == target || (s.view == View::Viewer && target == View::Library);
+    IconButton::new(icon)
+        .help(target.label())
+        .control_size(ControlSize::ExtraLarge)
+        .variant(if active { IconButtonVariant::Contrast } else { IconButtonVariant::GhostMuted })
+        .on_press_tx(move |s: &mut State, tx| select_sidebar(s, tx, target))
+        .build(kit)
+        .checked(active)
+        .help_side(rune::Side::Right)
+        .on_drag(move |s: &mut State, drag, tx| {
+            if drag.phase == Phase::Down {
+                select_sidebar(s, tx, target);
+            }
+        })
+        .key(format!("nav-{}", target.label().to_lowercase()))
+}
+
+fn select_sidebar(s: &mut State, tx: &mut rune::Tx, target: View) {
+    if target == s.view {
+        return;
+    }
+    if target == View::Library && matches!(s.view, View::Viewer | View::Editor) {
+        s.back_to_library(tx);
+    } else {
+        s.show(target);
+    }
+}
+
+// ------------------------------------------------------------------ library
+
+fn library(t: &tok::Theme, kit: &Kit, s: &State, columns: usize, overlays: &mut Vec<El>) -> El {
+    let offline = s.connection == Connection::Offline;
+    let clips: Vec<_> = s.visible_clips().collect();
+    let count = if s.clips_loaded {
+        format!("{} clip{}", clips.len(), if clips.len() == 1 { "" } else { "s" })
+    } else if offline {
+        "Recorder offline".to_string()
+    } else {
+        "Loading clips…".to_string()
+    };
+    let toolbar = row()
+        .key("library-controls")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            TextInput::new(&s.library_search)
+                .width(Some(164.0))
+                .placeholder("Search clips")
+                .on_edit(|s: &mut State| &mut s.library_search)
+                .on_change(|s: &mut State, tx| {
+                    s.stop_hover_preview();
+                    s.library_scroll.set(0.0);
+                    tx.scroll_to_y("clip-grid", 0.0);
+                })
+                .build(kit)
+                .key("library-search"),
+        )
+        .child(library_sort_control(kit, s, overlays))
+        .child(library_game_control(kit, s, overlays))
+        .child(
+            Button::new("Favorites")
+                .icon(&rune_theme_opencode::icons::CIRCLE_CHECK)
+                .variant(if s.library_favorites {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .help("Show favorites only")
+                .on_press_tx(State::toggle_library_favorites)
+                .build(kit)
+                .key("library-favorites"),
+        )
+        .child(
+            Button::new("Group by game")
+                .icon(&rune_theme_opencode::icons::BULLET_LIST)
+                .variant(if s.library_group_by_game {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .help("Group clips into one section per game")
+                .on_press_tx(State::toggle_library_group)
+                .build(kit)
+                .key("library-group"),
+        )
+        .child(el().grow(1.0));
+    let mut body = col()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(26.0)
+        .gap(16.0)
+        .fill(t.bg)
+        .child(
+            page_header(
+                t,
+                "Library",
+                "Every saved replay, filed by the game that owned it.",
+                chip(kit, &count, t.text_secondary).key("library-count"),
+            )
+            .key("library-header"),
+        )
+        .child(toolbar);
+    if let Some(notice) = &s.notice {
+        body = body.child(notice_bar(kit, notice));
+    }
+
+    if !s.clips_loaded {
+        let title = if offline { "Recorder offline" } else { "Loading library" };
+        let detail = if offline {
+            "The recorder is offline. Reconnect to record new clips."
+        } else {
+            "Reading the library index…"
+        };
+        let mut empty = section(t, title)
+            .key("library-empty")
+            .grow(1.0)
+            .child(text(detail).font(type_::BODY).color(t.text_secondary).wrap());
+        if offline {
+            empty = empty.child(
+                text_button(kit, "retry-library", "Retry connection", |s| s.retry()).padding(2.0),
+            );
+        }
+        body = body.child(empty);
+    } else if s.clips.is_empty() {
+        body = body.child(
+            section(t, "No clips yet").key("library-empty").grow(1.0).child(
+                text("Open Recording to start the replay buffer and save replays.")
+                    .font(type_::BODY)
+                    .color(t.text_secondary)
+                    .wrap(),
+            ),
+        );
+    } else if clips.is_empty() {
+        body = body.child(
+            section(t, "No matching clips")
+                .key("library-no-matches")
+                .grow(1.0)
+                .child(
+                    text("Clear the search or filters to see every clip.")
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                )
+                .child(
+                    Button::new("Clear filters")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(State::clear_library_filters)
+                        .build(kit)
+                        .key("library-clear-filters")
+                        .padding(2.0),
+                ),
+        );
+    } else if s.library_group_by_game {
+        body = body.child(grouped_clip_grid(t, kit, s, columns));
+    } else {
+        body = body.child(clip_grid(t, kit, s, &clips, columns));
+    }
+    body
+}
+
+/// The compact Sort select in the library toolbar.
+fn library_sort_control(kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+    const KEY: &str = "library-sort-select";
+    let select = Select::new(KEY, &LibrarySort::LABELS)
+        .icon(&rune_theme_opencode::icons::SLIDERS)
+        .appearance(SelectAppearance::Inline)
+        .label("Sort clips")
+        .current(Some(s.library_sort.label()))
+        .open(s.library_menu.as_deref() == Some("sort"))
+        .on_toggle(|s: &mut State| {
+            s.library_menu = (s.library_menu.as_deref() != Some("sort")).then(|| "sort".into());
+            s.settings_menu = None;
+        })
+        .on_close(|s: &mut State| s.library_menu = None)
+        .on_choose(move |s: &mut State, choice, tx| {
+            if let Some(sort) = LibrarySort::ALL.iter().copied().find(|sort| sort.label() == choice)
+            {
+                s.set_library_sort(sort, tx);
+            }
+        });
+    el().key("library-sort").child(select.build(kit, overlays))
+}
+
+/// The compact Game select in the library toolbar. Games come from the loaded summaries; the
+/// "No game" bucket is always offered and always sits last.
+fn library_game_control(kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+    const KEY: &str = "library-game-select";
+    let mut options = vec![SelectOption::new("all", "All games")];
+    for (index, game) in s.library_games().into_iter().enumerate() {
+        options.push(SelectOption::new(format!("game-{index}"), game));
+    }
+    options.push(SelectOption::new("no-game", NO_GAME_LABEL));
+    let current = match &s.library_game_filter {
+        GameFilter::All => Some("all".to_owned()),
+        GameFilter::NoGame => Some("no-game".to_owned()),
+        GameFilter::Game(game) => options
+            .iter()
+            .find(|option| option.label().eq_ignore_ascii_case(game))
+            .map(|option| option.id().to_owned()),
+    };
+    let select = Select::options(KEY, &options)
+        .icon(&rune_theme_opencode::icons::FOLDER)
+        .appearance(SelectAppearance::Inline)
+        .label("Filter by game")
+        .current(current.as_deref())
+        .open(s.library_menu.as_deref() == Some("game"))
+        .on_toggle(|s: &mut State| {
+            s.library_menu = (s.library_menu.as_deref() != Some("game")).then(|| "game".into());
+            s.settings_menu = None;
+        })
+        .on_close(|s: &mut State| s.library_menu = None)
+        .on_choose(move |s: &mut State, choice, tx| {
+            let filter = match choice {
+                "all" => GameFilter::All,
+                "no-game" => GameFilter::NoGame,
+                _ => options
+                    .iter()
+                    .find(|option| option.id() == choice)
+                    .map_or(GameFilter::All, |option| GameFilter::Game(option.label().to_owned())),
+            };
+            s.set_library_game_filter(filter, tx);
+        });
+    el().key("library-game-filter").child(select.build(kit, overlays))
+}
+
+/// The shared scroll container for the flat and grouped grids. The `clip-grid` key and the
+/// remembered offset are unchanged by grouping.
+fn grid_scroll(s: &State) -> El {
+    let offset = s.library_scroll.clone();
+    col()
+        .key("clip-grid")
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(16.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .on_scroll_offset(move |at| offset.set(at.offset[1]))
+}
+
+/// The rows of a card grid, padded to full rows so cards keep their width.
+fn clip_rows(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    clips: &[&ClipSummary],
+    columns: usize,
+) -> Vec<El> {
+    let mut rows = Vec::new();
+    for row_of_clips in clips.chunks(columns) {
+        let mut row = row().w_full().gap(16.0);
+        for clip in row_of_clips {
+            row = row.child(col().grow(1.0).min_w(0.0).child(clip_card(t, kit, s, clip)));
+        }
+        for _ in row_of_clips.len()..columns {
+            row = row.child(el().grow(1.0).min_w(0.0));
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// The library's flat grid: a card per clip in the shared filtered/sorted order.
+fn clip_grid(t: &tok::Theme, kit: &Kit, s: &State, clips: &[&ClipSummary], columns: usize) -> El {
+    let mut grid = grid_scroll(s);
+    for row in clip_rows(t, kit, s, clips, columns) {
+        grid = grid.child(row);
+    }
+    grid
+}
+
+/// The grouped grid: one heading and card grid per game, in the same order the viewer walks.
+/// "No game" is always the last section.
+fn grouped_clip_grid(t: &tok::Theme, kit: &Kit, s: &State, columns: usize) -> El {
+    let mut grid = grid_scroll(s);
+    for (index, (game, clips)) in s.game_sections().into_iter().enumerate() {
+        let mut group = col()
+            .key(format!("library-game-section-{index}"))
+            .w_full()
+            .gap(12.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(game)
+                            .key(format!("library-game-heading-{index}"))
+                            .font(HEADING)
+                            .color(t.text)
+                            .truncate(),
+                    )
+                    .child(chip(
+                        kit,
+                        &format!("{} clip{}", clips.len(), if clips.len() == 1 { "" } else { "s" }),
+                        t.text_secondary,
+                    )),
+            )
+            .child(col().w_full().gap(16.0).children(clip_rows(t, kit, s, &clips, columns)));
+        group = group.min_w(0.0);
+        grid = grid.child(group);
+    }
+    grid
+}
+
+/// One clip in the library's grid: its still, its name and what is in it.
+fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary) -> El {
+    let id = clip.clip_id.clone();
+    let hover_id = clip.clip_id.clone();
+    let title = clip_title(clip);
+    let mut details = relative_time(clip.created_at_unix);
+    if let Some(game) = &clip.game {
+        details = format!("{game} · {details}");
+    }
+    if let Some(bytes) = clip.size_bytes {
+        details = format!("{details} · {}", bytes_label(Some(bytes)));
+    }
+    let mut picture = el()
+        .key(format!("clip-picture-{id}"))
+        .w_full()
+        .aspect_ratio(16.0 / 9.0)
+        .radius(tok::radius::MD)
+        .clip_rounded(tok::radius::MD)
+        .fill(t.bg);
+    // A ready hover preview replaces the still for the one card under the pointer. A slow or
+    // failed decode simply leaves the still in place, with no notice.
+    if let Some(pixels) = s.hover_pixels(&clip.clip_id) {
+        picture = picture.child(
+            el().key(format!("clip-hover-preview-{id}"))
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .pixels_fit(pixels, SurfaceFit::Fit),
+        );
+    } else if let Some(image) = s.thumbnails.get(&clip.clip_id) {
+        picture = picture.child(
+            el().absolute(0.0, 0.0).w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fit),
+        );
+    } else {
+        picture = picture.child(
+            Skeleton::new()
+                .size(0.0, 0.0)
+                .radius(tok::radius::MD)
+                .build(kit)
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full(),
+        );
+    }
+    const BADGE_INSET: f32 = 6.0;
+    let badge = row()
+        .key(format!("clip-duration-{id}"))
+        .center_y()
+        .h(20.0)
+        .px(7.0)
+        .radius(10.0)
+        .fill(Color::BLACK.alpha(0.7))
+        .child(
+            text(duration_label(clip.duration_seconds))
+                .key("time")
+                .font(CAPTION)
+                .color(Color::WHITE),
+        );
+    let picture = picture.child(
+        el().absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .justify_end()
+            .items_end()
+            .padding(BADGE_INSET)
+            .child(badge),
+    );
+
+    col()
+        .key(format!("clip-card-{id}"))
+        .role("button")
+        .label(format!("Open {title}"))
+        .focusable(true)
+        .gap(9.0)
+        .padding(10.0)
+        .radius(tok::radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .hover(t.hover)
+        .on_press(move |s: &mut State| s.open_viewer(id.clone()))
+        .hover_delays(HOVER_PREVIEW_DELAY, std::time::Duration::ZERO)
+        .on_hover_change(move |s: &mut State, inside, _| {
+            s.hover_card(inside.then(|| hover_id.clone()))
+        })
+        .child(picture)
+        .child(text(title).font(type_::TITLE).color(t.text).truncate())
+        .child(text(details).font(CAPTION).color(t.text_secondary).truncate())
+}
+
+// ------------------------------------------------------------------ editor
+
+fn editor(t: &tok::Theme, kit: &Kit, s: &State) -> El {
+    let mut body =
+        col().grow(1.0).min_h(0.0).padding(26.0).gap(16.0).fill(t.bg).child(page_header(
+            t,
+            "Editor",
+            "Preview, trim and mix one saved clip without touching the original.",
+            if s.selected_clip.is_some() {
+                Button::new("Back to Library")
+                    .on_press_tx(State::back_to_library)
+                    .build(kit)
+                    .key("back-to-library")
+            } else {
+                el()
+            },
+        ));
+    if let Some(notice) = &s.notice {
+        body = body.child(notice_bar(kit, notice));
+    }
+
+    match s.selected() {
+        Some(clip) => {
+            let mut content = col()
+                .key("editor-content")
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(12.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(picture_area(t, kit, s, clip, Some(236.0)))
+                .child(editor_transport(t, kit, s, clip));
+            if let (Some(edits), Some(prepared)) = (&s.edits, &s.prepared) {
+                content = content
+                    .child(trim_controls(t, kit, s, prepared.duration_seconds, edits))
+                    .child(export_controls(kit, s));
+                if !prepared.tracks.is_empty() {
+                    content = content.child(tracks(t, kit, s, prepared, edits));
+                }
+            }
+            body = body.child(content);
+        }
+        None => {
+            body = body.child(
+                section(t, "Choose a clip")
+                    .grow(1.0)
+                    .child(
+                        text("Open a clip from the library to see its tracks and edit model here.")
+                            .font(type_::BODY)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    )
+                    .child(
+                        text_button(kit, "choose-clip", "Go to library", |s| s.show(View::Library))
+                            .padding(2.0),
+                    ),
+            );
+        }
+    }
+    body
+}
+
+/// The decoded picture of the clip, with a poster frame while the first frame is decoded.
+/// `height` gives the box its size; `None` lets it fill the page.
+fn picture_area(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    clip: &ClipSummary,
+    height: Option<f32>,
+) -> El {
+    let surface = col().w_full().gap(8.0);
+    let mut surface = match height {
+        Some(height) => surface
+            .h(height)
+            .padding(12.0)
+            .radius(tok::radius::LG)
+            .fill(t.card)
+            .border(1.0, t.card_border),
+        None => surface.grow(1.0).min_h(0.0),
+    };
+
+    let mut stage = el().key("preview-picture").grow(1.0).min_h(0.0).center();
+    stage = if height.is_none() {
+        stage.fill(Color::BLACK)
+    } else {
+        stage.radius(tok::radius::MD).clip_rounded(tok::radius::MD).fill(t.bg)
+    };
+    let pixels = s.preview.as_ref().and_then(|preview| {
+        let scrubbing = s.viewer_scrub.and_then(|seconds| {
+            let index = (seconds / clip.duration_seconds * TIMELINE_FRAMES as f64).round() as usize;
+            preview.timeline_frame(index.min(TIMELINE_FRAMES - 1))
+        });
+        scrubbing.or_else(|| (preview.pixels().size().0 > 0).then(|| preview.pixels()))
+    });
+    let poster = s.thumbnails.get(&clip.clip_id).map(|image| image.pixels());
+    let error = s.preview.as_ref().and_then(|preview| preview.error());
+    if let Some(pixels) = pixels {
+        stage = stage
+            .child(el().key("preview-video").w_full().h_full().pixels_fit(pixels, SurfaceFit::Fit));
+    } else if let Some(poster) = poster {
+        stage = stage.child(
+            el().key("preview-poster").w_full().h_full().pixels_fit(poster, SurfaceFit::Fit),
+        );
+    } else {
+        stage = stage.child(
+            text(if error.is_some() || s.notice.as_ref().is_some_and(|notice| notice.error) {
+                "Preview unavailable"
+            } else {
+                "Loading preview…"
+            })
+            .font(type_::BODY)
+            .color(t.text_secondary),
+        );
+    }
+    surface = surface.child(stage);
+    if let Some(error) = error {
+        surface = surface.child(text(error).font(type_::BODY).color(tok::accent(2, true)).wrap());
+        if s.view == View::Viewer {
+            surface = surface.child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        Button::new("Retry playback")
+                            .on_press(State::retry_viewer)
+                            .build(kit)
+                            .key("retry-playback"),
+                    )
+                    .child(Button::new("Open Folder").on_press(State::open_clip_folder).build(kit)),
+            );
+        }
+    }
+    if s.view != View::Viewer {
+        surface = surface.child(
+            text(format!("{}  ·  {}x{}@{}", clip_title(clip), clip.width, clip.height, clip.fps))
+                .font(CAPTION)
+                .color(t.text_secondary)
+                .truncate(),
+        );
+    }
+    surface
+}
+
+fn viewer_timeline(t: &tok::Theme, s: &State, position: f64, duration: f64, ready: bool) -> El {
+    let divisions = (duration as usize).clamp(1, 4);
+    let ruler = row().justify_between().children((0..=divisions).map(|index| {
+        let seconds = duration * index as f64 / divisions as f64;
+        let tick = el().w(1.0).h(4.0).fill(t.text_secondary);
+        let label = text(duration_label(seconds)).font(CAPTION).color(t.text_secondary);
+        let tick = match index {
+            0 => tick.self_start(),
+            end if end == divisions => tick.self_end(),
+            _ => tick.self_center(),
+        };
+        col().gap(3.0).child(label).child(tick)
+    }));
+    let frames = row().w_full().h_full().gap(2.0).children((0..TIMELINE_FRAMES).map(|index| {
+        let mut cell = el().grow(1.0).min_w(0.0).h_full().fill(t.card);
+        if let Some(pixels) = s.preview.as_ref().and_then(|preview| preview.timeline_frame(index)) {
+            cell = cell.pixels_fit(pixels, SurfaceFit::Fill).key(format!("timeline-frame-{index}"));
+        }
+        cell
+    }));
+    let fraction = (position / duration.max(f64::EPSILON)).clamp(0.0, 1.0) as f32;
+    let marker = row()
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .child(el().grow(fraction))
+        .child(el().key("timeline-playhead").w(2.0).h_full().fill(tok::accent(0, true)))
+        .child(el().grow(1.0 - fraction));
+    let strip = el()
+        .w_full()
+        .h(44.0)
+        .radius(tok::radius::SM)
+        .clip_rounded(tok::radius::SM)
+        .border(1.0, t.card_border)
+        .child(frames)
+        .child(marker);
+    let timeline = col().key("viewer-timeline").w_full().gap(4.0).child(ruler).child(strip);
+    viewer_scrubber(timeline, "Thumbnail timeline", position, duration, ready)
+}
+
+fn viewer_scrubber(
+    mut scrubber: El,
+    label: &'static str,
+    position: f64,
+    duration: f64,
+    ready: bool,
+) -> El {
+    if ready && duration > 0.0 {
+        scrubber = scrubber
+            .role("slider")
+            .label(label)
+            .range_value(position, 0.0, duration)
+            .range_step(5.0)
+            .focusable(true)
+            .cursor(Cursor::ResizeColumn)
+            .on_step(|s: &mut State, steps, _| s.seek(s.playhead() + f64::from(steps) * 5.0))
+            .on_step_limit(move |s: &mut State, end, _| s.seek(if end { duration } else { 0.0 }))
+            .on_drag(move |s: &mut State, drag, _| {
+                let seconds = duration * f64::from((drag.x / drag.w.max(1.0)).clamp(0.0, 1.0));
+                if drag.phase == Phase::Up {
+                    s.viewer_scrub = None;
+                    if !drag.cancelled() {
+                        s.seek(seconds);
+                    }
+                } else {
+                    s.viewer_scrub = Some(seconds);
+                }
+            });
+    }
+    scrubber
+}
+
+fn preview_ready(s: &State) -> bool {
+    s.preview.as_ref().is_some_and(|preview| preview.pixels().size().0 > 0)
+}
+
+fn progress_track(t: &tok::Theme, position: f64, duration: f64, height: f32) -> El {
+    let fraction = (position / duration.max(0.1)).clamp(0.0, 1.0) as f32;
+    row()
+        .w_full()
+        .h(height)
+        .radius(height / 2.0)
+        .fill(t.control_track)
+        .child(el().h_full().grow(fraction).radius(height / 2.0).fill(tok::accent(0, true)))
+        .child(el().h_full().grow(1.0 - fraction))
+}
+
+fn viewer_controls(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    clip: &ClipSummary,
+    position: f64,
+    ready: bool,
+) -> El {
+    let duration = clip.duration_seconds;
+    let audio = ready && !clip.audio_labels.is_empty();
+    let seek = viewer_scrubber(
+        row()
+            .key("viewer-seek")
+            .w_full()
+            .h(14.0)
+            .center_y()
+            .child(progress_track(t, position, duration, 4.0)),
+        "Playback position",
+        position,
+        duration,
+        ready,
+    );
+    let button =
+        |label| Button::new(label).variant(ButtonVariant::Ghost).control_size(ControlSize::Small);
+    let time = format!("{} / {}", duration_label(position.floor()), duration_label(duration));
+    let volume = if s.preview_muted { 0 } else { s.viewer_volume };
+    col().key("viewer-player-controls").fill(t.bg).px(8.0).pb(4.0).child(seek).child(
+        row()
+            .center_y()
+            .gap(2.0)
+            .child(
+                button(if s.playing() { "Pause" } else { "Play" })
+                    .disabled(!ready)
+                    .on_press(State::toggle_play)
+                    .build(kit)
+                    .key("viewer-play"),
+            )
+            .child(text(time).font(MONO).color(t.text_secondary).min_w(0.0).truncate())
+            .child(el().grow(1.0))
+            .child(
+                button(if s.preview_muted { "Unmute" } else { "Mute" })
+                    .disabled(!audio)
+                    .on_press(State::toggle_preview_mute)
+                    .build(kit)
+                    .key("preview-mute"),
+            )
+            .child(
+                Slider::new("viewer-volume", f32::from(volume) / 100.0)
+                    .range(0.0..=1.0)
+                    .step(0.05)
+                    .label("Volume")
+                    .hide_label()
+                    .value_text(format!("{volume}%"))
+                    .width(120.0)
+                    .on_change(|s: &mut State, value, _committed| {
+                        s.set_viewer_volume((value * 100.0).round() as u8)
+                    })
+                    .build(kit),
+            )
+            .child(fullscreen_button(kit, s)),
+    )
+}
+
+fn editor_transport(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary) -> El {
+    let position = s.playhead();
+    let duration = s.prepared.as_ref().map_or(clip.duration_seconds, |c| c.duration_seconds);
+    let ready = preview_ready(s);
+    let audio = s.prepared.as_ref().is_some_and(|clip| !clip.tracks.is_empty());
+    let mut timeline =
+        row().w_full().h(22.0).center_y().child(progress_track(t, position, duration, 8.0));
+    if ready {
+        timeline = timeline.on_drag(move |s: &mut State, drag, _| {
+            if drag.phase == Phase::Up && !drag.cancelled() && drag.w > 0.0 {
+                s.seek(duration * f64::from((drag.x / drag.w).clamp(0.0, 1.0)));
+            }
+        });
+    }
+    let controls = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(if s.playing() { "Pause" } else { "Play" })
+                .variant(ButtonVariant::Contrast)
+                .disabled(!ready)
+                .on_press(State::toggle_play)
+                .build(kit)
+                .key("editor-play"),
+        )
+        .child(
+            Button::new("−5 s")
+                .disabled(!ready)
+                .on_press(|s: &mut State| s.seek(s.playhead() - 5.0))
+                .build(kit)
+                .key("editor-back"),
+        )
+        .child(
+            Button::new("+5 s")
+                .disabled(!ready)
+                .on_press(|s: &mut State| s.seek(s.playhead() + 5.0))
+                .build(kit)
+                .key("editor-forward"),
+        )
+        .child(
+            Button::new(if s.preview_muted { "Unmute preview" } else { "Mute preview" })
+                .disabled(!ready || !audio)
+                .on_press(State::toggle_preview_mute)
+                .build(kit)
+                .key("preview-mute"),
+        )
+        .child(el().grow(1.0))
+        .child(text(format!("{position:.2} / {duration:.2} s")).font(MONO).color(t.text_secondary));
+    col().w_full().gap(8.0).child(timeline).child(controls)
+}
+
+fn trim_controls(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    duration_seconds: f64,
+    edits: &EditModel,
+) -> El {
+    let start = edits.trim_start as f32;
+    let end = edits.trim_end as f32;
+    let duration = (duration_seconds as f32).max(0.1);
+    let available = duration_seconds >= MIN_TRIM_SECONDS;
+    let range = RangeSlider::new("trim-range", start, end)
+        .range(0.0..=duration)
+        .step(0.1)
+        .min_gap(MIN_TRIM_SECONDS as f32)
+        .low_label("Start")
+        .high_label("End")
+        .low_value_text(format!("{start:.2} s"))
+        .high_value_text(format!("{end:.2} s"))
+        .width(420.0)
+        .on_change(|s: &mut State, handle, value, _committed| {
+            let Some(edits) = &s.edits else { return };
+            let (mut low, mut high) = (edits.trim_start, edits.trim_end);
+            match handle {
+                rune_kit::RangeHandle::Low => low = f64::from(value),
+                rune_kit::RangeHandle::High => high = f64::from(value),
+            }
+            s.set_trim(low, high);
+        })
+        .build(kit);
+    section(t, "Trim").child(range).child(
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new("Start from playhead")
+                    .disabled(!available || s.preview.is_none())
+                    .on_press(|s: &mut State| s.set_trim_start(s.playhead()))
+                    .build(kit)
+                    .key("trim-start-from-playhead"),
+            )
+            .child(
+                Button::new("End from playhead")
+                    .disabled(!available || s.preview.is_none())
+                    .on_press(|s: &mut State| s.set_trim_end(s.playhead()))
+                    .build(kit)
+                    .key("trim-end-from-playhead"),
+            )
+            .child(
+                text(format!("{} selected", duration_label(edits.duration())))
+                    .font(MONO)
+                    .color(t.text_secondary),
+            ),
+    )
+}
+
+fn export_controls(kit: &Kit, s: &State) -> El {
+    row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new("Undo")
+                .disabled(!s.history.can_undo())
+                .on_press(State::undo)
+                .build(kit)
+                .key("editor-undo"),
+        )
+        .child(
+            Button::new("Redo")
+                .disabled(!s.history.can_redo())
+                .on_press(State::redo)
+                .build(kit)
+                .key("editor-redo"),
+        )
+        .child(el().grow(1.0))
+        .child(
+            Button::new(if s.exporting { "Exporting…" } else { "Export MP4" })
+                .variant(ButtonVariant::Contrast)
+                .disabled(!s.can_export())
+                .on_press(State::export)
+                .build(kit)
+                .key("editor-export"),
+        )
+}
+
+fn tracks(t: &tok::Theme, kit: &Kit, s: &State, prepared: &PreparedClip, edits: &EditModel) -> El {
+    let mut lanes = section(t, "Audio tracks");
+    for track in &prepared.tracks {
+        let index = track.stream_index;
+        let Some(edit) = edits.tracks.iter().find(|edit| edit.stream_index == index) else {
+            continue;
+        };
+        let solo = s.solo_track == Some(index);
+        lanes = lanes.child(
+            col()
+                .gap(6.0)
+                .w_full()
+                .child(
+                    row()
+                        .gap(8.0)
+                        .w_full()
+                        .center_y()
+                        .child(
+                            text(&track.label)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .font(type_::LABEL)
+                                .color(t.text)
+                                .truncate(),
+                        )
+                        .child(
+                            Button::new(if edit.muted { "Unmute" } else { "Mute" })
+                                .help(format!("Toggle mute for {}", track.label))
+                                .on_press(move |s: &mut State| s.toggle_mute(index))
+                                .build(kit)
+                                .key(format!("track-mute-{index}")),
+                        )
+                        .child(
+                            Button::new(if solo { "End solo" } else { "Solo preview" })
+                                .help(format!("Listen to {} by itself", track.label))
+                                .on_press(move |s: &mut State| s.toggle_solo(index))
+                                .build(kit)
+                                .key(format!("track-solo-{index}")),
+                        )
+                        .child(
+                            Button::new("−")
+                                .help("Lower gain by 1 dB")
+                                .disabled(edit.gain_db <= -60.0)
+                                .on_press(move |s: &mut State| s.adjust_gain(index, -1.0))
+                                .build(kit)
+                                .key(format!("track-gain-down-{index}")),
+                        )
+                        .child(
+                            text(format!("{:+.1} dB", edit.gain_db))
+                                .font(MONO)
+                                .color(t.text_secondary)
+                                .w(62.0),
+                        )
+                        .child(
+                            Button::new("+")
+                                .help("Raise gain by 1 dB")
+                                .disabled(edit.gain_db >= 12.0)
+                                .on_press(move |s: &mut State| s.adjust_gain(index, 1.0))
+                                .build(kit)
+                                .key(format!("track-gain-up-{index}")),
+                        ),
+                )
+                .child(
+                    el().w_full()
+                        .radius(tok::radius::SM)
+                        .fill(t.bg)
+                        .px(6.0)
+                        .child(waveform(t, track)),
+                ),
+        );
+    }
+    lanes
+}
+
+fn waveform(t: &tok::Theme, track: &PreparedTrack) -> El {
+    let amplitude =
+        track.peaks.iter().map(|peak| peak[0].abs().max(peak[1].abs())).fold(0.0001_f32, f32::max);
+    let step = track.peaks.len().div_ceil(120).max(1);
+    let mut lane = row().w_full().h(38.0).gap(1.0).items_center();
+    for bucket in track.peaks.chunks(step) {
+        let range = bucket
+            .iter()
+            .fold([0.0_f32; 2], |range, peak| [range[0].min(peak[0]), range[1].max(peak[1])]);
+        let height = ((range[1] - range[0]) / (2.0 * amplitude)).clamp(0.02, 1.0) * 32.0;
+        lane = lane.child(el().h(height).grow(1.0).radius(1.0).fill(t.text_secondary.alpha(0.55)));
+    }
+    lane
+}
+
+// ------------------------------------------------------------------ settings
+
+fn settings_group(t: &tok::Theme, title: &str, rows: impl IntoIterator<Item = El>) -> El {
+    let mut card =
+        col().padding(4.0).fill(t.card).radius(tok::radius::LG).border(1.0, t.card_border);
+    for (index, setting) in rows.into_iter().enumerate() {
+        if index > 0 {
+            card = card.child(el().h(1.0).mx(12.0).fill(t.separator).a11y_hidden());
+        }
+        card = card.child(setting);
+    }
+    col()
+        .gap(6.0)
+        .child(text(title).font(type_::SECTION).color(t.text_secondary).px(12.0))
+        .child(card)
+}
+
+fn settings_row(t: &tok::Theme, label: &str, control: El) -> El {
+    row()
+        .w_full()
+        .min_h(44.0)
+        .px(12.0)
+        .py(6.0)
+        .gap(12.0)
+        .center_y()
+        .child(text(label).font(type_::BODY).color(t.text).grow(1.0).min_w(0.0).wrap())
+        .child(control)
+}
+
+fn settings_value(t: &tok::Theme, label: &str, value: impl Into<String>) -> El {
+    settings_row(t, label, text(value).font(type_::BODY).color(t.text_secondary).wrap())
+}
+
+fn settings_message(message: &str, color: Color) -> El {
+    text(message).font(type_::BODY).color(color).wrap().padding(12.0)
+}
+
+fn recording_settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+    let (Some(defaults), Some(caps)) = (&s.defaults, &s.capabilities) else {
+        let message = if s.connection == Connection::Offline {
+            "Connect to the recorder to change recording settings."
+        } else {
+            s.defaults_error.as_deref().unwrap_or("Loading recording options…")
+        };
+        return settings_group(t, "Recording", [settings_message(message, t.text_secondary)]);
+    };
+    let capture = &defaults.capture;
+    let session = capture.mode.is_session();
+    let mut rows = Vec::new();
+    if s.running() {
+        rows.push(settings_message("Stop recording to change capture options.", t.text_secondary));
+        if let Some(active) = s.capture.as_ref().and_then(|capture| capture.settings.as_ref()) {
+            rows.push(settings_value(t, "Active recording mode", active.mode.label()));
+            if !active.mode.is_session() {
+                rows.push(settings_value(
+                    t,
+                    "Active replay storage",
+                    active.replay_storage.label(),
+                ));
+            }
+        }
+    }
+
+    let session_supported = caps.supports_session_recording;
+    let modes = CaptureMode::ALL
+        .into_iter()
+        .filter(|mode| !mode.is_session() || session_supported)
+        .map(|mode| (mode.label().to_string(), RecordingChange::CaptureMode(mode)))
+        .collect();
+    rows.push(settings_row(
+        t,
+        "Recording mode",
+        recording_select(
+            kit,
+            s,
+            ("recording-mode", "Recording mode", SelectAppearance::Field),
+            modes,
+            RecordingChange::CaptureMode(capture.mode),
+            capture.mode.label().to_string(),
+            overlays,
+        ),
+    ));
+    if !session_supported {
+        let note = if cfg!(windows) {
+            "Full session recording is not available on Windows yet; the replay buffer is used."
+        } else {
+            "Full session recording is not available with this capture engine yet."
+        };
+        rows.push(settings_message(note, t.text_secondary));
+    }
+
+    let targets = caps
+        .capture_targets
+        .iter()
+        .map(|target| {
+            let duplicate = caps
+                .capture_targets
+                .iter()
+                .any(|other| other.id != target.id && other.label == target.label);
+            let label = if duplicate {
+                format!("{} ({})", target.label, target.id)
+            } else {
+                target.label.clone()
+            };
+            (label, RecordingChange::Target(target.id.clone()))
+        })
+        .collect();
+    rows.push(settings_row(
+        t,
+        "Capture target",
+        recording_select(
+            kit,
+            s,
+            ("target", "Capture target", SelectAppearance::Field),
+            targets,
+            RecordingChange::Target(capture.target_id.clone()),
+            if capture.target_id.is_empty() {
+                "Choose a target".into()
+            } else {
+                capture.target_id.clone()
+            },
+            overlays,
+        ),
+    ));
+    let [resolution, fps] = quality_selects(
+        kit,
+        s,
+        (["resolution", "fps"], SelectAppearance::Field),
+        capture.quality,
+        overlays,
+    );
+    rows.extend([
+        settings_row(
+            t,
+            "Quality preset",
+            quality_preset_select(
+                kit,
+                s,
+                "quality-preset",
+                capture,
+                SelectAppearance::Field,
+                overlays,
+            ),
+        ),
+        settings_row(t, "Resolution", resolution),
+        settings_row(t, "Frame rate", fps),
+        settings_row(
+            t,
+            "Codec",
+            codec_select(kit, s, "codec", SelectAppearance::Field, capture.codec, overlays),
+        ),
+        settings_row(
+            t,
+            "Encoder",
+            encoder_select(kit, s, "encoder", SelectAppearance::Field, capture.encoder, overlays),
+        ),
+    ]);
+    rows.push(settings_row(
+        t,
+        "Video bitrate",
+        bitrate_select(
+            kit,
+            s,
+            "bitrate",
+            SelectAppearance::Field,
+            capture.video_bitrate_kbps,
+            overlays,
+        ),
+    ));
+    if session {
+        rows.push(settings_value(
+            t,
+            "Replay storage",
+            "Disk (full session files are written continuously)",
+        ));
+        rows.push(session_disk_note(t, capture, caps.memory.as_ref()));
+    } else {
+        let durations = replay_options(caps);
+        rows.push(settings_row(
+            t,
+            "Replay length",
+            recording_select(
+                kit,
+                s,
+                ("replay", "Replay length", SelectAppearance::Field),
+                durations,
+                RecordingChange::ReplaySeconds(capture.replay_seconds),
+                duration_label(f64::from(capture.replay_seconds)),
+                overlays,
+            ),
+        ));
+        let disk_supported =
+            caps.memory.as_ref().map_or(!cfg!(windows), |memory| memory.disk_replay_supported);
+        let storage_options = ReplayStorage::ALL
+            .into_iter()
+            .filter(|storage| *storage != ReplayStorage::Disk || disk_supported)
+            .map(|storage| (storage.label().to_string(), RecordingChange::ReplayStorage(storage)))
+            .collect();
+        rows.push(settings_row(
+            t,
+            "Replay storage",
+            recording_select(
+                kit,
+                s,
+                ("replay-storage", "Replay storage", SelectAppearance::Field),
+                storage_options,
+                RecordingChange::ReplayStorage(capture.replay_storage),
+                capture.replay_storage.label().to_string(),
+                overlays,
+            ),
+        ));
+        if !disk_supported {
+            let note = if cfg!(windows) {
+                "The Windows replay ring is RAM-only; Disk storage is not available yet."
+            } else {
+                "This capture engine has no Disk replay support; the ring stays in RAM."
+            };
+            rows.push(settings_message(note, t.text_secondary));
+        }
+        rows.push(buffer_budget(t, capture, caps.memory.as_ref()));
+    }
+    let auto = defaults.auto_record;
+    let label = "Record detected games automatically";
+    rows.push(settings_row(
+        t,
+        label,
+        Switch::new(auto)
+            .standard()
+            .label(label)
+            .hide_label()
+            .disabled(s.connection != Connection::Ready || s.settings_saving)
+            .on_toggle(move |s: &mut State| s.change_recording(RecordingChange::AutoRecord(!auto)))
+            .build(kit)
+            .key("settings-auto-record"),
+    ));
+    settings_group(t, "Recording", rows)
+}
+
+/// The replay budget line in Settings → Recording. It uses the contract's pure storage policy,
+/// so the numbers next to the replay length are exactly the ones that decide whether a session
+/// can start. Machine figures are omitted when capabilities carry no memory report.
+pub(crate) fn buffer_budget_copy(
+    capture: &laqtah_contract::CaptureSettings,
+    memory: Option<&MemoryInfo>,
+) -> String {
+    let payload = capture.estimated_payload_megabytes();
+    let guarded = capture.estimated_guarded_megabytes();
+    let tracks = capture.audio_track_count();
+    let description = format!(
+        "{} Mbps video + {} kbps × {} audio track{}",
+        capture.video_bitrate_kbps / 1000,
+        capture.audio_bitrate_kbps,
+        tracks,
+        if tracks == 1 { "" } else { "s" },
+    );
+    let mut copy = format!(
+        "Estimated replay RAM ~{guarded:.0} MB for a {} replay ({payload:.0} MB encoded; {description}).",
+        duration_label(f64::from(capture.replay_seconds)),
+    );
+    let Some(memory) = memory else {
+        copy.push_str(
+            " Connect to the recorder to see this machine's RAM budget and disk requirement.",
+        );
+        return copy;
+    };
+    let policy = capture.replay_policy(memory);
+    copy.push_str(&format!(
+        " This machine's RAM budget is {:.0} MB ({:.0} MB total, {:.0}% of it) with {:.0} MB free; at least {:.0} MB must stay free.",
+        policy.ram_budget_mb,
+        memory.total_mb as f64,
+        laqtah_contract::ReplayPolicy::RAM_BUDGET_FRACTION * 100.0,
+        policy.available_ram_mb,
+        laqtah_contract::ReplayPolicy::RAM_FREE_RESERVE_MB,
+    ));
+    let resolution = policy.resolve(capture.replay_storage);
+    match &resolution {
+        Ok(ReplayStorage::Ram) => copy.push_str(&format!(
+            " {}: about {} fit at this bitrate and track count.",
+            if capture.replay_storage == ReplayStorage::Auto {
+                "Auto will use RAM"
+            } else {
+                "RAM replay fits"
+            },
+            duration_label(f64::from(capture.max_ram_replay_seconds(memory))),
+        )),
+        Ok(ReplayStorage::Disk) => copy.push_str(&format!(
+            " {}: it needs about {:.0} MB free in the library folder, where {} MB is free.",
+            if capture.replay_storage == ReplayStorage::Auto {
+                "Auto will keep the ring on disk"
+            } else {
+                "Disk replay fits"
+            },
+            policy.disk_need_mb,
+            memory.disk_free_mb,
+        )),
+        Ok(ReplayStorage::Auto) => {}
+        Err(reason) => copy.push_str(&format!(" {reason}")),
+    }
+    if !matches!(resolution, Ok(ReplayStorage::Disk)) {
+        copy.push_str(&format!(
+            " Disk replay needs about {:.0} MB free in the library folder, where {} MB is free{}.",
+            policy.disk_need_mb,
+            memory.disk_free_mb,
+            if memory.disk_replay_supported { "" } else { " (unsupported by this engine)" },
+        ));
+    }
+    copy
+}
+
+fn buffer_budget(
+    t: &tok::Theme,
+    capture: &laqtah_contract::CaptureSettings,
+    memory: Option<&MemoryInfo>,
+) -> El {
+    let failed = memory.is_some_and(|memory| {
+        capture.replay_policy(memory).resolve(capture.replay_storage).is_err()
+    });
+    col()
+        .key("settings-recording-budget")
+        .w_full()
+        .gap(3.0)
+        .padding(12.0)
+        .child(text("Estimated replay RAM").font(type_::BODY).color(t.text).wrap())
+        .child(
+            text(buffer_budget_copy(capture, memory))
+                .font(CAPTION)
+                .color(if failed { tok::accent(3, true) } else { t.text_secondary })
+                .wrap(),
+        )
+}
+
+/// The disk note for a full session. Unlike a replay buffer, the session length is chosen by
+/// the person pressing Stop, so the bitrate estimate is a warning, not a fixed allocation.
+pub(crate) fn session_disk_copy(
+    capture: &laqtah_contract::CaptureSettings,
+    memory: Option<&MemoryInfo>,
+) -> String {
+    let tracks = capture.audio_track_count();
+    let mut copy = format!(
+        "Full session writes one MKV file to the library folder until you stop. At {} Mbps video + {} kbps × {} audio track{} one hour is about {:.0} MB; MKV was chosen so a crash or forced stop leaves a readable file.",
+        capture.video_bitrate_kbps / 1000,
+        capture.audio_bitrate_kbps,
+        tracks,
+        if tracks == 1 { "" } else { "s" },
+        capture.session_hour_megabytes(),
+    );
+    let Some(memory) = memory else {
+        copy.push_str(
+            " Connect to the recorder to see this machine's free space and the 2 GB minimum.",
+        );
+        return copy;
+    };
+    copy.push_str(&format!(
+        " {} MB is free in the library folder; full session recording requires at least {} MB to start.",
+        memory.disk_free_mb,
+        laqtah_contract::CaptureSettings::SESSION_MIN_DISK_MB as u64,
+    ));
+    if capture.session_hour_megabytes() > memory.disk_free_mb as f64 {
+        copy.push_str(" That free space holds less than one hour at this bitrate, so a long session can fill the disk.");
+    }
+    copy
+}
+
+/// A short start-time warning for the recording popover. The full explanation stays in Settings.
+pub(crate) fn session_disk_warning_copy(
+    capture: &laqtah_contract::CaptureSettings,
+    memory: Option<&MemoryInfo>,
+) -> Option<String> {
+    let memory = memory?;
+    if (memory.disk_free_mb as f64) < laqtah_contract::CaptureSettings::SESSION_MIN_DISK_MB {
+        return Some(format!(
+            "Full session recording needs at least {} MB free in the library folder; {} MB is available.",
+            laqtah_contract::CaptureSettings::SESSION_MIN_DISK_MB as u64,
+            memory.disk_free_mb
+        ));
+    }
+    (capture.session_hour_megabytes() > memory.disk_free_mb as f64).then(|| {
+        format!(
+            "One hour at this bitrate is about {:.0} MB; only {} MB is free in the library folder, so a long session can fill the disk.",
+            capture.session_hour_megabytes(),
+            memory.disk_free_mb
+        )
+    })
+}
+
+fn session_disk_note(
+    t: &tok::Theme,
+    capture: &laqtah_contract::CaptureSettings,
+    memory: Option<&MemoryInfo>,
+) -> El {
+    let warning = memory.is_some_and(|memory| {
+        (memory.disk_free_mb as f64) < laqtah_contract::CaptureSettings::SESSION_MIN_DISK_MB
+            || capture.session_hour_megabytes() > memory.disk_free_mb as f64
+    });
+    col()
+        .key("settings-session-disk")
+        .w_full()
+        .gap(3.0)
+        .padding(12.0)
+        .child(text("Full session disk use").font(type_::BODY).color(t.text).wrap())
+        .child(
+            text(session_disk_copy(capture, memory))
+                .font(CAPTION)
+                .color(if warning { tok::accent(3, true) } else { t.text_secondary })
+                .wrap(),
+        )
+}
+
+fn settings_audio_section(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+    match (&s.defaults, &s.capabilities) {
+        (Some(defaults), Some(caps)) => {
+            audio_settings(t, kit, s, caps, &defaults.capture, overlays)
+        }
+        _ => {
+            let message = if s.connection == Connection::Offline {
+                "Connect to the recorder to change audio settings."
+            } else {
+                s.defaults_error.as_deref().unwrap_or("Loading audio options…")
+            };
+            settings_group(t, "Audio", [settings_message(message, t.text_secondary)])
+        }
+    }
+}
+
+fn resolution_label(quality: Quality) -> String {
+    let standard = matches!(quality.height, 360 | 480 | 720 | 1080 | 1440 | 2160);
+    if standard || u64::from(quality.width) * 9 == u64::from(quality.height) * 16 {
+        format!("{}p", quality.height)
+    } else {
+        format!("{} × {}", quality.width, quality.height)
+    }
+}
+
+/// The longer Medal-style name used inside the resolution menu.
+fn resolution_name(quality: Quality) -> String {
+    match quality.height {
+        360 => "Low (360p)".to_string(),
+        480 => "Medium (480p)".to_string(),
+        720 => "High (720p)".to_string(),
+        1080 => "Full HD (1080p)".to_string(),
+        1440 => "QHD 2K (1440p)".to_string(),
+        2160 => "UHD 4K (2160p)".to_string(),
+        _ => resolution_label(quality),
+    }
+}
+
+fn fps_label(quality: Quality) -> String {
+    format!("{} FPS", quality.fps)
+}
+
+/// The named preset rows the quality menus offer. A preset always changes resolution, frame
+/// rate and bitrate together. Matching is derived from the three values, so any manual edit
+/// naturally shows as Custom without storing a separate "preset" flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QualityPreset {
+    label: &'static str,
+    quality: Quality,
+    bitrate_kbps: u32,
+}
+
+const QUALITY_PRESETS: [QualityPreset; 6] = [
+    QualityPreset {
+        label: "Low (360p30, 3 Mbps)",
+        quality: Quality { width: 640, height: 360, fps: 30 },
+        bitrate_kbps: 3_000,
+    },
+    QualityPreset {
+        label: "Standard (720p30, 7 Mbps)",
+        quality: Quality { width: 1280, height: 720, fps: 30 },
+        bitrate_kbps: 7_000,
+    },
+    QualityPreset {
+        label: "High (1080p30, 15 Mbps)",
+        quality: Quality { width: 1920, height: 1080, fps: 30 },
+        bitrate_kbps: 15_000,
+    },
+    QualityPreset {
+        label: "Smooth (1080p60, 20 Mbps)",
+        quality: Quality { width: 1920, height: 1080, fps: 60 },
+        bitrate_kbps: 20_000,
+    },
+    QualityPreset {
+        label: "QHD (1440p60, 25 Mbps)",
+        quality: Quality { width: 2560, height: 1440, fps: 60 },
+        bitrate_kbps: 25_000,
+    },
+    QualityPreset {
+        label: "4K (2160p30, 50 Mbps)",
+        quality: Quality { width: 3840, height: 2160, fps: 30 },
+        bitrate_kbps: 50_000,
+    },
+];
+
+pub(crate) const CUSTOM_PRESET_LABEL: &str = "Custom";
+
+fn matching_quality_preset(capture: &laqtah_contract::CaptureSettings) -> Option<QualityPreset> {
+    QUALITY_PRESETS.into_iter().find(|preset| {
+        preset.quality == capture.quality && preset.bitrate_kbps == capture.video_bitrate_kbps
+    })
+}
+
+/// The preset name shown by the quality menus, or `Custom` after a manual change.
+pub(crate) fn quality_preset_label(capture: &laqtah_contract::CaptureSettings) -> &'static str {
+    matching_quality_preset(capture).map_or(CUSTOM_PRESET_LABEL, |preset| preset.label)
+}
+
+fn quality_preset_select(
+    kit: &Kit,
+    s: &State,
+    key: &'static str,
+    capture: &laqtah_contract::CaptureSettings,
+    appearance: SelectAppearance,
+    overlays: &mut Vec<El>,
+) -> El {
+    let supported = s.capabilities.as_ref().map(|caps| caps.qualities.as_slice());
+    let mut options: Vec<(String, RecordingChange)> = QUALITY_PRESETS
+        .into_iter()
+        .filter(|preset| supported.is_none_or(|qualities| qualities.contains(&preset.quality)))
+        .map(|preset| {
+            (
+                preset.label.to_string(),
+                RecordingChange::QualityPreset {
+                    quality: preset.quality,
+                    bitrate_kbps: preset.bitrate_kbps,
+                },
+            )
+        })
+        .collect();
+    // The Custom row keeps the select responsive but changes nothing: the user edits the
+    // resolution, frame rate or bitrate rows below.
+    options.push((
+        CUSTOM_PRESET_LABEL.to_string(),
+        RecordingChange::QualityPreset {
+            quality: capture.quality,
+            bitrate_kbps: capture.video_bitrate_kbps,
+        },
+    ));
+    recording_select(
+        kit,
+        s,
+        (key, "Quality preset", appearance),
+        options,
+        RecordingChange::QualityPreset {
+            quality: capture.quality,
+            bitrate_kbps: capture.video_bitrate_kbps,
+        },
+        quality_preset_label(capture).to_string(),
+        overlays,
+    )
+}
+
+fn quality_selects(
+    kit: &Kit,
+    s: &State,
+    ([resolution_key, fps_key], appearance): ([&'static str; 2], SelectAppearance),
+    current: Quality,
+    overlays: &mut Vec<El>,
+) -> [El; 2] {
+    let mut resolutions =
+        s.capabilities.as_ref().map_or_else(Vec::new, |caps| caps.qualities.clone());
+    let mut rates: Vec<_> = resolutions
+        .iter()
+        .copied()
+        .filter(|quality| (quality.width, quality.height) == (current.width, current.height))
+        .collect();
+    rates.sort_by_key(|quality| quality.fps);
+    rates.dedup_by_key(|quality| quality.fps);
+    // Choose the nearest supported frame rate if a resolution lacks the current one.
+    resolutions
+        .sort_by_key(|quality| (quality.height, quality.width, quality.fps.abs_diff(current.fps)));
+    resolutions.dedup_by_key(|quality| (quality.width, quality.height));
+    [
+        recording_select(
+            kit,
+            s,
+            (resolution_key, "Resolution", appearance),
+            resolutions
+                .into_iter()
+                .map(|quality| (resolution_name(quality), RecordingChange::Quality(quality)))
+                .collect(),
+            RecordingChange::Quality(current),
+            resolution_name(current),
+            overlays,
+        ),
+        recording_select(
+            kit,
+            s,
+            (fps_key, "Frame rate", appearance),
+            rates
+                .into_iter()
+                .map(|quality| (fps_label(quality), RecordingChange::Quality(quality)))
+                .collect(),
+            RecordingChange::Quality(current),
+            fps_label(current),
+            overlays,
+        ),
+    ]
+}
+
+fn replay_options(caps: &laqtah_contract::Capabilities) -> Vec<(String, RecordingChange)> {
+    caps.replay_seconds_options
+        .iter()
+        .map(|&seconds| {
+            (duration_label(f64::from(seconds)), RecordingChange::ReplaySeconds(seconds))
+        })
+        .collect()
+}
+
+/// Codecs the connected engine can encode. An empty or missing capability list means the
+/// backend did not report one; offer every codec and let the engine validate at start.
+fn supported_codecs(s: &State) -> Vec<VideoCodec> {
+    s.capabilities
+        .as_ref()
+        .map(|caps| caps.video_codecs.clone())
+        .filter(|codecs| !codecs.is_empty())
+        .unwrap_or_else(|| VideoCodec::ALL.to_vec())
+}
+
+fn codec_select(
+    kit: &Kit,
+    s: &State,
+    key: &'static str,
+    appearance: SelectAppearance,
+    current: VideoCodec,
+    overlays: &mut Vec<El>,
+) -> El {
+    recording_select(
+        kit,
+        s,
+        (key, "Codec", appearance),
+        supported_codecs(s)
+            .into_iter()
+            .map(|codec| (codec.label().to_string(), RecordingChange::Codec(codec)))
+            .collect(),
+        RecordingChange::Codec(current),
+        current.label().to_string(),
+        overlays,
+    )
+}
+
+fn encoder_select(
+    kit: &Kit,
+    s: &State,
+    key: &'static str,
+    appearance: SelectAppearance,
+    current: VideoEncoder,
+    overlays: &mut Vec<El>,
+) -> El {
+    recording_select(
+        kit,
+        s,
+        (key, "Encoder", appearance),
+        VideoEncoder::ALL
+            .into_iter()
+            .map(|encoder| (encoder.label().to_string(), RecordingChange::Encoder(encoder)))
+            .collect(),
+        RecordingChange::Encoder(current),
+        current.label().to_string(),
+        overlays,
+    )
+}
+
+fn bitrate_select(
+    kit: &Kit,
+    s: &State,
+    key: &'static str,
+    appearance: SelectAppearance,
+    current: u32,
+    overlays: &mut Vec<El>,
+) -> El {
+    let mut options =
+        s.capabilities.as_ref().map(|caps| caps.video_bitrate_options.clone()).unwrap_or_default();
+    if options.is_empty() {
+        options =
+            vec![3_000, 5_000, 7_000, 10_000, 15_000, 20_000, 25_000, 30_000, 50_000, 100_000];
+    }
+    recording_select(
+        kit,
+        s,
+        (key, "Video bitrate", appearance),
+        options
+            .into_iter()
+            .map(|kbps| (bitrate_label(kbps), RecordingChange::VideoBitrate(kbps)))
+            .collect(),
+        RecordingChange::VideoBitrate(current),
+        bitrate_label(current),
+        overlays,
+    )
+}
+
+fn bitrate_label(kbps: u32) -> String {
+    if kbps.is_multiple_of(1000) { format!("{} Mbps", kbps / 1000) } else { format!("{kbps} kbps") }
+}
+
+fn recording_select(
+    kit: &Kit,
+    s: &State,
+    (key, label, appearance): (&'static str, &'static str, SelectAppearance),
+    options: Vec<(String, RecordingChange)>,
+    current: RecordingChange,
+    fallback: String,
+    overlays: &mut Vec<El>,
+) -> El {
+    let labels: Vec<&str> = options.iter().map(|(label, _)| label.as_str()).collect();
+    let selected =
+        options.iter().find(|(_, value)| *value == current).map(|(label, _)| label.as_str());
+    let select = Select::new(format!("settings-{key}"), &labels)
+        .appearance(appearance)
+        .width(218.0)
+        .label(label)
+        .current(selected)
+        .placeholder(fallback)
+        .disabled(!s.can_change_capture() || options.is_empty())
+        .open(s.settings_menu.as_deref() == Some(key))
+        .on_toggle(move |s: &mut State| {
+            s.settings_menu = (s.settings_menu.as_deref() != Some(key)).then(|| key.to_string());
+        })
+        .on_close(|s: &mut State| s.settings_menu = None);
+    select
+        .on_choose(move |s: &mut State, choice, _| {
+            s.settings_menu = None;
+            if let Some((_, value)) = options.iter().find(|(label, _)| label == choice)
+                && *value != current
+            {
+                s.change_recording(value.clone());
+            }
+        })
+        .build(kit, overlays)
+}
+
+fn audio_settings(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    caps: &laqtah_contract::Capabilities,
+    capture: &laqtah_contract::CaptureSettings,
+    overlays: &mut Vec<El>,
+) -> El {
+    // The Medal-like card is the shipping layout. LAQTAH_AUDIO_VARIANT=2 or 3 previews the
+    // alternative two-pane and step-card layouts; no env var is needed for the default.
+    let variant = std::env::var("LAQTAH_AUDIO_VARIANT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u8>().ok())
+        .unwrap_or(1);
+    crate::audio_design::audio_settings_variant(
+        variant,
+        t,
+        kit,
+        caps,
+        capture,
+        s.audio_mode,
+        s.settings_menu.as_deref() == Some("settings-audio-mode"),
+        s.settings_menu.as_deref() == Some("settings-audio-microphone"),
+        s.audio_sources_expanded,
+        s.mic_level,
+        s.mic_level_reason.as_deref(),
+        s.connection != Connection::Ready || s.settings_saving,
+        s.running(),
+        overlays,
+    )
+}
+
+fn storage_limit_select(kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+    const KEY: &str = "storage-limit";
+    const GB: u64 = 1024 * 1024 * 1024;
+    let current = s.library.as_ref().and_then(|info| info.limit_bytes);
+    let mut options = vec![0, 5, 10, 25, 50, 100, 250, 500, 1000];
+    if let Some(gigabytes) = current.and_then(|bytes| u32::try_from(bytes / GB).ok()) {
+        options.push(gigabytes);
+        options.sort_unstable();
+        options.dedup();
+    }
+    let labels: Vec<_> = options
+        .iter()
+        .map(|&gb| if gb == 0 { "No limit".into() } else { format!("{gb} GB") })
+        .collect();
+    let selected = options
+        .iter()
+        .position(|&gb| current == Some(u64::from(gb) * GB))
+        .map(|index| labels[index].as_str());
+    Select::new(KEY, &labels)
+        .appearance(SelectAppearance::Field)
+        .width(218.0)
+        .label("Storage limit")
+        .current(selected)
+        .placeholder(storage_limit_label(current))
+        .disabled(s.connection != Connection::Ready || s.library.is_none() || s.settings_saving)
+        .open(s.settings_menu.as_deref() == Some(KEY))
+        .on_toggle(|s: &mut State| {
+            s.settings_menu = (s.settings_menu.as_deref() != Some(KEY)).then(|| KEY.to_string());
+        })
+        .on_close(|s: &mut State| s.settings_menu = None)
+        .on_choose(move |s: &mut State, label, _| {
+            s.settings_menu = None;
+            if let Some(index) = labels.iter().position(|option| option == label) {
+                let gb = options[index];
+                if current != Some(u64::from(gb) * GB) {
+                    s.set_storage_limit(gb);
+                }
+            }
+        })
+        .build(kit, overlays)
+}
+
+fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+    use SettingsSection::*;
+    use rune_theme_opencode::icons;
+
+    let search = TextInput::new(&s.settings_search)
+        .width(None)
+        .label("Search settings")
+        .placeholder("Search settings")
+        .clear_button()
+        .on_edit(|s: &mut State| &mut s.settings_search)
+        .on_change(|s: &mut State, tx| {
+            s.settings_menu = None;
+            tx.scroll_to_y("settings-search-results", 0.0);
+        })
+        .build(kit)
+        .key("settings-search");
+
+    let mut sidebar = Sidebar::new()
+        .label("Settings")
+        .inset(10.0)
+        .header(col().gap(10.0).child(text("Settings").font(HEADING).color(t.text)).child(search))
+        .header_padding(10.0, 16.0)
+        .row_gap(4.0);
+    let query = s.settings_search.text.to_lowercase();
+    let searching = !query.trim().is_empty();
+    let mut results = Vec::new();
+    let mut scroll_key = "settings-recording";
+    let sections: &[SettingsSearchSection] = &[
+        (
+            Recording,
+            "Recording",
+            &icons::OUTLINE_VIDEO,
+            "settings-recording",
+            &[
+                ("Recording mode", "replay buffer full session continuous"),
+                ("Capture target", "screen game window monitor"),
+                ("Quality preset", "preset quality low standard high smooth qhd 4k custom"),
+                ("Resolution", "quality"),
+                ("Frame rate", "fps hz"),
+                ("Codec", "video h264 hevc av1 vp8 vp9"),
+                ("Encoder", "gpu cpu hardware software"),
+                ("Replay length", "duration buffer"),
+                ("Replay storage", "storage disk ram memory auto replay ring"),
+                ("Estimated replay RAM", "memory budget guard ram disk"),
+                ("Video bitrate", "quality mbps"),
+                ("Record detected games automatically", "auto record"),
+            ],
+        ),
+        (
+            Audio,
+            "Audio",
+            &icons::WAVEFORM,
+            "settings-audio",
+            &[
+                (
+                    "Recording audio",
+                    "recording mode all pc audio devices apps application device output speaker",
+                ),
+                ("Microphone", "device input mic level test mono"),
+                ("Mono input", "microphone single channel downmix"),
+                ("Separate audio tracks", "mix combined playback track"),
+            ],
+        ),
+        (
+            Library,
+            "Library",
+            &icons::FOLDER,
+            "settings-library",
+            &[
+                ("Change folder", "path location"),
+                ("Used and free space", "disk"),
+                ("Storage limit", "disk quota"),
+            ],
+        ),
+        (
+            Desktop,
+            "Desktop",
+            &icons::KEYBOARD,
+            "settings-desktop",
+            &[
+                ("Global save key", "shortcut hotkey keybind"),
+                ("Clip keys", "shortcut hotkey duration 30 60 120 add remove"),
+                ("Tray", ""),
+                ("Notifications", ""),
+                ("Save sound", "chime tone audio feedback success failure"),
+            ],
+        ),
+        (
+            Environment,
+            "Environment",
+            &icons::MONITOR,
+            "settings-environment",
+            &[("Refresh devices", ""), ("Engine", "version")],
+        ),
+    ];
+    for &(section, label, icon, key, controls) in sections {
+        let selected = s.settings_section == section;
+        if selected {
+            scroll_key = key;
+        }
+        let nav_row = || {
+            SidebarRow::new(label)
+                .icon(icon)
+                .on_select(move |s: &mut State, _| s.select_settings_section(section))
+        };
+        sidebar = sidebar
+            .child(nav_row().selected(selected && !searching).build(kit).key(format!("{key}-nav")));
+        if searching {
+            let matches = |keywords: &str| {
+                let keywords = keywords.to_lowercase();
+                query.split_whitespace().all(|term| keywords.contains(term))
+            };
+            let matching_controls = controls
+                .iter()
+                .filter(|(control, aliases)| matches(&format!("{label} {control} {aliases}")))
+                .map(|(control, _)| *control)
+                .collect::<Vec<_>>();
+            if !matching_controls.is_empty() {
+                results.push(
+                    nav_row()
+                        .subtitle(matching_controls.join(" · "))
+                        .build(kit)
+                        .key(format!("{key}-result")),
+                );
+            }
+        }
+    }
+
+    let section = if searching {
+        scroll_key = "settings-search-results";
+        if results.is_empty() {
+            section(t, "No matching settings")
+        } else {
+            col().gap(4.0).children(results)
+        }
+    } else {
+        match s.settings_section {
+            Recording => recording_settings(t, kit, s, overlays),
+            Audio => settings_audio_section(t, kit, s, overlays),
+            Library => settings_library(t, kit, s, overlays),
+            Desktop => settings_desktop(t, kit, s, overlays),
+            Environment => settings_environment(t, kit, s),
+        }
+    };
+    let mut body = col().grow(1.0).min_w(0.0).min_h(0.0).padding(22.0).gap(12.0);
+    if s.settings_saving {
+        body = body.child(text("Saving…").font(CAPTION).color(t.text_secondary));
+    }
+    if let Some(notice) = &s.notice {
+        body = body.child(notice_bar(kit, notice));
+    }
+    row()
+        .w_full()
+        .h_full()
+        .child(sidebar.build(kit).w(166.0).border_sides([0.0, 1.0, 0.0, 0.0], t.card_border))
+        .child(
+            body.child(
+                col()
+                    .key(scroll_key)
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .scroll_edge_fade(12.0)
+                    .child(section),
+            ),
+        )
+}
+
+/// A Settings section and the words its controls answer to, for the search.
+type SettingsSearchSection = (
+    SettingsSection,
+    &'static str,
+    &'static rune::Icon,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+
+fn settings_library(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+    let folder = s.library.as_ref().map(|info| info.root.as_str()).unwrap_or("Folder unavailable");
+    settings_group(
+        t,
+        "Library",
+        [
+            settings_row(
+                t,
+                folder,
+                Button::new("Change folder…")
+                    .disabled(!s.can_change_capture())
+                    .on_press_tx(State::choose_library)
+                    .build(kit)
+                    .key("settings-library-folder"),
+            ),
+            settings_value(
+                t,
+                "Used",
+                bytes_label(s.library.as_ref().and_then(|info| info.used_bytes)),
+            ),
+            settings_value(
+                t,
+                "Free",
+                bytes_label(s.library.as_ref().and_then(|info| info.free_bytes)),
+            ),
+            settings_row(t, "Storage limit", storage_limit_select(kit, s, overlays)),
+            settings_message(
+                "At the limit, new replay saves pause until you free space or raise the limit. Saved clips are kept.",
+                t.text_secondary,
+            ),
+        ],
+    )
+    .key("settings-library-group")
+}
+
+fn shortcut_key_button(
+    kit: &Kit,
+    key: String,
+    trigger: Option<&str>,
+    capturing: bool,
+    held: Option<rune::Mods>,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let keys = if capturing {
+        held.map_or_else(Vec::new, rune::modifier_keycaps)
+    } else {
+        trigger.map_or_else(Vec::new, |trigger| {
+            trigger
+                .parse::<rune::Shortcut>()
+                .map_or_else(|_| vec![trigger.to_owned()], |shortcut| shortcut.keycaps())
+        })
+    };
+    let field_label = if capturing { "Press shortcut" } else { "Record shortcut" };
+    let accessible = format!(
+        "Save replay shortcut, {}",
+        if keys.is_empty() { field_label.to_owned() } else { keys.join(" ") }
+    );
+    let field_keycaps = (!keys.is_empty()).then(|| Keybind::new(&keys).build(kit));
+    Button::new(accessible)
+        .variant(ButtonVariant::Outline)
+        .help("Click, then press the keys. Esc clears this binding.")
+        .label_with(move |font, ink| {
+            field_keycaps.unwrap_or_else(|| text(field_label).font(font).color(ink))
+        })
+        .on_press(on_press)
+        .build(kit)
+        .on_physical_input(|s: &mut State, event, _| s.capture_replay_shortcut(event))
+        .key(key)
+        .w(218.0)
+        .h(32.0)
+        .justify_start()
+}
+
+fn shortcut_seconds_select(
+    kit: &Kit,
+    s: &State,
+    key: String,
+    seconds: u32,
+    on_choose: impl Fn(&mut State, u32) + Clone + 'static,
+    overlays: &mut Vec<El>,
+) -> El {
+    const LABELS: [&str; 3] = ["30 seconds", "60 seconds", "120 seconds"];
+    const VALUES: [u32; 3] = laqtah_contract::SAVE_SHORTCUT_SECONDS;
+    let selected =
+        LABELS.iter().zip(VALUES).find(|(_, value)| *value == seconds).map(|(label, _)| *label);
+    let toggle_key = key.clone();
+    let open = s.settings_menu.as_deref() == Some(key.as_str());
+    Select::new(key, &LABELS)
+        .appearance(SelectAppearance::Field)
+        .width(132.0)
+        .label("Clip length")
+        .current(selected)
+        .placeholder(format!("{seconds} seconds"))
+        .disabled(s.connection != Connection::Ready)
+        .open(open)
+        .on_toggle(move |s: &mut State| {
+            s.settings_menu = (s.settings_menu.as_deref() != Some(toggle_key.as_str()))
+                .then(|| toggle_key.clone());
+        })
+        .on_close(|s: &mut State| s.settings_menu = None)
+        .on_choose(move |s: &mut State, choice, _| {
+            s.settings_menu = None;
+            if let Some((_, value)) = LABELS.iter().zip(VALUES).find(|(label, _)| **label == choice)
+            {
+                on_choose(s, value);
+            }
+        })
+        .build(kit, overlays)
+}
+
+fn settings_desktop(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+    let desktop = s.desktop.as_ref();
+    let pending = desktop.is_some_and(|status| status.shortcut_pending);
+    let online = s.connection == Connection::Ready;
+    let displayed = s.displayed_shortcuts();
+    let primary = displayed.iter().find(|shortcut| shortcut.is_primary()).cloned();
+    let primary_trigger = primary.as_ref().map(|shortcut| shortcut.trigger.as_str());
+    let primary_keys = primary_trigger.map_or_else(Vec::new, |trigger| {
+        trigger
+            .parse::<rune::Shortcut>()
+            .map_or_else(|_| vec![trigger.to_owned()], |shortcut| shortcut.keycaps())
+    });
+    let capturing_primary = s.capturing_primary_shortcut();
+    let field_keys = if capturing_primary {
+        s.replay_shortcut_modifiers.map_or_else(Vec::new, rune::modifier_keycaps)
+    } else {
+        primary_keys
+    };
+    let field_label = if capturing_primary { "Press shortcut" } else { "Not registered" };
+    let field_keycaps = (!field_keys.is_empty()).then(|| Keybind::new(&field_keys).build(kit));
+    let recorder = Button::new(format!(
+        "Save replay shortcut, {}",
+        if field_keys.is_empty() { field_label.to_owned() } else { field_keys.join(" ") }
+    ))
+    .variant(ButtonVariant::Outline)
+    .help("Click, then press the keys. Esc clears every binding.")
+    .disabled(!online || pending)
+    .label_with(move |font, ink| {
+        field_keycaps.unwrap_or_else(|| text(field_label).font(font).color(ink))
+    })
+    .on_press(State::begin_replay_shortcut_capture)
+    .build(kit)
+    .on_physical_input(|s: &mut State, event, _| s.capture_replay_shortcut(event))
+    .key("configure-save-key")
+    .w(218.0)
+    .h(32.0)
+    .justify_start();
+
+    let any_saved = desktop.is_some_and(|status| !status.shortcuts.is_empty());
+    let mut shortcuts = vec![
+        settings_row(t, "Global save key", recorder),
+        settings_message(
+            "The primary key saves the full replay buffer. Clip keys save only their chosen length.",
+            t.text_secondary,
+        ),
+    ];
+
+    for (index, shortcut) in s.extra_shortcuts().iter().enumerate() {
+        let trigger = shortcut.trigger.clone();
+        let seconds = shortcut.seconds.unwrap_or(laqtah_contract::SAVE_SHORTCUT_SECONDS[0]);
+        let capturing = s.capturing_extra_shortcut(&trigger);
+        let capture_trigger = trigger.clone();
+        let key_button = shortcut_key_button(
+            kit,
+            format!("shortcut-row-{index}-key"),
+            Some(&trigger),
+            capturing,
+            s.replay_shortcut_modifiers,
+            move |s: &mut State| s.begin_extra_shortcut_capture(seconds, capture_trigger.clone()),
+        );
+        let select_trigger = trigger.clone();
+        let length = shortcut_seconds_select(
+            kit,
+            s,
+            format!("shortcut-row-{index}-seconds"),
+            seconds,
+            move |s: &mut State, seconds| s.set_extra_shortcut_seconds(&select_trigger, seconds),
+            overlays,
+        );
+        let remove_trigger = trigger.clone();
+        let remove = Button::new("Remove")
+            .variant(ButtonVariant::Ghost)
+            .disabled(!online)
+            .on_press(move |s: &mut State| s.remove_extra_shortcut(&remove_trigger))
+            .build(kit)
+            .key(format!("shortcut-row-{index}-remove"));
+        shortcuts.push(settings_row(
+            t,
+            &format!("Clip key {}", index + 1),
+            row().gap(8.0).center_y().child(length).child(key_button).child(remove),
+        ));
+    }
+
+    for (index, draft) in s.shortcut_drafts.iter().enumerate() {
+        let seconds = draft.seconds;
+        let capturing = s.capturing_shortcut_draft(index);
+        let key_button = shortcut_key_button(
+            kit,
+            format!("shortcut-draft-{index}-key"),
+            None,
+            capturing,
+            s.replay_shortcut_modifiers,
+            move |s: &mut State| s.begin_shortcut_draft_capture(index),
+        );
+        let length = shortcut_seconds_select(
+            kit,
+            s,
+            format!("shortcut-draft-{index}-seconds"),
+            seconds,
+            move |s: &mut State, seconds| s.set_shortcut_draft_seconds(index, seconds),
+            overlays,
+        );
+        let remove = Button::new("Remove")
+            .variant(ButtonVariant::Ghost)
+            .disabled(!online)
+            .on_press(move |s: &mut State| s.remove_shortcut_draft(index))
+            .build(kit)
+            .key(format!("shortcut-draft-{index}-remove"));
+        shortcuts.push(settings_row(
+            t,
+            &format!("New clip key {}", index + 1),
+            row().gap(8.0).center_y().child(length).child(key_button).child(remove),
+        ));
+    }
+
+    shortcuts.push(
+        row()
+            .w_full()
+            .min_h(36.0)
+            .px(12.0)
+            .gap(8.0)
+            .center_y()
+            .justify_end()
+            .child(
+                Button::new("Add clip key")
+                    .disabled(
+                        !online
+                            || pending
+                            || s.shortcut_drafts.len() + displayed.len()
+                                >= laqtah_contract::MAX_SAVE_SHORTCUTS,
+                    )
+                    .on_press(State::add_shortcut_draft)
+                    .build(kit)
+                    .key("shortcut-add"),
+            )
+            .child(
+                Button::new("Clear all keys")
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(!online || !(pending || any_saved))
+                    .on_press(State::disable_shortcut)
+                    .build(kit)
+                    .key("disable-save-key"),
+            ),
+    );
+    shortcuts.extend([
+        settings_value(t, "Play / pause", "Space"),
+        settings_value(t, "Mute preview", "M"),
+        settings_value(t, "Seek back / forward", "← / →"),
+    ]);
+    for message in [
+        desktop.and_then(|status| status.shortcut_error.as_deref()),
+        s.replay_shortcut_error.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        shortcuts.push(settings_message(message, tok::accent(2, true)));
+    }
+    if pending {
+        shortcuts.push(settings_message("Waiting for desktop approval…", t.text_secondary));
+    }
+
+    let mut desktop_rows = vec![
+        settings_value(
+            t,
+            "Tray",
+            if desktop.is_some_and(|status| status.tray) { "Available" } else { "Unavailable" },
+        ),
+        settings_value(
+            t,
+            "Notifications",
+            if desktop.is_some_and(|status| status.notifications) {
+                "Available"
+            } else {
+                "Unavailable"
+            },
+        ),
+    ];
+    if let Some(status) = desktop {
+        if let Some(message) = &status.notification_error {
+            desktop_rows.push(settings_message(message, tok::accent(2, true)));
+        }
+    }
+
+    let save_sound = desktop.is_some_and(|status| status.save_sound);
+    let save_sound_group = settings_group(
+        t,
+        "Save feedback",
+        [
+            settings_row(
+                t,
+                "Save sound",
+                Switch::new(save_sound)
+                    .standard()
+                    .label("Save sound")
+                    .hide_label()
+                    .disabled(!online || desktop.is_none() || s.settings_saving)
+                    .on_toggle(move |s: &mut State| s.set_save_sound(!save_sound))
+                    .build(kit)
+                    .key("settings-save-sound"),
+            ),
+            settings_message(
+                "Play a short success or failure chime when a replay is saved.",
+                t.text_secondary,
+            ),
+        ],
+    );
+
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(settings_message(
+            "These keys work from inside a game. Click a key field, then press the combination.",
+            t.text_secondary,
+        ))
+        .child(settings_group(t, "Save keys", shortcuts).key("settings-shortcuts"))
+        .child(save_sound_group)
+        .child(settings_group(t, "Desktop", desktop_rows))
+}
+
+fn settings_environment(t: &tok::Theme, kit: &Kit, s: &State) -> El {
+    let online = s.connection == Connection::Ready;
+    let mut environment_rows = vec![settings_row(
+        t,
+        "Devices",
+        Button::new("Refresh devices")
+            .disabled(!online || s.settings_saving)
+            .on_press(|s: &mut State| s.show(View::Settings))
+            .build(kit)
+            .key("settings-refresh-devices"),
+    )];
+    if let Some(caps) = &s.capabilities {
+        environment_rows.push(settings_value(
+            t,
+            "Engine",
+            format!("{} {}", caps.engine, caps.engine_version),
+        ));
+        if let Some(warning) = &caps.audio_source_warning {
+            environment_rows.push(settings_message(warning, tok::accent(3, true)));
+        }
+    }
+    if let Some(error) = &s.connection_error {
+        environment_rows.push(settings_message(error, tok::accent(2, true)));
+    }
+    settings_group(t, "Environment", environment_rows)
+}
+
+// ------------------------------------------------------------------ pieces
+
+/// The small "Game · 12:34" line under the recording status. The buffer percentage is not
+/// repeated here; the timer measures the session, not the replay window.
+pub(crate) fn session_line(capture: &laqtah_contract::CaptureState) -> String {
+    let game = capture
+        .settings
+        .as_ref()
+        .and_then(|settings| settings.game_name.as_deref())
+        .or(capture.detected_game.as_deref())
+        .map(str::trim)
+        .filter(|game| !game.is_empty())
+        .unwrap_or("No game detected");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let elapsed = capture.started_at_unix.map_or(0, |started| now.saturating_sub(started));
+    format!("{game} · {}", duration_label(elapsed as f64))
+}
+
+struct StatusCopy {
+    title: String,
+    detail: Option<String>,
+    color: Color,
+}
+
+fn status_copy(t: &tok::Theme, s: &State) -> StatusCopy {
+    let status = s.status();
+    let color = if s.connection == Connection::Offline {
+        tok::accent(2, true)
+    } else {
+        match status {
+            CaptureStatus::Stopped => t.indicator,
+            CaptureStatus::Starting | CaptureStatus::Filling => tok::accent(3, true),
+            CaptureStatus::Ready => tok::accent(4, true),
+            CaptureStatus::Recording => tok::accent(2, true),
+            CaptureStatus::Saving => tok::accent(0, true),
+            CaptureStatus::Failed => tok::accent(2, true),
+        }
+    };
+
+    if s.connection == Connection::Offline {
+        return StatusCopy {
+            title: "Recorder offline".into(),
+            detail: s.connection_error.clone(),
+            color,
+        };
+    }
+    if s.connection == Connection::Connecting {
+        return StatusCopy {
+            title: "Opening the recorder".into(),
+            detail: None,
+            color: tok::accent(3, true),
+        };
+    }
+
+    let title = match s.pending {
+        Some(Pending::Start) => "Starting recorder".to_string(),
+        Some(Pending::Stop) => "Stopping recorder".into(),
+        Some(Pending::Save) => "Saving replay".into(),
+        _ => match status {
+            CaptureStatus::Stopped => "Ready when you are".into(),
+            CaptureStatus::Starting => "Starting recorder".into(),
+            CaptureStatus::Filling => "Filling the buffer".into(),
+            CaptureStatus::Ready => "Ready to save".into(),
+            CaptureStatus::Recording => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0);
+                let elapsed = s
+                    .capture
+                    .as_ref()
+                    .and_then(|capture| capture.started_at_unix)
+                    .map_or(0, |started| now.saturating_sub(started));
+                format!("Recording session · {}", duration_label(elapsed as f64))
+            }
+            CaptureStatus::Saving => "Saving replay".into(),
+            CaptureStatus::Failed => "Recording failed".into(),
+        },
+    };
+    let detail = if s.pending.is_none() && status == CaptureStatus::Failed {
+        Some(
+            s.capture
+                .as_ref()
+                .and_then(|capture| capture.error.clone())
+                .unwrap_or_else(|| "The recorder stopped unexpectedly.".into()),
+        )
+    } else {
+        None
+    };
+    StatusCopy { title: title.into(), detail, color }
+}
+
+fn page_header(t: &tok::Theme, title: &str, subtitle: &str, right: El) -> El {
+    let mut heading = col().grow(1.0).gap(3.0).child(text(title).font(DISPLAY).color(t.text));
+    if !subtitle.is_empty() {
+        heading = heading.child(text(subtitle).font(SUBTITLE).color(t.text_secondary).truncate());
+    }
+    row().w_full().gap(12.0).center_y().child(heading).child(right)
+}
+
+fn section(t: &tok::Theme, title: &str) -> El {
+    col()
+        .padding(16.0)
+        .gap(7.0)
+        .radius(tok::radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(text(title).font(type_::TITLE).color(t.text))
+}
+
+fn chip(kit: &Kit, label: &str, fg: Color) -> El {
+    let variant = if fg == tok::accent(2, true) {
+        BadgeVariant::Danger
+    } else if fg == tok::accent(3, true) {
+        BadgeVariant::Warning
+    } else if fg == tok::accent(4, true) {
+        BadgeVariant::Success
+    } else {
+        BadgeVariant::Neutral
+    };
+    Badge::new(label).variant(variant).standard().build(kit)
+}
+
+fn dot(color: Color) -> El {
+    el().w(8.0).h(8.0).radius(4.0).fill(color)
+}
+
+fn text_button(
+    kit: &Kit,
+    key: &'static str,
+    label: &'static str,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::GhostFaint)
+        .control_size(ControlSize::Small)
+        .on_press(on_press)
+        .build(kit)
+        .key(key)
+}
+
+fn notice_bar(kit: &Kit, notice: &crate::state::Notice) -> El {
+    let mut callout = if notice.error { Callout::danger() } else { Callout::success() }
+        .description(&notice.message);
+    if !notice.actions.is_empty() {
+        let mut actions = row().gap(6.0).center_y();
+        for action in &notice.actions {
+            actions = actions.child(match action {
+                crate::state::NoticeAction::ShowClip(clip_id) => {
+                    let clip_id = clip_id.clone();
+                    Button::new("Show in library")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| s.show_saved_clip(clip_id.clone()))
+                        .build(kit)
+                        .key("notice-show-clip")
+                }
+                crate::state::NoticeAction::OpenFolder(path) => {
+                    let path = path.clone();
+                    Button::new("Open folder")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| s.open_notice_folder(path.clone()))
+                        .build(kit)
+                        .key("notice-open-folder")
+                }
+            });
+        }
+        callout = callout.action(actions);
+    }
+    callout.build(kit)
+}

@@ -1,0 +1,20 @@
+[package]
+name = "laqtah-media"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+cpal = "0.18"
+laqtah-contract = { path = "../laqtah-contract" }
+laqtah-storage = { path = "../laqtah-storage" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Win32_Storage_FileSystem",
+] }

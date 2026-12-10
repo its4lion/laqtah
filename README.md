@@ -1,0 +1,162 @@
+# Laqtah · لقطة
+
+Local-first game clipper for Linux. Laqtah records quietly in the background, keeps a RAM
+replay buffer, and saves the recent past on demand. Capture uses
+[`gpu-screen-recorder`](https://github.com/dec05eba/gpu-screen-recorder) (GSR); `ffmpeg` and
+`ffprobe` handle probing, editing, playback and export.
+
+The project is migrating from the earlier Clip/GPUI implementation to Laqtah with a native
+Rune interface. Rune is pinned to a git revision; because Cargo ignores a dependency's own
+`[patch.crates-io]`, the workspace root patches the same crates (winit, sctk-adwaita,
+parley_engine, wgpu-hal, naga and the accesskit crates) from Rune's repository at that
+revision. The capture, controller, library and media crates are the working pipeline from
+the earlier Linux implementation; the Rune UI is now wired to the controller through the typed
+client.
+
+## Status
+
+- User-facing desktop text, tray labels and notifications now say Laqtah. New libraries live in
+  `~/Videos/Laqtah`; an existing `~/Videos/Clip` library is still used until the new folder
+  exists.
+- The Rune UI opens directly to Library. Hover over a sidebar icon to see its page name.
+  Settings shows the active capture, library and desktop status.
+- Laqtah uses the system's window frame and resize grips. The top bar groups the **Recording** menu
+  and its status, replay settings, and a quality menu with separate resolution and frame rate controls. Open **Replay** to set or change
+  the save shortcut. Approve the key in the desktop dialog. Change replay
+  length or quality while the recorder is stopped. Open
+  **Recording** to check the replay buffer, save a replay, or switch between a game window and a display.
+- Library cards show cached thumbnails and recording details. Select a card to watch the clip in a dialog over the Library,
+  inspect its recording and file details, then select **Open in Editor** to trim it, adjust
+  gain or mute individual tracks, and export an MP4.
+  Solo and preview mute apply during playback. Trim and mix changes are saved separately from
+  the original and support undo and redo within the editor session.
+- In **Settings**, choose the capture target, quality, replay duration, bitrate, audio
+  sources, and library folder. Recording changes apply to the next session. Manage the
+  global save key under **Desktop**.
+- A staged install was exercised on KDE Wayland with a short video-only replay, native
+  viewer, and trimmed export. Private-bus lifecycle and generated-media integration tests
+  cover tray actions, notification activation, and the mixed export. Live shortcut registration
+  and long-run measurements remain pending.
+- Windows is implemented in source (WGC + WASAPI + bundled FFmpeg) but has not been built or
+  run on Windows from this checkout. The active and validated target remains Linux, and no
+  Windows support is claimed until the gate in `plan/windows.md` is met.
+
+## Repository layout
+
+```text
+laqtah/
+├── Cargo.toml               workspace manifest
+├── rustfmt.toml
+├── crates/
+│   ├── laqtah-contract/     typed commands, replies, clip and edit data
+│   ├── laqtah-storage/      config, settings, atomic storage helpers, ids
+│   ├── laqtah-ipc/          private controller IPC and single-window activation
+│   ├── laqtah-media/        library, probing, editor, playback and exports
+│   ├── laqtah-session/      the managed GSR process
+│   ├── laqtah-capabilities/ capture targets, audio sources and qualities
+│   ├── laqtah-engine/       the Recorder contract and GSR/WGC adapters
+│   ├── laqtah-detect/       active-window game naming
+│   ├── laqtah-client/       typed controller client and process lifecycle
+│   ├── laqtah-controller/   controller, tray/notifications, diagnostics, selftest
+│   ├── laqtah-cli/          the laqtah binary and integration tests
+│   └── laqtah-ui/           the Rune interface (library)
+├── attic/                   archived GPUI Kit UI (reference only, not built)
+├── dist/                    Laqtah desktop entry, icon and install script
+├── plan/                    requirements, architecture, delivery and validation
+├── evidence/                results with the environment they were produced in
+└── .agents/skills/          project-local agent skills
+```
+
+Dependencies point downward; no lower crate imports the controller, CLI or UI. `attic/` is not
+a workspace member: it holds the previous `main.rs` and `ui/` modules so the Rune rewrite can
+reuse their behavior and tests as reference. It is never compiled.
+
+## How it fits together
+
+| Crate | Responsibility |
+| --- | --- |
+| `laqtah-contract` | Versioned typed protocol shared by the controller, CLI and UI |
+| `laqtah-storage` | Paths, settings transactions, atomic writes and clip ids |
+| `laqtah-ipc` | Private `0600` controller socket and single-window activation |
+| `laqtah-media` | Clip library, FFmpeg/FFprobe probing, audio peaks, playback, edit model and mixed exports |
+| `laqtah-session` | GSR subprocess supervision and save/stop requests over its private IPC |
+| `laqtah-capabilities` | Monitors/portals, audio devices, applications and quality options |
+| `laqtah-engine` | Platform `Recorder` contract; GSR on Linux, WGC + WASAPI + FFmpeg on Windows (source only, unvalidated) |
+| `laqtah-detect` | Turns the active window into a game name |
+| `laqtah-client` | Typed controller client, socket discovery and owned controller startup |
+| `laqtah-controller` | Owns the engine, library jobs, desktop tray/notifications, diagnostics and selftest |
+| `laqtah-cli` | The only binary: interface, controller, commands, doctor and selftest |
+| `laqtah-ui` | Rune interface library; uses the typed contract through `laqtah-client` and decodes the editor's preview through `laqtah-media` |
+
+The controller is a separate long-running process. Saved recordings are ordinary files with a
+sidecar; edits never modify the original. The interface never talks to the capture engine
+directly.
+
+## Build and run
+
+Requires a stable Rust toolchain. Real capture additionally needs `gpu-screen-recorder`, `ffmpeg`
+and `ffprobe` on `PATH`.
+
+```bash
+# workspace build
+cargo build --workspace
+
+# interface (starts the recorder if needed)
+cargo run -p laqtah-cli
+
+# background recorder only
+cargo run -p laqtah-cli -- controller run
+
+# one contract command against the running recorder
+cargo run -p laqtah-cli -- command '{"command":"status"}'
+
+# read-only environment report; no capture, permission prompt or controller launch
+cargo run -p laqtah-cli -- doctor
+cargo run -p laqtah-cli -- doctor --report /tmp/opencode/laqtah-diagnostics.json
+
+# capture feasibility checks
+cargo run -p laqtah-cli -- selftest --target DP-2 --report /tmp/selftest.json
+```
+
+## Checks
+
+```bash
+cargo fmt --all --check
+cargo build --workspace
+cargo test --workspace --lib
+cargo test -p laqtah-ui
+cargo test --no-run --workspace
+
+# headless UI render
+cargo run -p laqtah-cli -- --snap /tmp/opencode/laqtah.png --scene library
+```
+
+`--scene` accepts `library`, `library-filtered`, `library-grouped`, `editor`, `viewer`, `settings`, `settings-saved`, `recording`, `recording-menu`, `recording-game-window`, `saved` and `offline`.
+
+Integration tests live in `crates/laqtah-cli/tests/`. The `app` suite checks that the CLI can
+render the editor without starting the controller. Run the `lifecycle` private-bus fixtures,
+`workflow` generated-media tests, and `audio_tracks` live-capture tests deliberately during
+final validation. The live audio tests require a real graphical and audio session and play
+test tones.
+
+To validate a few seconds of real GSR replay capture with video only, select the monitor
+explicitly. The fixture stores its recordings in a temporary private directory.
+
+```bash
+LAQTAH_TEST_CAPTURE_TARGET=HDMI-A-1 cargo test -p laqtah-cli --test app \
+  the_gsr_selftest_saves_repeated_video_only_replays -- --ignored
+```
+
+
+## Archived UI (`attic/`)
+
+`attic/` is the old GPUI Kit interface, archived when Rune replaced it. It contains the former
+window, sidebar, library/editor/settings views, viewer and waveform code. It is reference
+material only: not a crate, not in `Cargo.toml`, not compiled, and not used by the build. Keep
+it until the Rune UI has equivalent behavior, then delete it.
+
+## Documentation
+
+- [plan/](plan/README.md) — product requirements, architecture, delivery and validation gates.
+- [evidence/](evidence/) — measured results including the environment used.
+- [AGENTS.md](AGENTS.md) — workspace rules and the crate dependency direction.

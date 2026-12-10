@@ -1,0 +1,16 @@
+[package]
+name = "laqtah-ui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+laqtah-client = { path = "../laqtah-client" }
+laqtah-contract = { path = "../laqtah-contract" }
+laqtah-ipc = { path = "../laqtah-ipc" }
+laqtah-media = { path = "../laqtah-media" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "aaab292d6a7c898cf88dedab8a7df5abec52f10d" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "aaab292d6a7c898cf88dedab8a7df5abec52f10d" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "aaab292d6a7c898cf88dedab8a7df5abec52f10d" }

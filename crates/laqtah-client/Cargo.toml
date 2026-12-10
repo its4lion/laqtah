@@ -1,0 +1,12 @@
+[package]
+name = "laqtah-client"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+laqtah-contract = { path = "../laqtah-contract" }
+laqtah-media = { path = "../laqtah-media" }
+laqtah-storage = { path = "../laqtah-storage" }
+serde_json = "1"

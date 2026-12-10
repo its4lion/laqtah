@@ -1,0 +1,50 @@
+[package]
+name = "laqtah-controller"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+cpal = "0.18"
+laqtah-capabilities = { path = "../laqtah-capabilities" }
+laqtah-client = { path = "../laqtah-client" }
+laqtah-contract = { path = "../laqtah-contract" }
+laqtah-detect = { path = "../laqtah-detect" }
+laqtah-engine = { path = "../laqtah-engine" }
+laqtah-ipc = { path = "../laqtah-ipc" }
+laqtah-media = { path = "../laqtah-media" }
+laqtah-storage = { path = "../laqtah-storage" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["tokio", "global_shortcuts"] }
+futures-util = "0.3"
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+laqtah-session = { path = "../laqtah-session" }
+libc = "0.2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "sync", "macros"] }
+zbus = "6"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Data_Xml_Dom",
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }

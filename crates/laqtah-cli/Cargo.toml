@@ -1,0 +1,32 @@
+[package]
+name = "laqtah-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "laqtah"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+laqtah-capabilities = { path = "../laqtah-capabilities" }
+laqtah-client = { path = "../laqtah-client" }
+laqtah-contract = { path = "../laqtah-contract" }
+laqtah-controller = { path = "../laqtah-controller" }
+laqtah-media = { path = "../laqtah-media" }
+laqtah-storage = { path = "../laqtah-storage" }
+laqtah-ui = { path = "../laqtah-ui" }
+serde_json = "1"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+laqtah-capabilities = { path = "../laqtah-capabilities" }
+laqtah-client = { path = "../laqtah-client" }
+laqtah-contract = { path = "../laqtah-contract" }
+laqtah-controller = { path = "../laqtah-controller" }
+laqtah-ipc = { path = "../laqtah-ipc" }
+laqtah-media = { path = "../laqtah-media" }
+laqtah-storage = { path = "../laqtah-storage" }
+libc = "0.2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "sync", "macros"] }
+zbus = "6"

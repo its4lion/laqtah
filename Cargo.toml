@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/laqtah-cli",
+    "crates/laqtah-ui",
+    "crates/laqtah-contract",
+    "crates/laqtah-storage",
+    "crates/laqtah-media",
+    "crates/laqtah-engine",
+    "crates/laqtah-session",
+    "crates/laqtah-capabilities",
+    "crates/laqtah-detect",
+    "crates/laqtah-client",
+    "crates/laqtah-controller",
+    "crates/laqtah-ipc",
+]
+
+
+# Rune's `[patch.crates-io]` sections are ignored when Rune is a git dependency, so the
+# workspace that builds it patches the same crates. parley_engine is required: rune-text
+# enables its `line-dictionaries` feature, which only the vendored copy has.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "aaab292d6a7c898cf88dedab8a7df5abec52f10d" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "aaab292d6a7c898cf88dedab8a7df5abec52f10d" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "aaab292d6a7c898cf88dedab8a7df5abec52f10d" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "aaab292d6a7c898cf88dedab8a7df5abec52f10d" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "aaab292d6a7c898cf88dedab8a7df5abec52f10d" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "aaab292d6a7c898cf88dedab8a7df5abec52f10d" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "aaab292d6a7c898cf88dedab8a7df5abec52f10d" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "aaab292d6a7c898cf88dedab8a7df5abec52f10d" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "aaab292d6a7c898cf88dedab8a7df5abec52f10d" }

@@ -1,0 +1,35 @@
+# Build output
+/target
+**/target
+node_modules
+
+# Generated packaging output
+/dist/windows/stage/
+/dist/windows/output/
+
+# Bundled sidecars staged locally, never committed
+/third_party/ffmpeg/
+/third_party/rnnoise/
+
+# Local capture / test artifacts
+*.log
+*.mp4
+*.mkv
+*.webm
+*.wav
+*.flac
+*.tmp
+*.bak
+*.swp
+*~
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key

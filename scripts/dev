@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Runs Laqtah in Rune's development loop from the workspace root.
+#
+#   scripts/dev                watch-and-restart (no `dx` needed)
+#   scripts/dev --mode hot     guarded live hot patching (needs dioxus-cli 0.7.10)
+#
+# The root manifest is a virtual workspace, so `rune dev` needs the app crate's manifest.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+exec rune dev --manifest-path crates/laqtah-cli/Cargo.toml "$@"
