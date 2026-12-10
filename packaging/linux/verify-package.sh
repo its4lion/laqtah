@@ -56,7 +56,9 @@ case "$artifact" in
       exit 1
     fi
     dpkg-deb --info "$artifact" >/dev/null
-    dpkg-deb --contents "$artifact" | grep -q './usr/bin/laqtah'
+    # Do not use `grep -q`: it closes the pipe after the first match, and with
+    # pipefail dpkg-deb's tar subprocess then fails with a write error.
+    dpkg-deb --contents "$artifact" | grep -F './usr/bin/laqtah' >/dev/null
     ;;
   *.rpm)
     if ! command -v rpm >/dev/null 2>&1; then
@@ -64,7 +66,7 @@ case "$artifact" in
       exit 1
     fi
     rpm -qip "$artifact" >/dev/null
-    rpm -qlp "$artifact" | grep -q '/usr/bin/laqtah'
+    rpm -qlp "$artifact" | grep -F '/usr/bin/laqtah' >/dev/null
     ;;
 esac
 
