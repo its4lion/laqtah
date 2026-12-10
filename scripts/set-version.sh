@@ -41,4 +41,4 @@ if not changed:
 print(f"Set {version} in {', '.join(changed)}")
 PY
 
-cargo metadata --format-version 1 --no-deps >/dev/null
+cargo update --workspace

@@ -67,8 +67,9 @@ nix build .
 
 The root `flake.nix` calls `packaging/nix/package.nix`, which builds the workspace with
 `rustPlatform.buildRustPackage` and the pinned `Cargo.lock`. It includes the desktop entry,
-icon and changelog. The derivation has not been built on this Linux host because Nix is not
-installed here; validate it on a Nix system before publishing a Nix package.
+icon and changelog. It is built in `check-linux.yml` with `nix flake check --no-build` and
+`nix build .#packages.x86_64-linux.default`. The Rune Git dependency hash is pinned in
+`packaging/nix/package.nix`; refresh it when the Rune revision changes.
 
 ## Update feed
 
