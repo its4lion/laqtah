@@ -48,8 +48,8 @@ circular dependencies or a second binary target for test convenience.
 - Use “Laqtah” in new user-facing text and documentation. Legacy “Clip” labels remain only in
   historical plan text; migrate them rather than adding more.
 - Add user-facing changes to `CHANGELOG.md`. Stable builds read their own version's section in
-  **What's New**; dev builds read `Unreleased`. Do not describe releases as internal or
-  “Hex-style”; use the product's own Stable/Dev channel names.
+  **What's New**; dev builds read `Unreleased`. Use the product's own Stable/Dev channel names;
+  do not copy another product's release terminology into the app or docs.
 
 ## Working practice
 
