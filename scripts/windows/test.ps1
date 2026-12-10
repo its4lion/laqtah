@@ -11,8 +11,11 @@ Write-Host "== cargo clippy"
 cargo clippy --all-targets --all-features --locked -- -D warnings
 if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with $LASTEXITCODE" }
 
-Write-Host "== cargo test"
-cargo test --locked -- --test-threads=1
-if ($LASTEXITCODE -ne 0) { throw "cargo test failed with $LASTEXITCODE" }
+Write-Host "== cargo nextest"
+if (-not (Get-Command cargo-nextest -ErrorAction SilentlyContinue)) {
+    throw "cargo-nextest is required: cargo install cargo-nextest --locked"
+}
+cargo nextest run --locked --test-threads 1
+if ($LASTEXITCODE -ne 0) { throw "cargo nextest failed with $LASTEXITCODE" }
 
 Write-Host "== done"

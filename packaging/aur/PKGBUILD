@@ -8,7 +8,7 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/its4lion/laqtah"
 license=('MIT')
 depends=('ffmpeg' 'gpu-screen-recorder')
-makedepends=('cargo' 'git' 'pkgconf')
+makedepends=('cargo' 'cargo-nextest' 'git' 'pkgconf')
 provides=('laqtah')
 conflicts=('laqtah' 'laqtah-bin')
 source=("git+https://github.com/its4lion/laqtah.git#branch=main")
@@ -26,7 +26,7 @@ build() {
 
 check() {
   cd laqtah
-  cargo test --workspace --lib --locked
+  cargo nextest run --workspace --lib --locked
 }
 
 package() {
