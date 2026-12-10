@@ -1250,9 +1250,10 @@ fn select_sidebar(s: &mut State, tx: &mut rune::Tx, target: View) {
 
 fn library(t: &tok::Theme, kit: &Kit, s: &State, columns: usize, overlays: &mut Vec<El>) -> El {
     let offline = s.connection == Connection::Offline;
-    let clips: Vec<_> = s.visible_clips().collect();
+    let sections = s.date_sections();
+    let visible = sections.iter().map(|(_, clips)| clips.len()).sum::<usize>();
     let count = if s.clips_loaded {
-        format!("{} clip{}", clips.len(), if clips.len() == 1 { "" } else { "s" })
+        format!("{} clip{}", visible, if visible == 1 { "" } else { "s" })
     } else if offline {
         "Recorder offline".to_string()
     } else {
@@ -1292,20 +1293,6 @@ fn library(t: &tok::Theme, kit: &Kit, s: &State, columns: usize, overlays: &mut 
                 .build(kit)
                 .key("library-favorites"),
         )
-        .child(
-            Button::new("Group by game")
-                .icon(&rune_theme_opencode::icons::BULLET_LIST)
-                .variant(if s.library_group_by_game {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .help("Group clips into one section per game")
-                .on_press_tx(State::toggle_library_group)
-                .build(kit)
-                .key("library-group"),
-        )
         .child(el().grow(1.0));
     let mut body = col()
         .grow(1.0)
@@ -1317,7 +1304,7 @@ fn library(t: &tok::Theme, kit: &Kit, s: &State, columns: usize, overlays: &mut 
             page_header(
                 t,
                 "Library",
-                "Every saved replay, filed by the game that owned it.",
+                "Every saved replay, filed by the date it was recorded.",
                 chip(kit, &count, t.text_secondary).key("library-count"),
             )
             .key("library-header"),
@@ -1353,7 +1340,7 @@ fn library(t: &tok::Theme, kit: &Kit, s: &State, columns: usize, overlays: &mut 
                     .wrap(),
             ),
         );
-    } else if clips.is_empty() {
+    } else if sections.is_empty() {
         body = body.child(
             section(t, "No matching clips")
                 .key("library-no-matches")
@@ -1374,10 +1361,8 @@ fn library(t: &tok::Theme, kit: &Kit, s: &State, columns: usize, overlays: &mut 
                         .padding(2.0),
                 ),
         );
-    } else if s.library_group_by_game {
-        body = body.child(grouped_clip_grid(t, kit, s, columns));
     } else {
-        body = body.child(clip_grid(t, kit, s, &clips, columns));
+        body = body.child(date_grouped_clip_grid(t, kit, s, &sections, columns));
     }
     body
 }
@@ -1447,8 +1432,8 @@ fn library_game_control(kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
     el().key("library-game-filter").child(select.build(kit, overlays))
 }
 
-/// The shared scroll container for the flat and grouped grids. The `clip-grid` key and the
-/// remembered offset are unchanged by grouping.
+/// The shared scroll container for the date sections. The `clip-grid` key and the remembered
+/// offset are unchanged by the sections.
 fn grid_scroll(s: &State) -> El {
     let offset = s.library_scroll.clone();
     col()
@@ -1482,22 +1467,18 @@ fn clip_rows(
     rows
 }
 
-/// The library's flat grid: a card per clip in the shared filtered/sorted order.
-fn clip_grid(t: &tok::Theme, kit: &Kit, s: &State, clips: &[&ClipSummary], columns: usize) -> El {
+/// The library's date sections: a heading and a card grid per section, in viewer order.
+fn date_grouped_clip_grid(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    sections: &[(String, Vec<&ClipSummary>)],
+    columns: usize,
+) -> El {
     let mut grid = grid_scroll(s);
-    for row in clip_rows(t, kit, s, clips, columns) {
-        grid = grid.child(row);
-    }
-    grid
-}
-
-/// The grouped grid: one heading and card grid per game, in the same order the viewer walks.
-/// "No game" is always the last section.
-fn grouped_clip_grid(t: &tok::Theme, kit: &Kit, s: &State, columns: usize) -> El {
-    let mut grid = grid_scroll(s);
-    for (index, (game, clips)) in s.game_sections().into_iter().enumerate() {
+    for (index, (label, clips)) in sections.iter().enumerate() {
         let mut group = col()
-            .key(format!("library-game-section-{index}"))
+            .key(format!("library-date-section-{index}"))
             .w_full()
             .gap(12.0)
             .child(
@@ -1506,8 +1487,8 @@ fn grouped_clip_grid(t: &tok::Theme, kit: &Kit, s: &State, columns: usize) -> El
                     .gap(8.0)
                     .center_y()
                     .child(
-                        text(game)
-                            .key(format!("library-game-heading-{index}"))
+                        text(label.as_str())
+                            .key(format!("library-date-heading-{index}"))
                             .font(HEADING)
                             .color(t.text)
                             .truncate(),
@@ -1518,7 +1499,7 @@ fn grouped_clip_grid(t: &tok::Theme, kit: &Kit, s: &State, columns: usize) -> El
                         t.text_secondary,
                     )),
             )
-            .child(col().w_full().gap(16.0).children(clip_rows(t, kit, s, &clips, columns)));
+            .child(col().w_full().gap(16.0).children(clip_rows(t, kit, s, clips, columns)));
         group = group.min_w(0.0);
         grid = grid.child(group);
     }
