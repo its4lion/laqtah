@@ -123,7 +123,7 @@ the separate safe version-upgrade proposal remain outstanding.
 Evidence collected so far (details and exact outputs in `evidence/native-application.md`):
 
 - Both smoke flows (`--smoke`, `--smoke --open`) pass with the **release** binary and with the
-  **packaged** binary from `dist/install.sh` (`CLIP_SMOKE_OK` ×4, private test dirs).
+  **packaged** binary from `packaging/linux/install.sh` (`CLIP_SMOKE_OK` ×4, private test dirs).
 - The full automated gate set is green: fmt, clippy `-D warnings`, 46 tests including the native
   window flow and a real capture against `CLIP_CAPTURE_TARGET=DP-2`.
 - A controller hardening landed from a reproduced race: media commands now wait (bounded) for

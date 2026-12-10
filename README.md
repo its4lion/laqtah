@@ -61,7 +61,7 @@ laqtah/
 │   ├── laqtah-cli/          the laqtah binary and integration tests
 │   └── laqtah-ui/           the Rune interface (library)
 ├── attic/                   archived GPUI Kit UI (reference only, not built)
-├── dist/                    Laqtah desktop entry, icon and install script
+├── packaging/               Linux install assets and the Windows installer
 ├── plan/                    requirements, architecture, delivery and validation
 ├── evidence/                results with the environment they were produced in
 └── .agents/skills/          project-local agent skills

@@ -4,8 +4,7 @@
 node_modules
 
 # Generated packaging output
-/dist/windows/stage/
-/dist/windows/output/
+/target/packaging/
 
 # Bundled sidecars staged locally, never committed
 /third_party/ffmpeg/

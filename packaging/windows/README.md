@@ -9,15 +9,15 @@ FFmpeg sidecars next to `laqtah.exe`, and creates the Start Menu shortcut that c
 On a Windows 10/11 x64 machine with Rust MSVC, the Windows SDK and Inno Setup 6:
 
 ```powershell
-pwsh -File scripts/windows/package.ps1 -FfmpegDir C:\deps\ffmpeg
+pwsh -File packaging\windows\package.ps1 -FfmpegDir C:\deps\ffmpeg
 ```
 
 `-FfmpegDir` must contain the pinned `ffmpeg.exe` and `ffprobe.exe`. The script refuses to
 package without them; it never downloads binaries. `-VcRuntimeDir` copies the VC++ runtime
 DLLs when they are not statically linked. `-SkipBuild` reuses `target\release\laqtah.exe`.
 
-The staged tree and a `SHA256SUMS.txt` are written to `dist\windows\stage\`; the installer is
-written to `dist\windows\output\`.
+The staged tree and a `SHA256SUMS.txt` are written to `target\packaging\windows\stage\`; the
+installer is written to `target\packaging\windows\output\`.
 
 ## Evidence to record
 

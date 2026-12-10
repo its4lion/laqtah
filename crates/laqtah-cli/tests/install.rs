@@ -36,7 +36,7 @@ impl Fixture {
     fn install(&self, prefix: &std::path::Path) -> Command {
         let mut command = Command::new("/bin/bash");
         command
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../dist/install.sh"))
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packaging/linux/install.sh"))
             .env("PATH", &self.tools)
             .env("PREFIX", prefix);
         command

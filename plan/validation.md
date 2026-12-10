@@ -173,7 +173,7 @@ package, no Git operations. Full command lines and exact outputs in
 | `cargo test --locked` (46/0, 7 blocks incl. native window + real capture under `CLIP_CAPTURE_TARGET=DP-2`) | Passed | Logic, media jobs, socket contract, window lifecycle in a dev build | Packaged behaviour; performance; portals in a sandbox |
 | `cargo build --release --locked` | Passed | Release build | Anything above build success |
 | Release `--smoke` / `--smoke --open` (dev install dirs) | `CLIP_SMOKE_OK` ×2 | The editor flow and gallery flow run to completion in the release binary | Portal/shortcut/permission dialogs in a real user flow |
-| `dist/install.sh` to a prefix + packaged `--smoke` ×2 | Installed; `CLIP_SMOKE_OK` ×2 | The install script contents and the packaged binary's flows | Clean-machine install without a developer PATH; portal behavior inside a real package |
+| `packaging/linux/install.sh` to a prefix + packaged `--smoke` ×2 | Installed; `CLIP_SMOKE_OK` ×2 | The install script contents and the packaged binary's flows | Clean-machine install without a developer PATH; portal behavior inside a real package |
 | fmt / clippy `-D warnings` | Passed | Code hygiene | — |
 
 Still awaiting evidence per the checklist above: packaged portal/permission/shortcut behavior on

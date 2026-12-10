@@ -14,6 +14,7 @@
 #endif
 #define AppPublisher "Laqtah"
 #define AppExe "laqtah.exe"
+#define StageDir "..\..\target\packaging\windows\stage"
 
 [Setup]
 AppId={{6E1B7F0A-6C1D-4A57-9B2E-2F5C8D3A7B41}
@@ -24,7 +25,7 @@ DefaultDirName={localappdata}\Programs\Laqtah
 DefaultGroupName=Laqtah
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-OutputDir=output
+OutputDir=..\..\target\packaging\windows\output
 OutputBaseFilename=Laqtah-{#AppVersion}-setup
 Compression=lzma2
 SolidCompression=yes
@@ -37,12 +38,12 @@ RestartApplications=no
 SetupLogging=yes
 
 [Files]
-Source: "stage\laqtah.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "stage\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "stage\ffprobe.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "stage\*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "stage\models\*"; DestDir: "{app}\models"; Flags: ignoreversion recursesubdirs skipifsourcedoesntexist
-Source: "stage\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\laqtah.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\ffprobe.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\models\*"; DestDir: "{app}\models"; Flags: ignoreversion recursesubdirs skipifsourcedoesntexist
+Source: "{#StageDir}\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked

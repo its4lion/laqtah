@@ -47,7 +47,7 @@ Explicitly not part of this plan:
   changes live, named pipes carry an owner-only DACL, and the controller writes the Start Menu
   shortcut that registers the toast AUMID. Clicking a toast while the controller runs opens the
   window. Cold activation from a stopped process still needs a registered COM activator.
-- `dist/windows/laqtah.iss` and `scripts/windows/package.ps1` define the per-user package; neither
+- `packaging/windows/laqtah.iss` and `packaging/windows/package.ps1` define the per-user package; neither
   has been executed, and the FFmpeg sidecars must be supplied from a pinned build.
 - The checklist below lists what must be verified before a Windows build is meaningful.
 
@@ -600,7 +600,7 @@ other sessions.
 - Ship the optional RNNoise model only if `arnndn` is offered; record its license and hash.
 - Register the AppUserModelID and Start Menu shortcut during install. Provide a clean uninstall
   that removes the shortcut, autostart entry and tray icon; never remove the user's library.
-  `dist/windows/laqtah.iss` (Inno Setup 6) installs per user and carries the `Laqtah` AUMID;
+  `packaging/windows/laqtah.iss` (Inno Setup 6) installs per user and carries the `Laqtah` AUMID;
   `scripts/windows/package.ps1` stages the binary, sidecars and hashes before compiling it. The
   controller also writes the same Start Menu shortcut on first run, so toasts work without a
   packaged install. Neither path downloads FFmpeg; the pinned sidecars are supplied explicitly.
@@ -621,7 +621,7 @@ Still missing before a real build is meaningful:
 
 - A Windows 10/11 machine with MSVC, the Windows SDK and `link.exe` for a full workspace link.
 - Bundled `ffmpeg.exe`/`ffprobe.exe` sidecars and the VC++ runtime staged next to the binary.
-- A real install/uninstall run from `dist/windows/laqtah.iss`, plus cold toast activation if it
+- A real install/uninstall run from `packaging/windows/laqtah.iss`, plus cold toast activation if it
   is kept in scope.
 
 Do not "fix" missing pieces by adding a second binary or by linking Linux-only crates into the

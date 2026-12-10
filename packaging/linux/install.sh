@@ -3,7 +3,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-root="$(cd "$here/.." && pwd)"
+root="$(cd "$here/../.." && pwd)"
 prefix="${PREFIX:-$HOME/.local}"
 prefix="$(realpath -m "$prefix")"
 case "$prefix" in
@@ -49,9 +49,9 @@ while IFS= read -r line; do
     Exec=*) printf 'Exec="%s"\n' "$launcher" ;;
     *) printf '%s\n' "$line" ;;
   esac
-done < "$root/dist/laqtah.desktop" > "$datadir/applications/laqtah.desktop"
-if [ -f "$root/dist/laqtah.png" ]; then
-  install -Dm644 "$root/dist/laqtah.png" "$datadir/icons/hicolor/256x256/apps/laqtah.png"
+done < "$here/laqtah.desktop" > "$datadir/applications/laqtah.desktop"
+if [ -f "$here/laqtah.png" ]; then
+  install -Dm644 "$here/laqtah.png" "$datadir/icons/hicolor/256x256/apps/laqtah.png"
 fi
 
 echo

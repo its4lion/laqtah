@@ -1,7 +1,7 @@
 # Builds the staged Laqtah tree and, when Inno Setup 6 is available, the Windows installer.
 #
 # Run on Windows 10/11 x64 with Rust MSVC and the Windows SDK. The Linux checkout cannot
-# execute this script; see dist/windows/README.md for the evidence the package must record.
+# execute this script; see packaging/windows/README.md for the evidence the package must record.
 [CmdletBinding()]
 param(
     [string]$Version = "0.1.0",
@@ -30,7 +30,7 @@ if (-not (Test-Path $exe)) {
     throw "Missing $exe. Build first or drop -SkipBuild."
 }
 
-$stage = Join-Path $root "dist\windows\stage"
+$stage = Join-Path $root "target\packaging\windows\stage"
 if (Test-Path $stage) {
     Remove-Item -Recurse -Force $stage
 }
@@ -89,8 +89,8 @@ if (-not $Iscc) {
 }
 
 Write-Host "== Inno Setup"
-& $Iscc "/DAppVersion=$Version" (Join-Path $root "dist\windows\laqtah.iss")
+& $Iscc "/DAppVersion=$Version" (Join-Path $root "packaging\windows\laqtah.iss")
 if ($LASTEXITCODE -ne 0) {
     throw "ISCC failed"
 }
-Write-Host "Installer written to dist\windows\output"
+Write-Host "Installer written to target\packaging\windows\output"
