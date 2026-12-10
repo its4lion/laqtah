@@ -53,6 +53,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install ffmpeg for the media tests
+        run: choco install ffmpeg -y --no-progress
+
       - name: Format
         run: cargo fmt --all --check
 
