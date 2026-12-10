@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Version of the wire contract.
-pub const CONTRACT_VERSION: u32 = 15;
+pub const CONTRACT_VERSION: u32 = 16;
 
 /// Preferred replay shortcut for a new registration, in XDG shortcut syntax.
 pub const DEFAULT_REPLAY_SHORTCUT: &str = "CTRL+SHIFT+F8";
@@ -940,6 +940,45 @@ impl Default for DesktopStatus {
     }
 }
 
+/// A newer release found in the update feed.
+///
+/// Notify-only: the URL is shown to the person; Laqtah never downloads or installs it itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateInfo {
+    /// Normalized release version, without a leading `v`.
+    pub version: String,
+    /// The HTTPS release page or artifact to open.
+    pub url: String,
+    /// Plain-text release notes from the manifest.
+    pub notes: String,
+}
+
+/// Notify-only updater state shown in Settings → Environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateStatus {
+    /// Whether automatic checks are enabled.
+    pub enabled: bool,
+    /// The configured manifest location. Empty means no feed.
+    pub feed_url: String,
+    /// Seconds since the Unix epoch of the last check attempt.
+    pub last_check_unix: Option<u64>,
+    /// The version the person chose to skip.
+    pub skipped_version: Option<String>,
+    /// A newer release found by the last check, if any.
+    pub available: Option<UpdateInfo>,
+    /// The last check error, kept until a later check succeeds.
+    pub error: Option<String>,
+}
+
+impl UpdateStatus {
+    /// Whether a feed is configured. Manual checks work even when automatic checks are off.
+    pub fn configured(&self) -> bool {
+        !self.feed_url.trim().is_empty()
+    }
+}
+
 impl DesktopStatus {
     /// The active list in interface order. A status from an older controller carries only
     /// `shortcut`; that becomes the primary entry.
@@ -1075,6 +1114,19 @@ pub enum Command {
     JobStatus,
     CancelJob,
     DesktopStatus,
+    /// Read the notify-only updater state without contacting the feed.
+    UpdateStatus,
+    /// Check the configured feed now. Ignored unless the recorder is idle.
+    CheckForUpdates,
+    /// Remember one version the person does not want to be notified about.
+    SkipUpdate {
+        version: String,
+    },
+    /// Set the persisted update feed and whether automatic checks are enabled.
+    SetUpdateSettings {
+        feed_url: String,
+        enabled: bool,
+    },
     ConfigureShortcut,
     /// Add or update one save key. `seconds: None` replaces the primary full-buffer key.
     BindShortcut {
@@ -1180,6 +1232,9 @@ pub enum Reply {
     },
     Desktop {
         status: DesktopStatus,
+    },
+    UpdateStatus {
+        status: UpdateStatus,
     },
     Library {
         root: String,
@@ -1786,6 +1841,45 @@ pub struct ProbeSummary {
     pub height: u32,
     pub fps: f32,
     pub audio_labels: Vec<String>,
+}
+
+#[cfg(test)]
+mod update_status_tests {
+    use super::*;
+
+    #[test]
+    fn a_feed_is_configured_even_when_automatic_checks_are_off() {
+        let status = UpdateStatus {
+            enabled: false,
+            feed_url: "https://example.com/laqtah.json".into(),
+            ..Default::default()
+        };
+        assert!(status.configured());
+        assert!(!UpdateStatus::default().configured());
+        assert!(!UpdateStatus { enabled: true, ..Default::default() }.configured());
+    }
+
+    #[test]
+    fn update_commands_have_stable_wire_shapes() {
+        assert_eq!(
+            serde_json::to_value(Command::CheckForUpdates).unwrap(),
+            serde_json::json!({"command": "check_for_updates"})
+        );
+        assert_eq!(
+            serde_json::to_value(Command::SkipUpdate { version: "1.2.3".into() }).unwrap(),
+            serde_json::json!({"command": "skip_update", "version": "1.2.3"})
+        );
+        let reply = Reply::UpdateStatus {
+            status: UpdateStatus {
+                enabled: true,
+                feed_url: "https://example.com/laqtah.json".into(),
+                ..Default::default()
+            },
+        };
+        let value = serde_json::to_value(&reply).unwrap();
+        assert_eq!(value["reply"], "update_status");
+        assert_eq!(value["status"]["feed_url"], "https://example.com/laqtah.json");
+    }
 }
 
 #[cfg(test)]

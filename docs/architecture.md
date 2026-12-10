@@ -35,7 +35,8 @@ not a completed feature. There is no website.
 
 Use one root `Cargo.toml` workspace, split into focused crates under `crates/`.
 `laqtah-contract` holds the typed recording contract; `laqtah-storage` owns configuration,
-settings and atomic file helpers; `laqtah-ipc` owns the private controller and single-window
+settings and atomic file helpers; `laqtah-update` owns notify-only manifest parsing, version
+comparison and idle gating; `laqtah-ipc` owns the private controller and single-window
 endpoints; `laqtah-media` owns the clip library, probing, editor, playback and exports;
 `laqtah-session` supervises the GSR process; `laqtah-capabilities` discovers targets, audio
 sources and qualities; `laqtah-engine` holds the platform `Recorder` contract and its GSR and

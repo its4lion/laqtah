@@ -3008,7 +3008,11 @@ fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El 
             "Environment",
             &icons::MONITOR,
             "settings-environment",
-            &[("Refresh devices", ""), ("Engine", "version")],
+            &[
+                ("Refresh devices", ""),
+                ("Engine", "version"),
+                ("Updates", "update release feed version check notify skip"),
+            ],
         ),
     ];
     for &(section, label, icon, key, controls) in sections {
@@ -3447,7 +3451,86 @@ fn settings_environment(t: &tok::Theme, kit: &Kit, s: &State) -> El {
     if let Some(error) = &s.connection_error {
         environment_rows.push(settings_message(error, tok::accent(2, true)));
     }
-    settings_group(t, "Environment", environment_rows)
+
+    let mut update_rows = Vec::new();
+    match &s.update_status {
+        Some(status) => {
+            if status.feed_url.trim().is_empty() {
+                update_rows.push(settings_value(t, "Updates", "No update feed is configured"));
+            } else {
+                update_rows.push(settings_value(t, "Feed", status.feed_url.as_str()));
+                if !status.enabled {
+                    update_rows.push(settings_value(t, "Automatic checks", "Off"));
+                }
+            }
+            update_rows.push(settings_value(
+                t,
+                "Last checked",
+                status.last_check_unix.map(relative_time).unwrap_or_else(|| "Never".into()),
+            ));
+            if let Some(update) = &status.available {
+                update_rows.push(settings_value(
+                    t,
+                    "Available",
+                    format!("Laqtah {}", update.version),
+                ));
+                if !update.notes.trim().is_empty() {
+                    update_rows.push(settings_message(update.notes.trim(), t.text_secondary));
+                }
+                let version = update.version.clone();
+                update_rows.push(settings_row(
+                    t,
+                    "Skip this version",
+                    Button::new("Skip")
+                        .disabled(!online)
+                        .on_press(move |s: &mut State| s.skip_update(version.clone()))
+                        .build(kit)
+                        .key("settings-update-skip"),
+                ));
+            } else if let Some(error) = &status.error {
+                update_rows.push(settings_message(error, tok::accent(2, true)));
+            } else if status.last_check_unix.is_some() {
+                update_rows.push(settings_value(t, "Status", "Up to date"));
+            }
+            let configured = status.configured();
+            update_rows.push(settings_row(
+                t,
+                "Check now",
+                Button::new(if s.update_checking { "Checking…" } else { "Check for updates" })
+                    .disabled(
+                        !online || !configured || s.update_checking || s.running() || s.exporting,
+                    )
+                    .on_press(State::check_for_updates)
+                    .build(kit)
+                    .key("settings-update-check"),
+            ));
+            if !configured {
+                update_rows.push(settings_message(
+                    "Add an HTTPS update feed in settings.json to use Check for updates.",
+                    t.text_secondary,
+                ));
+            } else if !status.enabled {
+                update_rows.push(settings_message(
+                    "Automatic checks are off. Check for updates still works manually.",
+                    t.text_secondary,
+                ));
+            }
+        }
+        None => update_rows.push(settings_message(
+            if online {
+                "Update status has not loaded yet."
+            } else {
+                "Connect to the recorder to check for updates."
+            },
+            t.text_secondary,
+        )),
+    }
+
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(settings_group(t, "Environment", environment_rows))
+        .child(settings_group(t, "Updates", update_rows).key("settings-updates"))
 }
 
 // ------------------------------------------------------------------ pieces

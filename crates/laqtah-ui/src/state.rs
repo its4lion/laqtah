@@ -10,7 +10,7 @@ use chrono::Datelike;
 use laqtah_contract::{
     AudioSourceKind, Capabilities, CaptureMode, CaptureState, CaptureStatus, ClipSummary,
     DesktopStatus, EditModel, PreparedClip, RecordingChange, RecordingDefaults, Reply, SaveResult,
-    SaveShortcut,
+    SaveShortcut, UpdateStatus,
 };
 use laqtah_ipc::ui_instance::Target;
 use laqtah_media::edits as edit_helpers;
@@ -501,6 +501,9 @@ pub struct State {
     pub settings_saving: bool,
     pub settings_saved_until: Option<f64>,
     pub desktop: Option<DesktopStatus>,
+    /// The notify-only updater state, read from the controller when Settings → Environment opens.
+    pub update_status: Option<UpdateStatus>,
+    pub update_checking: bool,
     pub library: Option<LibraryInfo>,
     pub clips: Vec<ClipSummary>,
     pub clips_loaded: bool,
@@ -603,6 +606,8 @@ impl Default for State {
             settings_saving: false,
             settings_saved_until: None,
             desktop: None,
+            update_status: None,
+            update_checking: false,
             library: None,
             clips: Vec::new(),
             clips_loaded: false,
@@ -906,6 +911,37 @@ impl State {
             return;
         }
         self.save_setting(Action::SetSaveSound(enabled));
+    }
+
+    /// Asks the controller to check the configured release feed. The controller refuses while a
+    /// recording, save or export is running.
+    pub fn check_for_updates(&mut self) {
+        if self.connection != Connection::Ready
+            || self.update_checking
+            || self.running()
+            || self.exporting
+        {
+            return;
+        }
+        if self.update_status.as_ref().is_some_and(|status| !status.configured()) {
+            return;
+        }
+        self.update_checking = true;
+        self.send(Action::CheckForUpdates, self.pending);
+    }
+
+    /// Stops reporting one release version; a newer version appears again.
+    pub fn skip_update(&mut self, version: String) {
+        if self.connection == Connection::Ready && !self.update_checking {
+            self.send(Action::SkipUpdate(version), self.pending);
+        }
+    }
+
+    /// Refreshes the updater state without contacting the feed.
+    pub fn refresh_update_status(&mut self) {
+        if self.connection == Connection::Ready {
+            self.send(Action::ReadUpdateStatus, self.pending);
+        }
     }
 
     /// Adds an unbound clip-key row. Its key is recorded before anything is sent to the
@@ -1428,6 +1464,9 @@ impl State {
         } else {
             self.reset_mic_test();
         }
+        if section == SettingsSection::Environment {
+            self.refresh_update_status();
+        }
     }
 
     pub fn show(&mut self, view: View) {
@@ -1462,6 +1501,9 @@ impl State {
                 && self.capabilities_refresh_due(Instant::now(), CAPABILITIES_REFRESH_INTERVAL)
             {
                 self.refresh_capabilities();
+            }
+            if self.settings_section == SettingsSection::Environment {
+                self.refresh_update_status();
             }
         }
         if view == View::Library {
@@ -2078,6 +2120,20 @@ impl State {
                 self.desktop = Some(status);
                 true
             }
+            Update::UpdateStatus(status) => {
+                self.update_status = Some(status);
+                true
+            }
+            Update::UpdateChecked(Ok(status)) => {
+                self.update_status = Some(status);
+                self.update_checking = false;
+                true
+            }
+            Update::UpdateChecked(Err(message)) => {
+                self.update_checking = false;
+                self.notice = Some(Notice::error(message));
+                true
+            }
             Update::Library(info) => {
                 if self.library.as_ref().is_some_and(|library| library.root != info.root) {
                     self.thumbnails.clear();
@@ -2444,6 +2500,9 @@ pub enum Update {
         toast_until: Option<f64>,
     },
     Desktop(DesktopStatus),
+    UpdateStatus(UpdateStatus),
+    /// The result of a manual feed check. The error stays inside the Settings row.
+    UpdateChecked(Result<UpdateStatus, String>),
     Library(LibraryInfo),
     Saved(SaveResult),
     Prepared(PreparedClip),
@@ -2469,6 +2528,7 @@ impl Update {
             Reply::Clips { clips } => Some(Update::Clips(clips)),
             Reply::Capabilities { capabilities } => Some(Update::Capabilities(capabilities)),
             Reply::Desktop { status } => Some(Update::Desktop(status)),
+            Reply::UpdateStatus { status } => Some(Update::UpdateStatus(status)),
             Reply::Library { root, used_bytes, free_bytes, limit_bytes } => {
                 Some(Update::Library(LibraryInfo { root, used_bytes, free_bytes, limit_bytes }))
             }

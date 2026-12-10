@@ -33,6 +33,13 @@ pub(crate) enum Notice {
         recording: bool,
         tray: bool,
     },
+    /// A newer release exists. Notify-only: the body carries the release URL; Laqtah never
+    /// downloads or installs it.
+    UpdateAvailable {
+        version: String,
+        url: String,
+        notes: String,
+    },
 }
 
 impl Notice {
@@ -48,6 +55,18 @@ impl Notice {
                 if *recording { "Laqtah is recording in the background." } else { "Laqtah is running in the background." }.into(),
                 if *tray { BACKGROUND_BODY } else { "Open Laqtah to save a replay, stop recording, or quit Laqtah. The tray icon is unavailable on this desktop." }.into(),
             ),
+            Self::UpdateAvailable { version, url, notes } => {
+                let notes = notes.trim();
+                let body = if notes.is_empty() {
+                    format!("Version {version} is available: {url}")
+                } else {
+                    format!(
+                        "Version {version} is available: {url} - {}",
+                        notes.chars().take(200).collect::<String>()
+                    )
+                };
+                (format!("Laqtah {version} is available"), body)
+            }
         }
     }
 
@@ -204,6 +223,7 @@ impl Policy {
             Notice::Exported => "export".into(),
             Notice::Error { message, .. } => format!("error:{message}"),
             Notice::Background { .. } => "background".into(),
+            Notice::UpdateAvailable { version, .. } => format!("update:{version}"),
         };
         if self.recent.contains_key(&key) {
             return false;
@@ -405,6 +425,28 @@ mod tests {
             now
         ));
         assert!(policy.accept(&notice, now + Duration::from_secs(31)));
+    }
+
+    #[test]
+    fn an_update_notice_names_the_version_and_release_link() {
+        let notice = Notice::UpdateAvailable {
+            version: "1.4.0".into(),
+            url: "https://example.com/laqtah-1.4.0".into(),
+            notes: "Improved capture".into(),
+        };
+        let (title, body) = notice.text();
+        assert!(title.contains("1.4.0"));
+        assert!(body.contains("https://example.com/laqtah-1.4.0"));
+        assert!(body.contains("Improved capture"));
+
+        let notice = Notice::UpdateAvailable {
+            version: "1.4.0".into(),
+            url: "https://example.com/laqtah-1.4.0".into(),
+            notes: "  ".into(),
+        };
+        let (_, body) = notice.text();
+        assert!(body.contains("Version 1.4.0"));
+        assert!(body.contains("https://example.com/laqtah-1.4.0"));
     }
 
     #[test]

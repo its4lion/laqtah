@@ -17,6 +17,7 @@ Dependencies point downward. Lower crates must never depend on `laqtah-controlle
 
 - `laqtah-contract` — shared typed protocol: commands, replies, clip metadata, edit model.
 - `laqtah-storage` — configuration, settings transactions, atomic file helpers, ids.
+- `laqtah-update` — notify-only release manifest parsing, version comparison and idle gating.
 - `laqtah-ipc` — private controller IPC and single-window activation/quit.
 - `laqtah-media` — library, probing, editor, playback and exports.
 - `laqtah-session` — the managed GSR process and its private session IPC.

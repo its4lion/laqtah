@@ -13,6 +13,10 @@ bindir="$prefix/bin"
 datadir="$prefix/share"
 
 binary="${LAQTAH_BINARY:-${CLIP_BINARY:-}}"
+# A release tarball carries its binary next to this script; a source checkout builds instead.
+if [ -z "$binary" ] && [ -x "$here/laqtah" ]; then
+  binary="$here/laqtah"
+fi
 for dependency in gpu-screen-recorder ffmpeg ffprobe; do
   if ! command -v "$dependency" >/dev/null 2>&1; then
     echo "Missing runtime dependency: $dependency. Install it from your distribution's supported package source, then retry. No system packages or permissions were changed." >&2

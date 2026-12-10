@@ -53,6 +53,12 @@ pub enum Action {
     DisableShortcut,
     /// Play the save feedback tones on or off.
     SetSaveSound(bool),
+    /// Read the notify-only updater state without contacting the feed.
+    ReadUpdateStatus,
+    /// Check the configured release feed now.
+    CheckForUpdates,
+    /// Stop reporting one release version.
+    SkipUpdate(String),
     ReadSettings,
     ChangeRecording(laqtah_contract::RecordingChange),
     ChangeAudioVolume {
@@ -217,6 +223,11 @@ fn worker(handle: AppHandle<State>, actions: Receiver<Action>) {
                     }
                     Action::SetSaveSound(enabled) => {
                         write_setting(&handle, &mut link, Command::SetSaveSound { enabled })
+                    }
+                    Action::ReadUpdateStatus => read_update_status(&handle, &mut link),
+                    Action::CheckForUpdates => check_for_updates(&handle),
+                    Action::SkipUpdate(version) => {
+                        skip_update(&handle, &mut link, version);
                     }
                     Action::ReadSettings => {
                         read_defaults(&handle, &mut link);
@@ -483,6 +494,40 @@ fn watch_audio_events(handle: AppHandle<State>, actions: Sender<Action>) {
 fn desktop(handle: &AppHandle<State>) {
     if let Ok(Reply::Desktop { status }) = request(Command::DesktopStatus) {
         send(handle, Update::Desktop(status));
+    }
+}
+
+fn read_update_status(handle: &AppHandle<State>, link: &mut Link) {
+    match request(Command::UpdateStatus) {
+        Ok(Reply::UpdateStatus { status }) => send(handle, Update::UpdateStatus(status)),
+        Ok(_) => {}
+        Err(failure) => fail(handle, link, failure),
+    }
+}
+
+fn skip_update(handle: &AppHandle<State>, link: &mut Link, version: String) {
+    match request(Command::SkipUpdate { version }) {
+        Ok(Reply::UpdateStatus { status }) => send(handle, Update::UpdateStatus(status)),
+        Ok(_) => send(handle, Update::Error("Unexpected update reply.".into())),
+        Err(failure) => fail(handle, link, failure),
+    }
+}
+
+/// A feed request can wait on the network, so it must not stall status polling. The controller
+/// remains free to record and save while this thread waits for the reply.
+fn check_for_updates(handle: &AppHandle<State>) {
+    let worker_handle = handle.clone();
+    let result = std::thread::Builder::new().name("update-check".into()).spawn(move || {
+        let result = match request(Command::CheckForUpdates) {
+            Ok(Reply::UpdateStatus { status }) => Ok(status),
+            Ok(Reply::Error { message }) => Err(message),
+            Ok(_) => Err("Unexpected reply while checking for updates.".into()),
+            Err(Failure::Command(message) | Failure::Transport(message)) => Err(message),
+        };
+        send(&worker_handle, Update::UpdateChecked(result));
+    });
+    if let Err(error) = result {
+        send(handle, Update::UpdateChecked(Err(format!("Could not check for updates: {error}"))));
     }
 }
 

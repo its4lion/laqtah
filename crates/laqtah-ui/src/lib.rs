@@ -1350,6 +1350,32 @@ mod tests {
     }
 
     #[test]
+    fn the_environment_page_shows_update_status_and_queues_check_and_skip() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Environment;
+        state.update_status = Some(laqtah_contract::UpdateStatus {
+            enabled: true,
+            feed_url: "https://example.com/laqtah/release.json".into(),
+            last_check_unix: Some(1_700_000_000),
+            available: Some(laqtah_contract::UpdateInfo {
+                version: "0.2.0".into(),
+                url: "https://example.com/laqtah-0.2.0".into(),
+                notes: "A newer build".into(),
+            }),
+            ..Default::default()
+        });
+        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-update-skip");
+        assert_eq!(actions.try_recv(), Ok(Action::SkipUpdate("0.2.0".into())));
+        click(&mut rt, "settings-update-check");
+        assert_eq!(actions.try_recv(), Ok(Action::CheckForUpdates));
+        assert!(rt.state.update_checking);
+    }
+
+    #[test]
     fn a_recorded_chord_targets_the_clip_key_row_that_asked_for_it() {
         let (mut state, actions) = connected(CaptureStatus::Stopped);
         state.view = state::View::Settings;

@@ -371,6 +371,12 @@ pub enum Notice {
         recording: bool,
         tray: bool,
     },
+    /// A newer release exists. Notify-only: the body carries the release URL.
+    UpdateAvailable {
+        version: String,
+        url: String,
+        notes: String,
+    },
 }
 
 impl Notice {
@@ -398,6 +404,18 @@ impl Notice {
                     "Open Laqtah to save a replay, stop recording, or quit Laqtah.".into()
                 },
             ),
+            Self::UpdateAvailable { version, url, notes } => {
+                let notes = notes.trim();
+                let body = if notes.is_empty() {
+                    format!("Version {version} is available: {url}")
+                } else {
+                    format!(
+                        "Version {version} is available: {url} - {}",
+                        notes.chars().take(200).collect::<String>()
+                    )
+                };
+                (format!("Laqtah {version} is available"), body)
+            }
         }
     }
 

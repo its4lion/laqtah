@@ -38,6 +38,24 @@ Skills do not authorize subagents, extra dependencies, scope changes, or applica
 Subagents still require fresh user approval, even when a skill suggests delegation. Optional skills
 from the research shortlist are not installed.
 
+## Packaging and release commands
+
+Linux is the active packaging target. The release script builds the binary and writes a
+reproducible, versioned tarball with the desktop entry, icon, installer, README and
+`SHA256SUMS`:
+
+```sh
+packaging/linux/build-package.sh
+```
+
+Output goes to `target/packaging/linux/`. `SKIP_BUILD=1` reuses the existing release binary,
+`VERSION` overrides the package version and `SOURCE_DATE_EPOCH` controls the archive timestamp.
+
+Tag pushes matching `v*` run `.github/workflows/release.yml`: Linux format/build/library/UI
+tests, integration-test compilation, tarball build and GitHub release upload. The Windows job is
+a source-check scaffold only; it stages nothing unless the pinned FFmpeg sidecars are supplied,
+and it is not Windows runtime validation. See [packaging/README.md](../packaging/README.md).
+
 ## Product goal
 
 A clean, local-first game clipper that records quietly in the background, saves the

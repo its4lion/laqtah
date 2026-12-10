@@ -50,6 +50,7 @@ laqtah/
 ├── crates/
 │   ├── laqtah-contract/     typed commands, replies, clip and edit data
 │   ├── laqtah-storage/      config, settings, atomic storage helpers, ids
+│   ├── laqtah-update/       notify-only release manifest checks and version gating
 │   ├── laqtah-ipc/          private controller IPC and single-window activation
 │   ├── laqtah-media/        library, probing, editor, playback and exports
 │   ├── laqtah-session/      the managed GSR process
@@ -61,7 +62,7 @@ laqtah/
 │   ├── laqtah-cli/          the laqtah binary and integration tests
 │   └── laqtah-ui/           the Rune interface (library)
 ├── attic/                   archived GPUI Kit UI (reference only, not built)
-├── packaging/               Linux install assets and the Windows installer
+├── packaging/               Linux release tarball, install assets and the Windows installer
 ├── docs/                    requirements, architecture, delivery and validation
 └── .agents/skills/          project-local agent skills
 ```
@@ -76,6 +77,7 @@ reuse their behavior and tests as reference. It is never compiled.
 | --- | --- |
 | `laqtah-contract` | Versioned typed protocol shared by the controller, CLI and UI |
 | `laqtah-storage` | Paths, settings transactions, atomic writes and clip ids |
+| `laqtah-update` | Notify-only release feeds, manifest parsing, version comparison and idle gating |
 | `laqtah-ipc` | Private `0600` controller socket and single-window activation |
 | `laqtah-media` | Clip library, FFmpeg/FFprobe probing, audio peaks, playback, edit model and mixed exports |
 | `laqtah-session` | GSR subprocess supervision and save/stop requests over its private IPC |
