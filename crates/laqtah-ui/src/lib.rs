@@ -474,6 +474,10 @@ fn capture(status: CaptureStatus) -> CaptureState {
     }
 }
 
+fn sample_home() -> std::path::PathBuf {
+    std::env::temp_dir().join("laqtah-ui-tests").join("Videos").join("Laqtah")
+}
+
 fn sample_clips() -> Vec<ClipSummary> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -488,7 +492,11 @@ fn sample_clips() -> Vec<ClipSummary> {
     .enumerate()
     .map(|(index, (name, duration_seconds, favorite, created_at_unix))| ClipSummary {
         clip_id: format!("sample-{index}"),
-        path: format!("/home/user/Videos/Laqtah/A Short Hike/{name}.mp4"),
+        path: sample_home()
+            .join("A Short Hike")
+            .join(format!("{name}.mp4"))
+            .to_string_lossy()
+            .into_owned(),
         title: None,
         created_at_unix,
         size_bytes: Some([49_800_000, 112_900_000, 35_400_000][index]),
@@ -620,7 +628,7 @@ fn capabilities() -> laqtah_contract::Capabilities {
 
 fn library() -> state::LibraryInfo {
     state::LibraryInfo {
-        root: "/home/user/Videos/Laqtah".into(),
+        root: sample_home().to_string_lossy().into_owned(),
         used_bytes: Some(9_800_000_000),
         free_bytes: Some(214_000_000_000),
         limit_bytes: Some(0),
@@ -833,19 +841,17 @@ mod tests {
         );
 
         let (mut state, actions) = connected(CaptureStatus::Stopped);
+        let missing = sample_home().join("Game").join("Missing.mp4");
         state.notice = Some(state::Notice::saved(
             "outside".into(),
             "Missing clip".into(),
             12.0,
-            "/home/user/Videos/Laqtah/Game/Missing.mp4",
+            &missing.to_string_lossy(),
         ));
         let mut rt = Runtime::new(state, view::view, view::MIN_WINDOW, Env::new(true, 1.0));
         rt.frame(0.0);
         click(&mut rt, "notice-open-folder");
-        assert_eq!(
-            actions.try_recv(),
-            Ok(Action::OpenFolder("/home/user/Videos/Laqtah/Game".into()))
-        );
+        assert_eq!(actions.try_recv(), Ok(Action::OpenFolder(sample_home().join("Game"))));
     }
 
     #[test]
@@ -2303,10 +2309,7 @@ mod tests {
         );
         assert!(!rt.state.playing(), "the viewer opens paused");
         click(&mut rt, "viewer-open-folder");
-        assert_eq!(
-            actions.try_recv(),
-            Ok(Action::OpenFolder("/home/user/Videos/Laqtah/A Short Hike".into()))
-        );
+        assert_eq!(actions.try_recv(), Ok(Action::OpenFolder(sample_home().join("A Short Hike"))));
         click(&mut rt, "viewer-edit");
         assert_eq!(rt.state.view, state::View::Editor);
         assert_eq!(actions.try_recv(), Ok(Action::OpenClip(clip_id)));
@@ -2380,6 +2383,10 @@ mod tests {
         assert!(rt.find("clip-viewer").is_none());
     }
 
+    #[cfg_attr(
+        windows,
+        ignore = "Windows runtime is not validated; preview decoding needs a real Windows pass"
+    )]
     #[test]
     fn viewer_scrubs_a_saved_video_and_keeps_the_playhead_in_fullscreen() {
         const FRAME_TIME: f64 = 1.0 / 60.0;
@@ -2661,7 +2668,7 @@ mod tests {
     ) -> ClipSummary {
         ClipSummary {
             clip_id: id.into(),
-            path: format!("/home/user/Videos/Laqtah/{id}.mp4"),
+            path: sample_home().join(format!("{id}.mp4")).to_string_lossy().into_owned(),
             title: Some(title.into()),
             created_at_unix,
             size_bytes,
