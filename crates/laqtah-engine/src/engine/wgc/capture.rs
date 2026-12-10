@@ -350,7 +350,7 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext, IDirect3DDevice
 }
 
 /// Nearest-neighbour BGRA scaling to a fixed encoder input size. The first version favors
-/// correctness and a stable FFmpeg input over a GPU color pipeline; `plan/windows.md` records
+/// correctness and a stable FFmpeg input over a GPU color pipeline; `docs/windows.md` records
 /// the GPU conversion as the measured follow-up if this readback is too expensive.
 fn scale_bgra(
     source: &[u8],

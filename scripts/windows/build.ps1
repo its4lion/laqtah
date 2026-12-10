@@ -1,5 +1,5 @@
 # Build on Windows. Not executed on the Linux development machine; the plan
-# (plan/windows.md) records the gate this belongs to.
+# (docs/windows.md) records the gate this belongs to.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 

@@ -1,7 +1,7 @@
 //! The Windows port: Windows.Graphics.Capture + WASAPI + bundled FFmpeg.
 //!
 //! Status: implemented as source code, never built or run on Windows from this Linux checkout.
-//! The product does not claim Windows support until the gate in `plan/windows.md` is met.
+//! The product does not claim Windows support until the gate in `docs/windows.md` is met.
 //!
 //! The engine is a worker thread because every WinRT, Direct3D and WASAPI object is
 //! apartment-bound and none of those COM interfaces is `Send`. `WgcRecorder` stays on the
@@ -18,7 +18,7 @@
 //!   substituting a different target.
 //! - `worker` sequences startup, commands, loss and shutdown.
 //!
-//! The full design and validation checklist are in `plan/windows.md`.
+//! The full design and validation checklist are in `docs/windows.md`.
 #![cfg(windows)]
 #![allow(dead_code)]
 

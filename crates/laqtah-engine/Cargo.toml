@@ -8,7 +8,7 @@ anyhow = "1"
 laqtah-contract = { path = "../laqtah-contract" }
 
 # The Linux path supervises GSR and uses the Linux capability/session/storage crates. They are
-# not part of the Windows engine and must not be linked there; see plan/windows.md §3 and §4.
+# not part of the Windows engine and must not be linked there; see docs/windows.md §3 and §4.
 [target.'cfg(not(windows))'.dependencies]
 laqtah-capabilities = { path = "../laqtah-capabilities" }
 laqtah-media = { path = "../laqtah-media" }

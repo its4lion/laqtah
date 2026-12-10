@@ -21,7 +21,7 @@ installer is written to `target\packaging\windows\output\`.
 
 ## Evidence to record
 
-Before publishing a package, record in `evidence/`:
+Before publishing a package, record with the release artifacts:
 
 - the FFmpeg build version, source URL, configure flags and SHA-256;
 - the VC++ runtime version (or that the binary uses the static runtime);

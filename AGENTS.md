@@ -21,7 +21,7 @@ Dependencies point downward. Lower crates must never depend on `laqtah-controlle
 - `laqtah-media` — library, probing, editor, playback and exports.
 - `laqtah-session` — the managed GSR process and its private session IPC.
 - `laqtah-capabilities` — capture targets, audio sources and quality options.
-- `laqtah-engine` — the `Recorder` contract and the GSR/libobs adapters only.
+- `laqtah-engine` — the `Recorder` contract and the GSR/WGC adapters only.
 - `laqtah-detect` — active-window/game detection; no capture dependency.
 - `laqtah-client` — typed controller client, socket discovery and owned controller startup.
 - `laqtah-controller` — long-running controller, tray/notifications, diagnostics, selftest and
@@ -48,12 +48,12 @@ circular dependencies or a second binary target for test convenience.
 - `laqtah-ui` is a library; `laqtah-cli` owns the single `laqtah` binary. Controller startup uses
   `current_exe controller run`, so do not add a second application binary.
 - Use “Laqtah” in new user-facing text and documentation. Legacy “Clip” labels remain only in
-  historical evidence and plan text; migrate them rather than adding more.
+  historical plan text; migrate them rather than adding more.
 
 ## Working practice
 
-- Follow `plan/`. The Linux path is the active target. Windows/libobs is scaffolded only;
-  never claim Windows support from a Linux build.
+- Follow `docs/`. The Linux path is the active target. Windows is implemented in source
+  (WGC + WASAPI + bundled FFmpeg) but unvalidated; never claim Windows support from a Linux build.
 - Routine checks: `cargo fmt --all --check`, `cargo build --workspace`,
   `cargo test --workspace --lib`, `cargo test -p laqtah-ui`,
   `cargo test --no-run --workspace`, and a Rune `--snap` render when changing the UI.

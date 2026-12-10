@@ -39,7 +39,7 @@ client.
   and long-run measurements remain pending.
 - Windows is implemented in source (WGC + WASAPI + bundled FFmpeg) but has not been built or
   run on Windows from this checkout. The active and validated target remains Linux, and no
-  Windows support is claimed until the gate in `plan/windows.md` is met.
+  Windows support is claimed until the gate in `docs/windows.md` is met.
 
 ## Repository layout
 
@@ -62,8 +62,7 @@ laqtah/
 │   └── laqtah-ui/           the Rune interface (library)
 ├── attic/                   archived GPUI Kit UI (reference only, not built)
 ├── packaging/               Linux install assets and the Windows installer
-├── plan/                    requirements, architecture, delivery and validation
-├── evidence/                results with the environment they were produced in
+├── docs/                    requirements, architecture, delivery and validation
 └── .agents/skills/          project-local agent skills
 ```
 
@@ -157,6 +156,5 @@ it until the Rune UI has equivalent behavior, then delete it.
 
 ## Documentation
 
-- [plan/](plan/README.md) — product requirements, architecture, delivery and validation gates.
-- [evidence/](evidence/) — measured results including the environment used.
+- [docs/](docs/README.md) — product requirements, architecture, delivery and validation gates.
 - [AGENTS.md](AGENTS.md) — workspace rules and the crate dependency direction.
