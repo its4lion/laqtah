@@ -1,0 +1,58 @@
+# Changelog
+
+All notable user-facing changes to Laqtah are recorded here. The newest release is at the top.
+The in-app **What's New** panel and the update feed read this file; add an entry before tagging a
+release.
+
+## [Unreleased]
+
+_No unreleased changes yet._
+
+## [0.1.0] - 2026-12-10
+
+The first Laqtah release: local-first game capture, a replay buffer, a clip library, a focused
+editor and a native Rune interface.
+
+### Recording
+
+- Replay buffer and full-session recording, with the replay kept in RAM, on disk, or chosen
+  automatically from the available memory and disk space.
+- Configurable replay length, capture target, resolution, frame rate, codec, encoder and bitrate.
+- Application audio, output devices and microphones as separate tracks, with a combined first
+  track for ordinary players.
+- Microphone level meter, mono downmix and per-source volume.
+- Several save keys, each with its own clip length, plus a configurable primary key.
+- Save sound, native folder actions and a watchdog that reports a failed save instead of leaving
+  the recorder stuck.
+- Automatic game detection and optional recording when a game starts.
+
+### Library and editor
+
+- A clip library grouped by date, with search, game filters, favorites, sorting and hover preview.
+- A viewer with playback, seeking and per-track controls.
+- A non-destructive editor: trim, gain, mute and solo, with undo and redo.
+- Cached thumbnails, real waveform peaks and a normal playable MP4 export.
+- Originals are never modified; exports use a distinct, collision-safe path.
+
+### Desktop
+
+- A native Rune window, tray menu, desktop notifications and single-instance activation.
+- A save shortcut that is registered with the desktop and restored on the next launch.
+- Settings for capture, audio, library, desktop integration and environment details.
+
+### Updates and packaging
+
+- Notify-only release checks, at most once a day and only while the recorder is idle.
+- **Stable** and **Dev** update channels, a configurable HTTPS feed, and the ability to skip one
+  version.
+- A bundled **What's New** panel generated from this changelog.
+- A reproducible Linux release tarball with per-file checksums, plus Debian, RPM, AUR and Nix
+  packaging inputs.
+- A release workflow that separates build, verification, signing and publishing, and publishes
+  checksums and an update manifest with every release.
+
+### Platform notes
+
+- Linux is the active, validated target.
+- Windows capture and packaging are implemented in source but have not been run on Windows from
+  this checkout. No Windows runtime support is claimed.

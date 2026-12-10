@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Version of the wire contract.
-pub const CONTRACT_VERSION: u32 = 16;
+pub const CONTRACT_VERSION: u32 = 17;
 
 /// Preferred replay shortcut for a new registration, in XDG shortcut syntax.
 pub const DEFAULT_REPLAY_SHORTCUT: &str = "CTRL+SHIFT+F8";
@@ -940,6 +940,43 @@ impl Default for DesktopStatus {
     }
 }
 
+/// Which release channel a build follows.
+///
+/// The channel selects one release from the feed. It never changes what the application does at
+/// runtime; a switch only changes which release a later check reports.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    /// Tagged, user-facing releases.
+    #[default]
+    Stable,
+    /// Builds that follow the development feed.
+    Dev,
+}
+
+impl UpdateChannel {
+    /// Every channel, in the order the interface shows them.
+    pub const ALL: [Self; 2] = [Self::Stable, Self::Dev];
+
+    /// The persisted and wire name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Dev => "dev",
+        }
+    }
+
+    /// The short label a person sees.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Dev => "Dev",
+        }
+    }
+}
+
 /// A newer release found in the update feed.
 ///
 /// Notify-only: the URL is shown to the person; Laqtah never downloads or installs it itself.
@@ -958,6 +995,12 @@ pub struct UpdateInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateStatus {
+    /// This build's version, without a leading `v`.
+    pub version: String,
+    /// The release notes bundled with this build, in Markdown.
+    pub release_notes: String,
+    /// Which release channel this build follows.
+    pub channel: UpdateChannel,
     /// Whether automatic checks are enabled.
     pub enabled: bool,
     /// The configured manifest location. Empty means no feed.
@@ -1122,10 +1165,12 @@ pub enum Command {
     SkipUpdate {
         version: String,
     },
-    /// Set the persisted update feed and whether automatic checks are enabled.
+    /// Set the persisted update feed, channel and whether automatic checks are enabled.
     SetUpdateSettings {
         feed_url: String,
         enabled: bool,
+        #[serde(default)]
+        channel: UpdateChannel,
     },
     ConfigureShortcut,
     /// Add or update one save key. `seconds: None` replaces the primary full-buffer key.
@@ -1869,8 +1914,25 @@ mod update_status_tests {
             serde_json::to_value(Command::SkipUpdate { version: "1.2.3".into() }).unwrap(),
             serde_json::json!({"command": "skip_update", "version": "1.2.3"})
         );
+        assert_eq!(
+            serde_json::to_value(Command::SetUpdateSettings {
+                feed_url: "https://example.com/laqtah.json".into(),
+                enabled: true,
+                channel: UpdateChannel::Dev,
+            })
+            .unwrap(),
+            serde_json::json!({
+                "command": "set_update_settings",
+                "feed_url": "https://example.com/laqtah.json",
+                "enabled": true,
+                "channel": "dev"
+            })
+        );
         let reply = Reply::UpdateStatus {
             status: UpdateStatus {
+                version: "0.1.0".into(),
+                release_notes: "- First release".into(),
+                channel: UpdateChannel::Stable,
                 enabled: true,
                 feed_url: "https://example.com/laqtah.json".into(),
                 ..Default::default()
@@ -1879,6 +1941,25 @@ mod update_status_tests {
         let value = serde_json::to_value(&reply).unwrap();
         assert_eq!(value["reply"], "update_status");
         assert_eq!(value["status"]["feed_url"], "https://example.com/laqtah.json");
+        assert_eq!(value["status"]["channel"], "stable");
+    }
+
+    #[test]
+    fn a_missing_update_channel_reads_as_stable() {
+        let command: Command = serde_json::from_value(serde_json::json!({
+            "command": "set_update_settings",
+            "feed_url": "https://example.com/laqtah.json",
+            "enabled": true
+        }))
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::SetUpdateSettings { channel: UpdateChannel::Stable, .. }
+        ));
+        let status: UpdateStatus = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(status.channel, UpdateChannel::Stable);
+        assert!(status.version.is_empty());
+        assert!(status.release_notes.is_empty());
     }
 }
 

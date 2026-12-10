@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+laqtah-contract = { path = "../laqtah-contract" }
 laqtah-storage = { path = "../laqtah-storage" }
 semver = "1"
 serde = { version = "1", features = ["derive"] }

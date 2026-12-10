@@ -4,8 +4,8 @@
 use crate::storage;
 use anyhow::{Context, Result, bail};
 use laqtah_contract::{
-    CONTRACT_VERSION, CaptureMode, CaptureSettings, Quality, ReplayStorage, VideoCodec,
-    VideoEncoder,
+    CONTRACT_VERSION, CaptureMode, CaptureSettings, Quality, ReplayStorage, UpdateChannel,
+    VideoCodec, VideoEncoder,
 };
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -40,6 +40,8 @@ const FILE: &str = "settings.json";
 pub struct UpdaterSettings {
     /// Release manifest location. Empty means no feed.
     pub feed_url: String,
+    /// Which release the feed describes for this install.
+    pub channel: UpdateChannel,
     /// Whether automatic checks are enabled. Manual checks still require a configured feed.
     pub enabled: bool,
     /// Seconds since the Unix epoch of the last check attempt, successful or not.
@@ -575,6 +577,7 @@ mod tests {
         let default = StoredSettings::default();
         assert!(!default.updater.enabled);
         assert!(default.updater.feed_url.is_empty());
+        assert_eq!(default.updater.channel, UpdateChannel::Stable);
         assert_eq!(default.updater.last_check_unix, None);
         assert_eq!(default.updater.skipped_version, None);
 
@@ -589,6 +592,7 @@ mod tests {
         let mut stored = StoredSettings::default();
         stored.updater = UpdaterSettings {
             feed_url: "https://example.com/laqtah.json".into(),
+            channel: UpdateChannel::Dev,
             enabled: true,
             last_check_unix: Some(1_700_000_000),
             skipped_version: Some("1.2.3".into()),

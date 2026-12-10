@@ -768,8 +768,8 @@ impl Controller {
                 Ok(Reply::UpdateStatus { status })
             }
             Command::SkipUpdate { version } => self.skip_update(&version),
-            Command::SetUpdateSettings { feed_url, enabled } => {
-                self.set_update_settings(&feed_url, enabled)
+            Command::SetUpdateSettings { feed_url, enabled, channel } => {
+                self.set_update_settings(&feed_url, enabled, channel)
             }
             Command::LibraryRoot => self.library_reply(),
             Command::SetStorageLimit { gigabytes } => {

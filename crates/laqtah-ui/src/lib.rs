@@ -223,6 +223,11 @@ const SCENES: &[Scene] = &[
         }
     }),
     ("settings", |s| *s = sample_settings()),
+    ("settings-updates", |s| {
+        *s = sample_settings();
+        s.settings_section = state::SettingsSection::Environment;
+        s.update_notes_open = true;
+    }),
     ("settings-audio", |s| *s = sample_settings()),
     ("settings-audio-all", |s| {
         *s = sample_settings();
@@ -371,6 +376,19 @@ fn sample_settings() -> State {
     });
     // The snapshot shows the live meter without starting a test capture.
     state.mic_level = 42;
+    state.update_status = Some(laqtah_contract::UpdateStatus {
+        version: env!("CARGO_PKG_VERSION").into(),
+        release_notes: "### Recording\n\n- Replay buffer and full-session recording.\n- Separate audio tracks with per-source gain.\n\n### Library and editor\n\n- Date-grouped library with search and favorites.\n- Non-destructive trim and mix export."
+            .into(),
+        channel: laqtah_contract::UpdateChannel::Stable,
+        enabled: true,
+        feed_url: "https://example.com/laqtah/release.json".into(),
+        last_check_unix: Some(state::unix_now().saturating_sub(3_600)),
+        skipped_version: None,
+        available: None,
+        error: None,
+    });
+    state.update_feed = rune::TextEdit::new("https://example.com/laqtah/release.json");
     state
 }
 
@@ -627,6 +645,24 @@ mod tests {
         state.desktop = Some(desktop());
         state.library = Some(library());
         (state, actions)
+    }
+
+    fn update_status(feed_url: &str) -> laqtah_contract::UpdateStatus {
+        laqtah_contract::UpdateStatus {
+            version: env!("CARGO_PKG_VERSION").into(),
+            release_notes: "### Recording\n\n- Added **replay** buffering.".into(),
+            channel: laqtah_contract::UpdateChannel::Stable,
+            enabled: true,
+            feed_url: feed_url.into(),
+            last_check_unix: Some(1_700_000_000),
+            skipped_version: None,
+            available: Some(laqtah_contract::UpdateInfo {
+                version: "0.2.0".into(),
+                url: "https://example.com/laqtah-0.2.0".into(),
+                notes: "A newer build".into(),
+            }),
+            error: None,
+        }
     }
 
     #[test]
@@ -1354,25 +1390,87 @@ mod tests {
         let (mut state, actions) = connected(CaptureStatus::Stopped);
         state.view = state::View::Settings;
         state.settings_section = state::SettingsSection::Environment;
-        state.update_status = Some(laqtah_contract::UpdateStatus {
-            enabled: true,
-            feed_url: "https://example.com/laqtah/release.json".into(),
-            last_check_unix: Some(1_700_000_000),
-            available: Some(laqtah_contract::UpdateInfo {
-                version: "0.2.0".into(),
-                url: "https://example.com/laqtah-0.2.0".into(),
-                notes: "A newer build".into(),
-            }),
-            ..Default::default()
-        });
+        state.update_status = Some(update_status("https://example.com/laqtah/release.json"));
+        state.update_feed = rune::TextEdit::new("https://example.com/laqtah/release.json");
         let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 2.0));
         rt.frame(0.0);
+
+        assert!(rt.find("settings-update-channel").is_some());
+        assert!(rt.find("settings-update-feed").is_some());
+        assert!(rt.find("settings-update-automatic").is_some());
 
         click(&mut rt, "settings-update-skip");
         assert_eq!(actions.try_recv(), Ok(Action::SkipUpdate("0.2.0".into())));
         click(&mut rt, "settings-update-check");
         assert_eq!(actions.try_recv(), Ok(Action::CheckForUpdates));
         assert!(rt.state.update_checking);
+    }
+
+    #[test]
+    fn the_environment_page_saves_the_feed_channel_and_automatic_checks() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Environment;
+        state.update_status = Some(laqtah_contract::UpdateStatus {
+            enabled: true,
+            ..update_status("https://old.example/laqtah.json")
+        });
+        state.update_feed = rune::TextEdit::new("https://old.example/laqtah.json");
+        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        rt.state.update_feed = rune::TextEdit::new("https://new.example/laqtah.json");
+        rt.state.mark_update_feed_dirty();
+        click(&mut rt, "settings-update-feed-save");
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::SetUpdateSettings {
+                feed_url: "https://new.example/laqtah.json".into(),
+                enabled: true,
+                channel: laqtah_contract::UpdateChannel::Stable,
+            })
+        );
+
+        // A controller reply must not overwrite a draft that is still being edited.
+        rt.state.settings_saving = false;
+        rt.state.apply(state::Update::UpdateChecked(Ok(update_status(
+            "https://old.example/laqtah.json",
+        ))));
+        assert_eq!(rt.state.update_feed.text, "https://new.example/laqtah.json");
+
+        // A successful save replaces the draft and clears the dirty flag.
+        rt.state.apply(state::Update::UpdateSettingsSaved(update_status(
+            "https://new.example/laqtah.json",
+        )));
+        assert_eq!(rt.state.update_feed.text, "https://new.example/laqtah.json");
+        assert!(!rt.state.update_feed_dirty);
+    }
+
+    #[test]
+    fn the_environment_page_switches_channel_and_shows_bundled_notes() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Environment;
+        state.update_status = Some(update_status("https://example.com/laqtah/release.json"));
+        state.update_feed = rune::TextEdit::new("https://example.com/laqtah/release.json");
+        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        click(&mut rt, "segment1");
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::SetUpdateSettings {
+                feed_url: "https://example.com/laqtah/release.json".into(),
+                enabled: true,
+                channel: laqtah_contract::UpdateChannel::Dev,
+            })
+        );
+
+        rt.state.settings_saving = false;
+        click(&mut rt, "settings-whats-new-toggle");
+        assert!(rt.state.update_notes_open);
+        assert!(rt.find("settings-whats-new").is_some());
+        assert!(rt.find("settings-whats-new-toggle").is_some());
     }
 
     #[test]

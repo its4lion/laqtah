@@ -19,8 +19,8 @@ use rune::{Color, Cursor, Cx, El, Phase, ScrollSpec, SurfaceFit, TextStyle, col,
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, DescriptionList,
     DescriptionListLayout, IconButton, IconButtonVariant, Keybind, Kit, ProgressCircle,
-    RangeSlider, Select, SelectAppearance, SelectOption, Sidebar, SidebarRow, Skeleton, Slider,
-    Switch, TextInput, Toast, ToastRegion, WindowTitlebar,
+    RangeSlider, SegmentedControl, Select, SelectAppearance, SelectOption, Sidebar, SidebarRow,
+    Skeleton, Slider, Switch, TextInput, Toast, ToastRegion, WindowTitlebar,
 };
 
 const DISPLAY: TextStyle = TextStyle::new(27.0, 700.0);
@@ -3011,7 +3011,11 @@ fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El 
             &[
                 ("Refresh devices", ""),
                 ("Engine", "version"),
-                ("Updates", "update release feed version check notify skip"),
+                (
+                    "Updates",
+                    "update release feed version check notify skip channel stable dev automatic",
+                ),
+                ("What's new", "release notes changelog changes"),
             ],
         ),
     ];
@@ -3453,84 +3457,188 @@ fn settings_environment(t: &tok::Theme, kit: &Kit, s: &State) -> El {
     }
 
     let mut update_rows = Vec::new();
-    match &s.update_status {
-        Some(status) => {
-            if status.feed_url.trim().is_empty() {
-                update_rows.push(settings_value(t, "Updates", "No update feed is configured"));
-            } else {
-                update_rows.push(settings_value(t, "Feed", status.feed_url.as_str()));
-                if !status.enabled {
-                    update_rows.push(settings_value(t, "Automatic checks", "Off"));
-                }
-            }
-            update_rows.push(settings_value(
-                t,
-                "Last checked",
-                status.last_check_unix.map(relative_time).unwrap_or_else(|| "Never".into()),
-            ));
-            if let Some(update) = &status.available {
-                update_rows.push(settings_value(
-                    t,
-                    "Available",
-                    format!("Laqtah {}", update.version),
-                ));
-                if !update.notes.trim().is_empty() {
-                    update_rows.push(settings_message(update.notes.trim(), t.text_secondary));
-                }
-                let version = update.version.clone();
-                update_rows.push(settings_row(
-                    t,
-                    "Skip this version",
-                    Button::new("Skip")
-                        .disabled(!online)
-                        .on_press(move |s: &mut State| s.skip_update(version.clone()))
+    if let Some(status) = &s.update_status {
+        let channel_labels: Vec<&str> =
+            laqtah_contract::UpdateChannel::ALL.iter().map(|channel| channel.label()).collect();
+        let selected = laqtah_contract::UpdateChannel::ALL
+            .iter()
+            .position(|channel| *channel == status.channel)
+            .unwrap_or(0);
+        update_rows.push(settings_row(
+            t,
+            "Channel",
+            SegmentedControl::new(&channel_labels, Some(selected))
+                .on_pick(|s: &mut State, index, _| {
+                    s.set_update_channel(laqtah_contract::UpdateChannel::ALL[index])
+                })
+                .build(kit)
+                .key("settings-update-channel"),
+        ));
+        update_rows.push(settings_row(
+            t,
+            "Feed",
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    TextInput::new(&s.update_feed)
+                        .width(Some(340.0))
+                        .label("Update feed URL")
+                        .placeholder("https://example.com/laqtah/release.json")
+                        .on_edit(|s: &mut State| &mut s.update_feed)
+                        .on_change(|s: &mut State, _| s.mark_update_feed_dirty())
                         .build(kit)
-                        .key("settings-update-skip"),
-                ));
-            } else if let Some(error) = &status.error {
-                update_rows.push(settings_message(error, tok::accent(2, true)));
-            } else if status.last_check_unix.is_some() {
-                update_rows.push(settings_value(t, "Status", "Up to date"));
+                        .key("settings-update-feed"),
+                )
+                .child(
+                    Button::new("Save feed")
+                        .disabled(!online || s.settings_saving)
+                        .on_press(State::save_update_feed)
+                        .build(kit)
+                        .key("settings-update-feed-save"),
+                ),
+        ));
+        let automatic = status.enabled;
+        update_rows.push(settings_row(
+            t,
+            "Automatic checks",
+            Switch::new(automatic)
+                .standard()
+                .label("Automatic checks")
+                .hide_label()
+                .disabled(!online || s.settings_saving)
+                .on_toggle(move |s: &mut State| s.set_update_enabled(!automatic))
+                .build(kit)
+                .key("settings-update-automatic"),
+        ));
+        update_rows.push(settings_value(
+            t,
+            "Last checked",
+            status.last_check_unix.map(relative_time).unwrap_or_else(|| "Never".into()),
+        ));
+        if let Some(update) = &status.available {
+            update_rows.push(settings_value(t, "Available", format!("Laqtah {}", update.version)));
+            if !update.notes.trim().is_empty() {
+                update_rows.push(settings_message(update.notes.trim(), t.text_secondary));
             }
-            let configured = status.configured();
+            let version = update.version.clone();
             update_rows.push(settings_row(
                 t,
-                "Check now",
-                Button::new(if s.update_checking { "Checking…" } else { "Check for updates" })
-                    .disabled(
-                        !online || !configured || s.update_checking || s.running() || s.exporting,
-                    )
-                    .on_press(State::check_for_updates)
+                "Skip this version",
+                Button::new("Skip")
+                    .disabled(!online)
+                    .on_press(move |s: &mut State| s.skip_update(version.clone()))
                     .build(kit)
-                    .key("settings-update-check"),
+                    .key("settings-update-skip"),
             ));
-            if !configured {
-                update_rows.push(settings_message(
-                    "Add an HTTPS update feed in settings.json to use Check for updates.",
-                    t.text_secondary,
-                ));
-            } else if !status.enabled {
-                update_rows.push(settings_message(
-                    "Automatic checks are off. Check for updates still works manually.",
-                    t.text_secondary,
-                ));
-            }
+        } else if let Some(error) = &status.error {
+            update_rows.push(settings_message(error, tok::accent(2, true)));
+        } else if status.last_check_unix.is_some() {
+            update_rows.push(settings_value(t, "Status", "Up to date"));
         }
-        None => update_rows.push(settings_message(
+        let configured = status.configured();
+        update_rows.push(settings_row(
+            t,
+            "Check now",
+            Button::new(if s.update_checking { "Checking…" } else { "Check for updates" })
+                .disabled(!online || !configured || s.update_checking || s.running() || s.exporting)
+                .on_press(State::check_for_updates)
+                .build(kit)
+                .key("settings-update-check"),
+        ));
+        if !configured {
+            update_rows.push(settings_message(
+                "No feed is configured. Paste the HTTPS release manifest URL above, then save.",
+                t.text_secondary,
+            ));
+        } else if !status.enabled {
+            update_rows.push(settings_message(
+                "Automatic checks are off. Check for updates still works manually.",
+                t.text_secondary,
+            ));
+        }
+    } else {
+        update_rows.push(settings_message(
             if online {
                 "Update status has not loaded yet."
             } else {
                 "Connect to the recorder to check for updates."
             },
             t.text_secondary,
-        )),
+        ));
     }
 
-    col()
+    let mut page = col()
         .w_full()
         .gap(12.0)
         .child(settings_group(t, "Environment", environment_rows))
-        .child(settings_group(t, "Updates", update_rows).key("settings-updates"))
+        .child(settings_group(t, "Updates", update_rows).key("settings-updates"));
+    if let Some(status) = &s.update_status {
+        page = page.child(release_notes_group(t, kit, s, status).key("settings-whats-new"));
+    }
+    page
+}
+
+fn release_notes_group(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    status: &laqtah_contract::UpdateStatus,
+) -> El {
+    let notes = status.release_notes.trim();
+    let mut rows = vec![settings_row(
+        t,
+        "This build",
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(format!("Laqtah {}", status.version))
+                    .font(type_::BODY)
+                    .color(t.text_secondary)
+                    .wrap(),
+            )
+            .child(
+                Button::new(if s.update_notes_open { "Hide notes" } else { "What's new" })
+                    .disabled(notes.is_empty())
+                    .on_press(State::toggle_update_notes)
+                    .build(kit)
+                    .key("settings-whats-new-toggle"),
+            ),
+    )];
+    if s.update_notes_open {
+        rows.push(release_notes_body(notes, t));
+    }
+    settings_group(t, "What's new", rows)
+}
+
+fn release_notes_body(markdown: &str, t: &tok::Theme) -> El {
+    let mut body = col().w_full().padding(12.0).gap(5.0);
+    for line in markdown.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(heading) = line.strip_prefix("### ") {
+            body = body.child(text(plain_inline(heading)).font(type_::LABEL).color(t.text).wrap());
+        } else if let Some(item) = line.strip_prefix("- ") {
+            body = body.child(
+                text(format!("• {}", plain_inline(item)))
+                    .font(type_::BODY)
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+        } else if !line.starts_with('#') {
+            body = body
+                .child(text(plain_inline(line)).font(type_::BODY).color(t.text_secondary).wrap());
+        }
+    }
+    body
+}
+
+/// Removes the small inline markers the changelog uses so plain text rows stay readable.
+fn plain_inline(line: &str) -> String {
+    line.replace("**", "").replace("__", "").replace('`', "")
 }
 
 // ------------------------------------------------------------------ pieces

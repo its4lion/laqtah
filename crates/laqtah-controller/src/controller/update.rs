@@ -6,7 +6,7 @@
 
 use super::Controller;
 use anyhow::{Context, Result, bail};
-use laqtah_contract::{CaptureStatus, Reply, UpdateInfo, UpdateStatus};
+use laqtah_contract::{CaptureStatus, Reply, UpdateChannel, UpdateInfo, UpdateStatus};
 use laqtah_storage::settings::{StoredSettings, UpdaterSettings};
 use laqtah_storage::storage;
 use laqtah_update::{Activity, CheckTrigger};
@@ -65,6 +65,12 @@ impl Controller {
         let settings = stored_updater_settings()?;
         let cache = self.update.lock().map_err(|_| anyhow::anyhow!("Update status unavailable"))?;
         Ok(UpdateStatus {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            release_notes: laqtah_update::bundled_notes(
+                env!("CARGO_PKG_VERSION"),
+                settings.channel,
+            ),
+            channel: settings.channel,
             enabled: settings.enabled,
             feed_url: settings.feed_url,
             last_check_unix: settings.last_check_unix,
@@ -132,20 +138,28 @@ impl Controller {
         self.update_status()
     }
 
-    /// Persists a feed even while recording; switching feeds resets the daily timer and skip.
-    pub(crate) fn set_update_settings(&self, feed_url: &str, enabled: bool) -> Result<Reply> {
+    /// Persists a feed and channel even while recording; changing either resets the daily timer
+    /// and the skipped version.
+    pub(crate) fn set_update_settings(
+        &self,
+        feed_url: &str,
+        enabled: bool,
+        channel: UpdateChannel,
+    ) -> Result<Reply> {
         let feed = feed_url.trim().to_owned();
         laqtah_update::validate_feed_url(&feed)?;
         let previous = stored_updater_settings()?;
         let saved = self.change_defaults(|stored| {
-            if stored.updater.feed_url != feed {
+            if stored.updater.feed_url != feed || stored.updater.channel != channel {
                 stored.updater.last_check_unix = None;
                 stored.updater.skipped_version = None;
             }
             stored.updater.feed_url = feed.clone();
             stored.updater.enabled = enabled;
+            stored.updater.channel = channel;
         })?;
-        if previous.feed_url != saved.updater.feed_url {
+        if previous.feed_url != saved.updater.feed_url || previous.channel != saved.updater.channel
+        {
             self.clear_update_cache();
         }
         Ok(Reply::UpdateStatus { status: self.update_status()? })

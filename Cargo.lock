@@ -1877,6 +1877,7 @@ name = "laqtah-update"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "laqtah-contract",
  "laqtah-storage",
  "semver",
  "serde",

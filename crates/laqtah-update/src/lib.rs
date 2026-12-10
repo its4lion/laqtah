@@ -6,10 +6,16 @@
 //! application remains testable without a socket.
 
 use anyhow::{Context, Result, bail};
+use laqtah_contract::UpdateChannel;
 use laqtah_storage::settings::UpdaterSettings;
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Duration;
+
+mod notes;
+
+pub use notes::{bundled_notes, release_notes};
 
 /// A check runs at most once per day unless the person asks for one manually.
 pub const CHECK_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
@@ -22,6 +28,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Only `version` and `url` are required. `notes` is shown as plain text, never as HTML.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
+    /// The channel this release belongs to. A single-release feed defaults to stable.
+    #[serde(default)]
+    pub channel: UpdateChannel,
     /// The release version, for example `1.2.3`. A leading `v` is accepted.
     pub version: String,
     /// The HTTPS page or file a person should open to get the release.
@@ -33,6 +42,19 @@ pub struct Manifest {
     /// Optional integrity hash of the downloadable artifact.
     #[serde(default)]
     pub sha256: Option<String>,
+}
+
+/// A parsed feed document.
+///
+/// A feed may describe one release, or one release per channel. The per-channel form is what a
+/// single feed URL publishes for both Stable and Dev.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum ManifestDocument {
+    /// One release, valid only for the channel named in the manifest.
+    Single(Manifest),
+    /// One release per channel.
+    Channels { releases: BTreeMap<UpdateChannel, Manifest> },
 }
 
 /// The newer release, with the manifest already validated.
@@ -97,10 +119,25 @@ pub fn automatic_check_due(settings: &UpdaterSettings, now_unix: u64) -> bool {
         .is_none_or(|last| now_unix.saturating_sub(last) >= CHECK_INTERVAL_SECONDS)
 }
 
-/// Parses and validates a release manifest.
+/// Parses and validates a single-release manifest.
 pub fn parse_manifest(json: &str) -> Result<Manifest> {
-    let manifest: Manifest =
-        serde_json::from_str(json).context("The update manifest is not valid JSON")?;
+    match parse_manifest_document(json)? {
+        ManifestDocument::Single(manifest) => {
+            validate_manifest(&manifest)?;
+            Ok(manifest)
+        }
+        ManifestDocument::Channels { .. } => {
+            bail!("The update manifest lists several channels; read the document instead")
+        }
+    }
+}
+
+/// Parses either a single-release manifest or a per-channel release document.
+pub fn parse_manifest_document(json: &str) -> Result<ManifestDocument> {
+    serde_json::from_str(json).context("The update manifest is not valid JSON")
+}
+
+fn validate_manifest(manifest: &Manifest) -> Result<()> {
     if manifest.version.trim().is_empty() {
         bail!("The update manifest has no version");
     }
@@ -108,13 +145,13 @@ pub fn parse_manifest(json: &str) -> Result<Manifest> {
     if manifest.url.trim().is_empty() {
         bail!("The update manifest has no release URL");
     }
-    Ok(manifest)
+    Ok(())
 }
 
-/// Reads a manifest from an HTTPS URL, or from a local file when the source is a path.
+/// Reads a feed document from an HTTPS URL, or from a local file when the source is a path.
 ///
 /// Local paths exist for tests and offline fixtures; a real release feed must be HTTPS.
-pub fn load_manifest(source: &str) -> Result<Manifest> {
+pub fn load_manifest(source: &str) -> Result<ManifestDocument> {
     let source = source.trim();
     if source.is_empty() {
         bail!("No update feed is configured");
@@ -136,21 +173,47 @@ pub fn load_manifest(source: &str) -> Result<Manifest> {
         std::fs::read_to_string(path)
             .with_context(|| format!("Could not read the update manifest at {path}"))?
     };
-    parse_manifest(&body)
+    parse_manifest_document(&body)
 }
 
-/// Fetches the configured feed and returns a newer release, if there is one.
+/// Fetches the configured feed and returns a newer release for the selected channel, if any.
 pub fn check(settings: &UpdaterSettings, current_version: &str) -> Result<Option<AvailableUpdate>> {
-    let manifest = load_manifest(&settings.feed_url)?;
-    evaluate_manifest(manifest, settings, current_version)
+    let document = load_manifest(&settings.feed_url)?;
+    evaluate_document(document, settings, current_version)
 }
 
-/// Applies the version and skip rules to an already parsed manifest.
+/// Applies the channel, version and skip rules to a parsed feed document.
+pub fn evaluate_document(
+    document: ManifestDocument,
+    settings: &UpdaterSettings,
+    current_version: &str,
+) -> Result<Option<AvailableUpdate>> {
+    match document {
+        ManifestDocument::Single(manifest) => {
+            evaluate_manifest(manifest, settings, current_version)
+        }
+        ManifestDocument::Channels { releases } => match releases.get(&settings.channel) {
+            Some(manifest) => {
+                // The map key is authoritative; an entry does not repeat its channel.
+                let mut manifest = manifest.clone();
+                manifest.channel = settings.channel;
+                evaluate_manifest(manifest, settings, current_version)
+            }
+            None => Ok(None),
+        },
+    }
+}
+
+/// Applies the channel, version and skip rules to one already parsed release.
 pub fn evaluate_manifest(
     manifest: Manifest,
     settings: &UpdaterSettings,
     current_version: &str,
 ) -> Result<Option<AvailableUpdate>> {
+    if manifest.channel != settings.channel {
+        return Ok(None);
+    }
+    validate_manifest(&manifest)?;
     let current = normalize_version(current_version)
         .with_context(|| format!("This build reports an invalid version: {current_version}"))?;
     let remote = normalize_version(&manifest.version).with_context(|| {
@@ -209,6 +272,7 @@ mod tests {
 
     fn manifest(version: &str) -> Manifest {
         Manifest {
+            channel: UpdateChannel::Stable,
             version: version.into(),
             url: "https://example.com/laqtah".into(),
             notes: "Release notes".into(),
@@ -329,6 +393,63 @@ mod tests {
     }
 
     #[test]
+    fn a_release_for_another_channel_is_not_an_update() {
+        let stable = evaluate_manifest(
+            Manifest { channel: UpdateChannel::Dev, ..manifest("0.2.0") },
+            &settings(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert!(stable.is_none());
+
+        let mut dev = settings();
+        dev.channel = UpdateChannel::Dev;
+        let update = evaluate_manifest(
+            Manifest { channel: UpdateChannel::Dev, ..manifest("0.2.0") },
+            &dev,
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(update.map(|update| update.version), Some("0.2.0".into()));
+    }
+
+    #[test]
+    fn a_feed_with_one_release_per_channel_picks_only_the_configured_channel() {
+        let document = parse_manifest_document(
+            r#"{
+                "releases": {
+                    "stable": {
+                        "version": "1.0.0",
+                        "url": "https://example.com/stable",
+                        "notes": "Stable notes"
+                    },
+                    "dev": {
+                        "version": "1.1.0-dev.2",
+                        "url": "https://example.com/dev",
+                        "notes": "Dev notes"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let stable = evaluate_document(document.clone(), &settings(), "0.9.0").unwrap();
+        assert_eq!(stable.map(|update| update.version), Some("1.0.0".into()));
+
+        let mut dev = settings();
+        dev.channel = UpdateChannel::Dev;
+        let update = evaluate_document(document, &dev, "0.9.0").unwrap();
+        assert_eq!(update.map(|update| update.version), Some("1.1.0-dev.2".into()));
+
+        let mut missing = settings();
+        missing.channel = UpdateChannel::Dev;
+        let only_stable = parse_manifest_document(
+            r#"{"releases":{"stable":{"version":"1.0.0","url":"https://example.com/stable"}}}"#,
+        )
+        .unwrap();
+        assert!(evaluate_document(only_stable, &missing, "0.9.0").unwrap().is_none());
+    }
+
+    #[test]
     fn a_local_manifest_file_is_read_without_a_network() {
         let root = std::env::temp_dir().join(laqtah_storage::storage::new_clip_id());
         std::fs::create_dir_all(&root).unwrap();
@@ -338,9 +459,16 @@ mod tests {
             r#"{"version":"9.9.9","url":"https://example.com/laqtah","notes":"fixture"}"#,
         )
         .unwrap();
-        let parsed = load_manifest(&path.to_string_lossy()).unwrap();
+        let ManifestDocument::Single(parsed) = load_manifest(&path.to_string_lossy()).unwrap()
+        else {
+            panic!("a single release parses as one manifest");
+        };
         assert_eq!(parsed.version, "9.9.9");
-        let parsed = load_manifest(&format!("file://{}", path.display())).unwrap();
+        let ManifestDocument::Single(parsed) =
+            load_manifest(&format!("file://{}", path.display())).unwrap()
+        else {
+            panic!("a single release parses as one manifest");
+        };
         assert_eq!(parsed.notes, "fixture");
         std::fs::remove_dir_all(root).unwrap();
     }
