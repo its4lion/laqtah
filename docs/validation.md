@@ -1,17 +1,6 @@
 # Validation and release gates
 
-## Latest source slice: shared tray and whole-app quit (2026-10-25)
-
-Verification resumed on 2026-10-26: formatting, strict all-target linting, 72 isolated non-capture
-tests and the locked Linux release build passed. The production tray/notification adapters were
-exercised on a private D-Bus bus, including tray Quit during capture/export and notification action
-routing to an existing window endpoint. Details and exact scope:
-[tray-lifecycle.md](../evidence/tray-lifecycle.md). Real-session notification rendering, Rune window
-focus on Wayland, real capture/native-window/installed smokes and safe previous-version upgrades
-are not signed off. This was a selected automated batch, not a full hardware/GUI-suite claim.
-
-Unchecked items below are release gates, not completed claims. Recorded runs in the evidence log
-cover only their named scope; planning/repository inspection is not runtime validation, and a
+Unchecked items below are release gates, not completed claims. Recorded runs cover only their named scope; planning/repository inspection is not runtime validation, and a
 passing run does not imply that the entire checklist is complete.
 
 ## Evidence format
@@ -161,50 +150,3 @@ platforms in CI where possible.
 Keep real-machine capture, GPU encoder availability, virtual-device behavior, portals, shortcuts,
 native decoding, audio output, game impact, and suspend/display/device recovery as explicit
 integration tests. Neither category replaces the other.
-
-## Evidence log (recorded so far)
-
-2026-10-23 — Linux dev machine (CachyOS/KDE/Plasma/NVIDIA, user's own session), single Cargo
-package, no Git operations. Full command lines and exact outputs in
-[evidence/native-application.md](../evidence/native-application.md#kit-adoption-sweep-and-hardening-2026-10-23).
-
-| Gate | Result | This is evidence for | This is NOT evidence for |
-| --- | --- | --- | --- |
-| `cargo test --locked` (46/0, 7 blocks incl. native window + real capture under `CLIP_CAPTURE_TARGET=DP-2`) | Passed | Logic, media jobs, socket contract, window lifecycle in a dev build | Packaged behaviour; performance; portals in a sandbox |
-| `cargo build --release --locked` | Passed | Release build | Anything above build success |
-| Release `--smoke` / `--smoke --open` (dev install dirs) | `CLIP_SMOKE_OK` ×2 | The editor flow and gallery flow run to completion in the release binary | Portal/shortcut/permission dialogs in a real user flow |
-| `packaging/linux/install.sh` to a prefix + packaged `--smoke` ×2 | Installed; `CLIP_SMOKE_OK` ×2 | The install script contents and the packaged binary's flows | Clean-machine install without a developer PATH; portal behavior inside a real package |
-| fmt / clippy `-D warnings` | Passed | Code hygiene | — |
-
-Still awaiting evidence per the checklist above: packaged portal/permission/shortcut behavior on
-this machine, Windows validation (deferred by the user), performance/lifecycle measurements,
-suspension/device hotplug, and any wider-hardware support claims.
-
-### Six-track follow-up (2026-10-25)
-
-| Gate | Result | This is evidence for | This is NOT evidence for |
-| --- | --- | --- | --- |
-| `tests/audio_tracks.rs`, real GSR 6.1.5 on `DP-2` | `AUDIO_TRACKS_OK sources=6 captured=6 prepared=6 export_audio=1 export_duration=2.000s` | Six explicit virtual sources survive capture, labels/source-order metadata, listing, waveform preparation and mixed export; original unchanged | Six independent marked signals, audible playback, long-run memory/drift, installed capture, more than six sources |
-| Full serial suite, `CLIP_CAPTURE_TARGET=DP-2` | 47 passed, 0 failed; native and both capture suites ran | Existing logic/media/lifecycle gates plus the six-source path | Wider hardware/platform support |
-| fmt, strict clippy, locked release build | Passed | Build/code hygiene | Runtime behavior beyond the recorded runs |
-| Release + prefix-installed `--smoke` and `--smoke --open smoke-clip.mp4` | exit 0 and `CLIP_SMOKE_OK` ×4 | Gallery and muted editor/export flows in both binary locations | Clean-machine dependencies, sandbox portals, six-source installed capture |
-| Installed capability query | `max_audio_tracks: 6` | The installed controller reports the raised tested limit | A measured engine ceiling or memory cap |
-
-Settings and controller both consume the capability limit; no hardcoded three-track UI remains.
-The existing 2 GiB footprint calculation remains an estimate. A fully warmed six-track memory
-measurement still needs a separate approved run; the earlier five-minute RSS finding used three
-sources. See [capture evidence](../evidence/f0.1-linux-gsr.md#six-track-extension-2026-10-25) and
-[build/package evidence](../evidence/native-application.md#six-track-follow-up-2026-10-25).
-
-### Application audio, cap removal and desktop hardening (2026-10-25)
-
-Source implementation follows the four priorities approved after the competitor review. The
-Linux cap is now absent rather than raised again; the seven-source validation count is
-informational, and memory/source-identity validation remains. Compatibility streams are excluded
-from editable source partitions. See [implementation and preliminary evidence](../evidence/audio-routing-hardening.md).
-
-Targeted runs during the slice covered seven-device-plus-mix and app-plus-mic capture, eight media
-workflows, a production settings pointer/keyboard/persistence test, and two installer fixtures.
-**The full serial suite was interrupted at the user's instruction to defer further compiling and
-testing.** Final suite, release/package smokes, diagnostic CLI run and interactive shortcut
-validation remain pending; do not carry forward the previous slice's green release claims.

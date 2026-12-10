@@ -1,8 +1,8 @@
 # Delivery plan
 
 No implementation or parallel workers are started by this document. Planning is done by the
-main agent only. Application code now lives in one root Rust package with modules; Git
-initialization still requires user approval. Windows validation is deferred by the user.
+main agent only. Application code is a Cargo workspace under `crates/`; Git is initialized on
+`main`. Windows validation is deferred by the user.
 
 Work in small vertical slices. Do not polish a gallery before the real capture, packaging, and
 playback risks are understood. Each milestone ends with evidence, not a feature checkbox alone.
@@ -50,8 +50,8 @@ Goal: build only the shared structure the validated paths need.
 - Define a coordinator-owned policy for shared manifests, lockfiles, schemas, generated bindings,
   dependency versions, and packaging configuration.
 
-Git initialization and any future worktrees/branches belong to implementation setup with user
-authorization; they are not performed as part of this documentation task.
+Git is initialized; worktrees and branches are used per change and merged by pull request.
+Shared manifests, lockfiles and contract changes belong to the integrating branch.
 
 Exit: both platform adapters can implement the same small contract without pretending their
 capabilities or device identifiers are identical.
@@ -106,61 +106,6 @@ Windows adapter is still missing.
 
 Exit: the [validation checklist](validation.md) has recorded pass/fail/not-tested evidence rather
 than blanket support claims.
-
-### Shared window/tray lifecycle source slice (2026-10-25)
-
-User-approved behavior keeps all window controls and adds a synchronized native tray, coordinated
-whole-app Quit Laqtah and quiet background/save/error notifications. Source implementation and
-regression fixtures are described in [tray-lifecycle.md](../evidence/tray-lifecycle.md). On
-2026-10-26, after the user resumed testing, formatting, strict linting, 72 isolated non-capture tests
-and the locked Linux release build passed. Private-D-Bus coverage invokes production tray and
-notification callbacks without touching the user's desktop. This is not a full real-session or
-installed milestone: existing-window Wayland focus-token handling, release/installed smokes and
-the separate safe version-upgrade proposal remain outstanding.
-
-### M4 progress record (2026-10-23)
-
-Evidence collected so far (details and exact outputs in `evidence/native-application.md`):
-
-- Both smoke flows (`--smoke`, `--smoke --open`) pass with the **release** binary and with the
-  **packaged** binary from `packaging/linux/install.sh` (`CLIP_SMOKE_OK` ×4, private test dirs).
-- The full automated gate set is green: fmt, clippy `-D warnings`, 46 tests including the native
-  window flow and a real capture against `CLIP_CAPTURE_TARGET=DP-2`.
-- A controller hardening landed from a reproduced race: media commands now wait (bounded) for
-  the media slot instead of failing instantly when two media requests overlap.
-
-Not yet collected for the M4 exit: the packaged portal/permission/shortcut dialogs on this
-machine, long-run memory/frame-time measurements, suspend/display/device hotplug, clean-machine
-install without a developer environment, Windows (deferred by the user), and the licensing/
-release-provenance review. No pass is claimed for any of them.
-
-### Six-track follow-up (2026-10-25)
-
-- Raised the Linux **tested** audio-source limit from three to six after a real six-source
-  capture passed metadata/label/order, library, editor waveform preparation, mixed-export
-  decode and unchanged-original checks (`tests/audio_tracks.rs`). Existing Settings and
-  controller validation consume the raised capability without a separate UI limit.
-- Re-ran fmt, strict clippy, all 47 tests, the locked release build, and both release and
-  prefix-installed smoke flows (`CLIP_SMOKE_OK` ×4). Installed IPC also reports a limit of six.
-- This is short-run evidence on the reference Linux machine, not a six-track memory-soak,
-  independently marked signal-isolation, installed-capture, wider-hardware or Windows claim.
-  The 2 GiB preflight estimate remains; a new long-run memory measurement needs approval.
-
-Evidence: [six-source capture](../evidence/f0.1-linux-gsr.md#six-track-extension-2026-10-25),
-[full gates and binary identity](../evidence/native-application.md#six-track-follow-up-2026-10-25).
-
-### Approved audio/desktop priorities (2026-10-25)
-
-Application-audio selection, removal of the artificial Linux source-count cap, optional first
-compatibility mix, and installation/diagnostic/shortcut hardening are implemented in source.
-The UI stays Rune, lower crates stay independent of it, and no additional crate or dependency was
-introduced. Uploads, AI captions and the Windows implementation remain out of scope.
-
-Targeted preliminary checks passed, including real seven-source-plus-mix and application-plus-
-microphone captures. **Full suite/release/installed smoke verification was deferred by the user**
-while a full test command was being started; it is not marked complete. Interactive shortcut
-rebinding and clean-machine dependency provisioning also remain outstanding. Details:
-[audio-routing-hardening.md](../evidence/audio-routing-hardening.md).
 
 ## Optional future parallel work
 

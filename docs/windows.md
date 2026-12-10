@@ -5,10 +5,9 @@ cannot build or run the Windows capture path, and no Windows support is claimed 
 product until the validation gate at the end of this document has been completed and its evidence
 is recorded. The active, validated target remains Linux.
 
-This document replaces the earlier libobs direction. `plan/windows-libobs.md` and the helper
-scripts in `scripts/windows/` describe that abandoned approach; keep them as history only and do
-not use them as build or validation instructions. The Windows engine will not host OBS, will not
-load OBS modules, and will not link libobs.
+This document replaces the earlier libobs direction; that abandoned approach is not part of the
+build or validation instructions. The Windows engine will not host OBS, will not load OBS
+modules, and will not link libobs.
 
 ## 1. Decision and boundaries
 
@@ -689,7 +688,7 @@ an editor trim/gain/export and compare track order.
 
 ### Evidence to record
 
-Write `evidence/` results (not a support claim in README) with:
+Record the results (not a support claim in README) with:
 
 - Windows edition/build, CPU, GPU, driver, audio devices, display modes;
 - Rust/SDK versions and the bundled FFmpeg build hash;
@@ -702,7 +701,7 @@ Write `evidence/` results (not a support claim in README) with:
 
 ### Exit criteria
 
-Only after all of the following are true may the plan/README status change:
+Only after all of the following are true may the status in `docs/README.md` change:
 
 1. The full Windows build and test gate passes on Windows 10 and 11.
 2. A 5-minute replay saves a playable multi-track file under capture load.

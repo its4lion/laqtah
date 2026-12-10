@@ -1,7 +1,7 @@
 //! Windows feasibility-run compatibility surface.
 //!
 //! The Linux F0.1 self-test drives GSR over its IPC socket. The Windows WGC/WASAPI/FFmpeg path
-//! has its own validation gate (plan/windows.md) and is not exercised by this CLI command yet.
+//! has its own validation gate (docs/windows.md) and is not exercised by this CLI command yet.
 
 use anyhow::{Result, bail};
 use laqtah_storage::config::CaptureConfig;
@@ -71,10 +71,10 @@ impl SelfTestReport {
     }
 }
 
-/// The Windows gate is documented in `plan/windows.md`; do not pretend this Linux self-test
+/// The Windows gate is documented in `docs/windows.md`; do not pretend this Linux self-test
 /// covers WGC/WASAPI.
 pub fn run(_options: &SelfTestOptions) -> Result<SelfTestReport> {
     bail!(
-        "The capture feasibility self-test is Linux/GSR-only. Windows validation uses the WGC/WASAPI/FFmpeg checklist in plan/windows.md."
+        "The capture feasibility self-test is Linux/GSR-only. Windows validation uses the WGC/WASAPI/FFmpeg checklist in docs/windows.md."
     )
 }

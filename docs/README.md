@@ -1,4 +1,4 @@
-# Game clipper — implementation plan
+# Laqtah — implementation plan
 
 Status: the Linux application is built and exercised on the target machine. Windows validation is deferred.
 

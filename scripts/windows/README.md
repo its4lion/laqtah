@@ -2,7 +2,7 @@
 
 > **Partly historical.** `build.ps1` and `test.ps1` were written for the abandoned libobs
 > direction. The Windows path is now WGC + WASAPI + bundled FFmpeg; see
-> [plan/windows.md](../../plan/windows.md). The packaging entry point now lives in
+> [docs/windows.md](../../docs/windows.md). The packaging entry point now lives in
 > [packaging/windows](../../packaging/windows/README.md).
 
 `build.ps1` and `test.ps1` are for the first Windows validation session. Packaging now lives

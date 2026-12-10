@@ -124,7 +124,7 @@ line, so a second engine cannot change those rules.
   versions, origins and licenses.
 
 Do not add libobs or a second Windows replay pipeline. The source implementation is not evidence:
-`plan/windows.md` defines the real-hardware gate, and Windows support is not claimed until that
+`windows.md` defines the real-hardware gate, and Windows support is not claimed until that
 gate is recorded.
 
 ## Shared recording contract
