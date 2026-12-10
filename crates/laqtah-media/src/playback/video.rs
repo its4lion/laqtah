@@ -124,7 +124,7 @@ mod tests {
             ppm.extend_from_slice(rgb);
         }
         std::fs::write(&path, ppm)?;
-        let result = (|| {
+        let result: Result<()> = (|| {
             let clip = PreparedClip {
                 clip_id: "color-test".into(),
                 path: path.to_string_lossy().into_owned(),
@@ -140,9 +140,22 @@ mod tests {
                 strip.iter().cycle().take(12).flat_map(|&[r, g, b]| [r, g, b, 255]).collect();
             assert_eq!(still.rgba, expected);
             assert_eq!(streaming.rgba, expected);
+            drop(decoder);
             Ok(())
         })();
-        std::fs::remove_file(path)?;
-        result
+        let cleanup = std::fs::remove_file(&path);
+        result?;
+        #[cfg(windows)]
+        {
+            // Windows can briefly keep the decoded PPM open after the child exits.
+            // The temporary file is disposable; do not fail the test on that lock.
+            let _ = cleanup;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            cleanup?;
+            Ok(())
+        }
     }
 }

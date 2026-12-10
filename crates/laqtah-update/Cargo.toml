@@ -1,0 +1,13 @@
+[package]
+name = "laqtah-update"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+laqtah-contract = { path = "../laqtah-contract" }
+laqtah-storage = { path = "../laqtah-storage" }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }

@@ -6,7 +6,7 @@
 
 use crate::state::{LibraryInfo, State, Update};
 use laqtah_client::lifecycle;
-use laqtah_contract::{CaptureState, Command, EditModel, Reply, SaveRequest};
+use laqtah_contract::{CaptureState, Command, EditModel, Reply, SaveRequest, UpdateChannel};
 use rune::AppHandle;
 #[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader};
@@ -53,6 +53,18 @@ pub enum Action {
     DisableShortcut,
     /// Play the save feedback tones on or off.
     SetSaveSound(bool),
+    /// Read the notify-only updater state without contacting the feed.
+    ReadUpdateStatus,
+    /// Check the configured release feed now.
+    CheckForUpdates,
+    /// Stop reporting one release version.
+    SkipUpdate(String),
+    /// Persist the feed, channel and automatic-check choice.
+    SetUpdateSettings {
+        feed_url: String,
+        enabled: bool,
+        channel: UpdateChannel,
+    },
     ReadSettings,
     ChangeRecording(laqtah_contract::RecordingChange),
     ChangeAudioVolume {
@@ -218,6 +230,16 @@ fn worker(handle: AppHandle<State>, actions: Receiver<Action>) {
                     Action::SetSaveSound(enabled) => {
                         write_setting(&handle, &mut link, Command::SetSaveSound { enabled })
                     }
+                    Action::ReadUpdateStatus => read_update_status(&handle, &mut link),
+                    Action::CheckForUpdates => check_for_updates(&handle),
+                    Action::SkipUpdate(version) => {
+                        skip_update(&handle, &mut link, version);
+                    }
+                    Action::SetUpdateSettings { feed_url, enabled, channel } => write_setting(
+                        &handle,
+                        &mut link,
+                        Command::SetUpdateSettings { feed_url, enabled, channel },
+                    ),
                     Action::ReadSettings => {
                         read_defaults(&handle, &mut link);
                         capabilities(&handle, &mut link);
@@ -486,6 +508,40 @@ fn desktop(handle: &AppHandle<State>) {
     }
 }
 
+fn read_update_status(handle: &AppHandle<State>, link: &mut Link) {
+    match request(Command::UpdateStatus) {
+        Ok(Reply::UpdateStatus { status }) => send(handle, Update::UpdateStatus(status)),
+        Ok(_) => {}
+        Err(failure) => fail(handle, link, failure),
+    }
+}
+
+fn skip_update(handle: &AppHandle<State>, link: &mut Link, version: String) {
+    match request(Command::SkipUpdate { version }) {
+        Ok(Reply::UpdateStatus { status }) => send(handle, Update::UpdateStatus(status)),
+        Ok(_) => send(handle, Update::Error("Unexpected update reply.".into())),
+        Err(failure) => fail(handle, link, failure),
+    }
+}
+
+/// A feed request can wait on the network, so it must not stall status polling. The controller
+/// remains free to record and save while this thread waits for the reply.
+fn check_for_updates(handle: &AppHandle<State>) {
+    let worker_handle = handle.clone();
+    let result = std::thread::Builder::new().name("update-check".into()).spawn(move || {
+        let result = match request(Command::CheckForUpdates) {
+            Ok(Reply::UpdateStatus { status }) => Ok(status),
+            Ok(Reply::Error { message }) => Err(message),
+            Ok(_) => Err("Unexpected reply while checking for updates.".into()),
+            Err(Failure::Command(message) | Failure::Transport(message)) => Err(message),
+        };
+        send(&worker_handle, Update::UpdateChecked(result));
+    });
+    if let Err(error) = result {
+        send(handle, Update::UpdateChecked(Err(format!("Could not check for updates: {error}"))));
+    }
+}
+
 fn refresh_library(handle: &AppHandle<State>, link: &mut Link) {
     if status(handle, link) {
         clips(handle, link);
@@ -520,6 +576,7 @@ fn read_defaults(handle: &AppHandle<State>, link: &mut Link) {
 
 fn write_setting(handle: &AppHandle<State>, link: &mut Link, command: Command) {
     let refresh_clips = matches!(&command, Command::SetLibrary { .. });
+    let update_settings = matches!(&command, Command::SetUpdateSettings { .. });
     let saved = match request(command) {
         Ok(Reply::RecordingDefaults { defaults }) => {
             send(handle, Update::Defaults(defaults));
@@ -537,6 +594,14 @@ fn write_setting(handle: &AppHandle<State>, link: &mut Link, command: Command) {
         }
         Ok(Reply::Desktop { status }) => {
             send(handle, Update::Desktop(status));
+            true
+        }
+        Ok(Reply::UpdateStatus { status }) => {
+            if update_settings {
+                send(handle, Update::UpdateSettingsSaved(status));
+            } else {
+                send(handle, Update::UpdateStatus(status));
+            }
             true
         }
         Ok(_) => {

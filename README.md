@@ -50,6 +50,7 @@ laqtah/
 ├── crates/
 │   ├── laqtah-contract/     typed commands, replies, clip and edit data
 │   ├── laqtah-storage/      config, settings, atomic storage helpers, ids
+│   ├── laqtah-update/       release channels, manifest checks, version gating and notes
 │   ├── laqtah-ipc/          private controller IPC and single-window activation
 │   ├── laqtah-media/        library, probing, editor, playback and exports
 │   ├── laqtah-session/      the managed GSR process
@@ -60,15 +61,13 @@ laqtah/
 │   ├── laqtah-controller/   controller, tray/notifications, diagnostics, selftest
 │   ├── laqtah-cli/          the laqtah binary and integration tests
 │   └── laqtah-ui/           the Rune interface (library)
-├── attic/                   archived GPUI Kit UI (reference only, not built)
-├── packaging/               Linux install assets and the Windows installer
+├── packaging/               Linux tarball, deb/rpm, AUR/Nix inputs and the Windows installer
 ├── docs/                    requirements, architecture, delivery and validation
-└── .agents/skills/          project-local agent skills
+├── flake.nix                Nix package entry point
+└── CHANGELOG.md             user-facing release notes
 ```
 
-Dependencies point downward; no lower crate imports the controller, CLI or UI. `attic/` is not
-a workspace member: it holds the previous `main.rs` and `ui/` modules so the Rune rewrite can
-reuse their behavior and tests as reference. It is never compiled.
+Dependencies point downward; no lower crate imports the controller, CLI or UI.
 
 ## How it fits together
 
@@ -76,6 +75,7 @@ reuse their behavior and tests as reference. It is never compiled.
 | --- | --- |
 | `laqtah-contract` | Versioned typed protocol shared by the controller, CLI and UI |
 | `laqtah-storage` | Paths, settings transactions, atomic writes and clip ids |
+| `laqtah-update` | Release channels, notify-only feed checks, version gating and bundled notes |
 | `laqtah-ipc` | Private `0600` controller socket and single-window activation |
 | `laqtah-media` | Clip library, FFmpeg/FFprobe probing, audio peaks, playback, edit model and mixed exports |
 | `laqtah-session` | GSR subprocess supervision and save/stop requests over its private IPC |
@@ -122,9 +122,9 @@ cargo run -p laqtah-cli -- selftest --target DP-2 --report /tmp/selftest.json
 ```bash
 cargo fmt --all --check
 cargo build --workspace
-cargo test --workspace --lib
-cargo test -p laqtah-ui
-cargo test --no-run --workspace
+cargo nextest run --workspace --lib --locked
+cargo nextest run -p laqtah-ui --lib --locked
+cargo nextest list --workspace --locked
 
 # headless UI render
 cargo run -p laqtah-cli -- --snap /tmp/opencode/laqtah.png --scene library
@@ -142,17 +142,9 @@ To validate a few seconds of real GSR replay capture with video only, select the
 explicitly. The fixture stores its recordings in a temporary private directory.
 
 ```bash
-LAQTAH_TEST_CAPTURE_TARGET=HDMI-A-1 cargo test -p laqtah-cli --test app \
-  the_gsr_selftest_saves_repeated_video_only_replays -- --ignored
+LAQTAH_TEST_CAPTURE_TARGET=HDMI-A-1 cargo nextest run -p laqtah-cli --test app --locked \
+  -E 'test(the_gsr_selftest_saves_repeated_video_only_replays)' --run-ignored only
 ```
-
-
-## Archived UI (`attic/`)
-
-`attic/` is the old GPUI Kit interface, archived when Rune replaced it. It contains the former
-window, sidebar, library/editor/settings views, viewer and waveform code. It is reference
-material only: not a crate, not in `Cargo.toml`, not compiled, and not used by the build. Keep
-it until the Rune UI has equivalent behavior, then delete it.
 
 ## Documentation
 

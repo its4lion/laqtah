@@ -1,5 +1,6 @@
 //! Bounded private controller API. Media jobs never hold the recorder queue.
 mod engine;
+mod update;
 use anyhow::{Context, Result, bail};
 use laqtah_capabilities as capabilities;
 use laqtah_contract::*;
@@ -162,6 +163,10 @@ pub struct Controller {
     /// Set while a capture start is queued/running or a capture owns the microphone, so a
     /// concurrent settings poll cannot reopen the test child.
     mic_test_suspended: AtomicBool,
+    /// The last notify-only update check result.
+    update: Mutex<update::Cache>,
+    /// Serializes manual and automatic update checks.
+    update_check: Mutex<()>,
 }
 impl Controller {
     pub fn new(root: PathBuf) -> Result<Self> {
@@ -237,6 +242,8 @@ impl Controller {
             detect,
             mic_meter: crate::mic_meter::MicMeter::new(),
             mic_test_suspended: AtomicBool::new(false),
+            update: Mutex::new(update::Cache::default()),
+            update_check: Mutex::new(()),
         })
     }
     pub fn run(self: Arc<Self>, socket: &Path) -> Result<()> {
@@ -382,6 +389,7 @@ impl Controller {
             return Ok(());
         }
         self.feedback.start(Arc::downgrade(self), self.desktop.clone())?;
+        self.start_update_worker()?;
         let tray = crate::desktop::tray(
             Arc::downgrade(self),
             self.desktop.clone(),
@@ -754,6 +762,15 @@ impl Controller {
                     .map_err(|_| anyhow::anyhow!("Desktop status unavailable"))?
                     .clone(),
             }),
+            Command::UpdateStatus => Ok(Reply::UpdateStatus { status: self.update_status()? }),
+            Command::CheckForUpdates => {
+                let status = self.check_for_updates(laqtah_update::CheckTrigger::Manual)?;
+                Ok(Reply::UpdateStatus { status })
+            }
+            Command::SkipUpdate { version } => self.skip_update(&version),
+            Command::SetUpdateSettings { feed_url, enabled, channel } => {
+                self.set_update_settings(&feed_url, enabled, channel)
+            }
             Command::LibraryRoot => self.library_reply(),
             Command::SetStorageLimit { gigabytes } => {
                 self.change_defaults(|settings| settings.keep_gb = gigabytes)?;
@@ -1091,6 +1108,7 @@ impl Controller {
         options_before.keep_gb = desired.keep_gb;
         options_before.save_seconds = desired.save_seconds;
         options_before.save_sound = desired.save_sound;
+        options_before.updater = desired.updater.clone();
         options_before.audio_volumes = desired.audio_volumes.clone();
         let active = self.state.lock().map_err(|_| anyhow::anyhow!("State unavailable"))?.status;
         if desired != options_before

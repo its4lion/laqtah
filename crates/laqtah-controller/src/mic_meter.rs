@@ -412,8 +412,8 @@ fn resolved_device(id: &str) -> Option<String> {
 /// Parses little-endian signed 16-bit PCM, ignoring an incomplete trailing byte.
 fn samples_from_le<'samples>(raw: &[u8], samples: &'samples mut [i16]) -> &'samples [i16] {
     let count = (raw.len() / 2).min(samples.len());
-    for (sample, pair) in samples.iter_mut().zip(raw.chunks_exact(2)).take(count) {
-        *sample = i16::from_le_bytes([pair[0], pair[1]]);
+    for (sample, pair) in samples.iter_mut().zip(raw.as_chunks::<2>().0).take(count) {
+        *sample = i16::from_le_bytes(*pair);
     }
     &samples[..count]
 }

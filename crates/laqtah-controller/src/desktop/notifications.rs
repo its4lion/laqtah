@@ -33,6 +33,13 @@ pub(crate) enum Notice {
         recording: bool,
         tray: bool,
     },
+    /// A newer release exists. Notify-only: the body carries the release URL; Laqtah never
+    /// downloads or installs it.
+    UpdateAvailable {
+        version: String,
+        url: String,
+        notes: String,
+    },
 }
 
 impl Notice {
@@ -48,6 +55,18 @@ impl Notice {
                 if *recording { "Laqtah is recording in the background." } else { "Laqtah is running in the background." }.into(),
                 if *tray { BACKGROUND_BODY } else { "Open Laqtah to save a replay, stop recording, or quit Laqtah. The tray icon is unavailable on this desktop." }.into(),
             ),
+            Self::UpdateAvailable { version, url, notes } => {
+                let notes = notes.trim();
+                let body = if notes.is_empty() {
+                    format!("Version {version} is available: {url}")
+                } else {
+                    format!(
+                        "Version {version} is available: {url} - {}",
+                        notes.chars().take(200).collect::<String>()
+                    )
+                };
+                (format!("Laqtah {version} is available"), body)
+            }
         }
     }
 
@@ -160,12 +179,12 @@ impl Feedback {
                 tokio::runtime::Runtime::new().unwrap().block_on(async move {
                     while !stop.load(Ordering::SeqCst) {
                         let result = serve(&controller, &status, &stop, &mut rx).await;
-                        if let Err(error) = result {
-                            if let Ok(mut status) = status.lock() {
-                                status.notifications = false;
-                                status.notification_error =
-                                    Some(format!("Desktop notifications unavailable: {error:#}"));
-                            }
+                        if let Err(error) = result
+                            && let Ok(mut status) = status.lock()
+                        {
+                            status.notifications = false;
+                            status.notification_error =
+                                Some(format!("Desktop notifications unavailable: {error:#}"));
                         }
                         for _ in 0..60 {
                             if stop.load(Ordering::SeqCst) {
@@ -183,10 +202,10 @@ impl Feedback {
 
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Ok(mut worker) = self.worker.lock() {
-            if let Some(worker) = worker.take() {
-                let _ = worker.join();
-            }
+        if let Ok(mut worker) = self.worker.lock()
+            && let Some(worker) = worker.take()
+        {
+            let _ = worker.join();
         }
     }
 }
@@ -204,16 +223,16 @@ impl Policy {
             Notice::Exported => "export".into(),
             Notice::Error { message, .. } => format!("error:{message}"),
             Notice::Background { .. } => "background".into(),
+            Notice::UpdateAvailable { version, .. } => format!("update:{version}"),
         };
         if self.recent.contains_key(&key) {
             return false;
         }
-        if self.recent.len() >= 64 {
-            if let Some(oldest) =
+        if self.recent.len() >= 64
+            && let Some(oldest) =
                 self.recent.iter().min_by_key(|(_, at)| **at).map(|(key, _)| key.clone())
-            {
-                self.recent.remove(&oldest);
-            }
+        {
+            self.recent.remove(&oldest);
         }
         self.recent.insert(key, now);
         true
@@ -306,10 +325,11 @@ async fn serve(
             }
             Event::Action(None) | Event::Notice(None) => break,
             Event::Token(Some(message)) => {
-                if let Ok((id, token)) = message.body().deserialize::<(u32, String)>() {
-                    if routes.contains_key(&id) && token.len() <= 4096 {
-                        activation_tokens.insert(id, token);
-                    }
+                if let Ok((id, token)) = message.body().deserialize::<(u32, String)>()
+                    && routes.contains_key(&id)
+                    && token.len() <= 4096
+                {
+                    activation_tokens.insert(id, token);
                 }
             }
             Event::Token(None) => break,
@@ -326,10 +346,11 @@ async fn serve(
                     tray,
                 });
             }
-            if state.status == CaptureStatus::Failed && state.error != last_error {
-                if let Some(message) = &state.error {
-                    outgoing.push(Notice::Error { message: message.clone(), always: false });
-                }
+            if state.status == CaptureStatus::Failed
+                && state.error != last_error
+                && let Some(message) = &state.error
+            {
+                outgoing.push(Notice::Error { message: message.clone(), always: false });
             }
             last_error = state.error;
         }
@@ -405,6 +426,28 @@ mod tests {
             now
         ));
         assert!(policy.accept(&notice, now + Duration::from_secs(31)));
+    }
+
+    #[test]
+    fn an_update_notice_names_the_version_and_release_link() {
+        let notice = Notice::UpdateAvailable {
+            version: "1.4.0".into(),
+            url: "https://example.com/laqtah-1.4.0".into(),
+            notes: "Improved capture".into(),
+        };
+        let (title, body) = notice.text();
+        assert!(title.contains("1.4.0"));
+        assert!(body.contains("https://example.com/laqtah-1.4.0"));
+        assert!(body.contains("Improved capture"));
+
+        let notice = Notice::UpdateAvailable {
+            version: "1.4.0".into(),
+            url: "https://example.com/laqtah-1.4.0".into(),
+            notes: "  ".into(),
+        };
+        let (_, body) = notice.text();
+        assert!(body.contains("Version 1.4.0"));
+        assert!(body.contains("https://example.com/laqtah-1.4.0"));
     }
 
     #[test]

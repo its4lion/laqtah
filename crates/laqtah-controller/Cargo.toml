@@ -14,6 +14,7 @@ laqtah-engine = { path = "../laqtah-engine" }
 laqtah-ipc = { path = "../laqtah-ipc" }
 laqtah-media = { path = "../laqtah-media" }
 laqtah-storage = { path = "../laqtah-storage" }
+laqtah-update = { path = "../laqtah-update" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

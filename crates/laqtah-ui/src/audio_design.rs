@@ -300,6 +300,7 @@ fn source_count_badge(kit: &Kit, count: usize, singular: &str, plural: &str) -> 
         .build(kit)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn audio_settings_variant(
     index: u8,
     t: &tok::Theme,
@@ -358,6 +359,7 @@ fn source_in_mode(kind: AudioSourceKind, mode: AudioMode) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn medal_card(
     t: &tok::Theme,
     kit: &Kit,
@@ -669,6 +671,7 @@ fn app_row(t: &tok::Theme, kit: &Kit, source: &Source, disabled: bool, locked: b
         .child(percent_text(t, source.percent, dim))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn microphone_card(
     t: &tok::Theme,
     kit: &Kit,
@@ -992,6 +995,7 @@ fn separate_tracks_card(
 
 // ------------------------------------------------------------------ 2: two-pane mixer
 
+#[allow(clippy::too_many_arguments)]
 fn two_pane_mixer(
     t: &tok::Theme,
     kit: &Kit,

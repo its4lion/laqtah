@@ -1,0 +1,81 @@
+# The Laqtah .deb and .rpm, built from a release executable by
+# packaging/linux/package-linux.sh with nfpm.
+name: laqtah
+arch: ${LAQTAH_PACKAGE_ARCH}
+platform: linux
+version: ${LAQTAH_PACKAGE_VERSION}
+version_schema: none
+release: "1"
+section: video
+priority: optional
+maintainer: ${LAQTAH_MAINTAINER}
+vendor: Laqtah
+homepage: https://github.com/its4lion/laqtah
+license: MIT
+description: |-
+  Local-first game clipper with a replay buffer and a focused editor.
+  Capture needs gpu-screen-recorder; probing, playback and export need FFmpeg.
+contents:
+  - src: laqtah
+    dst: /usr/bin/laqtah
+    file_info:
+      mode: 0755
+  - src: laqtah.desktop
+    dst: /usr/share/applications/laqtah.desktop
+    file_info:
+      mode: 0644
+  - src: laqtah.png
+    dst: /usr/share/icons/hicolor/256x256/apps/laqtah.png
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/laqtah/README.md
+    file_info:
+      mode: 0644
+  - src: CHANGELOG.md
+    dst: /usr/share/doc/laqtah/CHANGELOG.md
+    file_info:
+      mode: 0644
+overrides:
+  # The binary links libasound; Rune loads the display and GPU libraries at runtime.
+  # The floor is the Ubuntu 22.04 build (glibc 2.35).
+  deb:
+    depends:
+      - libc6 (>= 2.35)
+      - libgcc-s1
+      - libasound2t64 | libasound2
+      - ffmpeg
+      - libegl1
+      - libgl1
+      - libvulkan1
+      - libwayland-client0
+      - libx11-6
+      - libxcb1
+      - libxcursor1
+      - libxi6
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+    recommends:
+      - gpu-screen-recorder
+      - mesa-vulkan-drivers
+  # Library names, so Fedora and openSUSE resolve them to their own packages.
+  rpm:
+    depends:
+      - libasound.so.2()(64bit)
+      - libEGL.so.1()(64bit)
+      - libGL.so.1()(64bit)
+      - libvulkan.so.1()(64bit)
+      - libwayland-client.so.0()(64bit)
+      - libX11.so.6()(64bit)
+      - libxcb.so.1()(64bit)
+      - libXcursor.so.1()(64bit)
+      - libXi.so.6()(64bit)
+      - libxkbcommon.so.0()(64bit)
+      - libxkbcommon-x11.so.0()(64bit)
+      - ffmpeg
+    recommends:
+      - gpu-screen-recorder
+      - mesa-vulkan-drivers
+rpm:
+  group: Applications/Multimedia
+  summary: Local-first game clipper

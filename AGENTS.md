@@ -6,9 +6,6 @@
   focused crates under `crates/`; there is no root `src/` and no `laqtah-core`. Do not
   reintroduce either.
 - Use Cargo. There is no website, Tauri, webview or TypeScript frontend.
-- `attic/` is the archived GPUI Kit interface from before the Rune rewrite. It is not a
-  workspace member, is not compiled or tested, and must not be imported or revived. Delete it
-  only when the Rune UI no longer needs it as a behavior reference.
 
 ## Crate layering
 
@@ -17,6 +14,7 @@ Dependencies point downward. Lower crates must never depend on `laqtah-controlle
 
 - `laqtah-contract` — shared typed protocol: commands, replies, clip metadata, edit model.
 - `laqtah-storage` — configuration, settings transactions, atomic file helpers, ids.
+- `laqtah-update` — notify-only release manifest parsing, version comparison and idle gating.
 - `laqtah-ipc` — private controller IPC and single-window activation/quit.
 - `laqtah-media` — library, probing, editor, playback and exports.
 - `laqtah-session` — the managed GSR process and its private session IPC.
@@ -49,14 +47,18 @@ circular dependencies or a second binary target for test convenience.
   `current_exe controller run`, so do not add a second application binary.
 - Use “Laqtah” in new user-facing text and documentation. Legacy “Clip” labels remain only in
   historical plan text; migrate them rather than adding more.
+- Add user-facing changes to `CHANGELOG.md`. Stable builds read their own version's section in
+  **What's New**; dev builds read `Unreleased`. Do not describe releases as internal or
+  “Hex-style”; use the product's own Stable/Dev channel names.
 
 ## Working practice
 
 - Follow `docs/`. The Linux path is the active target. Windows is implemented in source
   (WGC + WASAPI + bundled FFmpeg) but unvalidated; never claim Windows support from a Linux build.
-- Routine checks: `cargo fmt --all --check`, `cargo build --workspace`,
-  `cargo test --workspace --lib`, `cargo test -p laqtah-ui`,
-  `cargo test --no-run --workspace`, and a Rune `--snap` render when changing the UI.
+- Routine checks: `cargo fmt --all --check`,
+  `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo build --workspace`,
+  `cargo nextest run --workspace --lib --locked`, `cargo nextest run -p laqtah-ui --lib --locked`,
+  `cargo nextest list --workspace --locked`, and a Rune `--snap` render when changing the UI.
 - Do not run capture, audio, lifecycle, app or workflow integration tests as routine checks.
   They need a real graphical/audio session and should be run deliberately at final validation.
 - Do not start long captures or play audible test tones without asking.

@@ -18,8 +18,11 @@ The application is **Rust with Rune** and uses Cargo. The root `Cargo.toml` is a
 focused crates under `crates/`. No website, JavaScript/TypeScript frontend or monorepo of
 unrelated applications.
 
-These seven approved skills are installed project-locally in `.agents/skills/`, which OpenCode
-discovers. Their sources and content hashes are recorded in [skills-lock.json](../skills-lock.json).
+Skills are local developer tooling, not application source. Install them project-locally where
+OpenCode discovers them; `.agents/`, `skills/`, `skill.json` and `skills-lock.json` are ignored
+by Git and are never committed.
+
+These approved skills are guidance for this project:
 
 | Skill | Source |
 | --- | --- |
@@ -37,6 +40,43 @@ The previously installed Svelte/Vitest skills are retained but are not applicabl
 Skills do not authorize subagents, extra dependencies, scope changes, or application implementation.
 Subagents still require fresh user approval, even when a skill suggests delegation. Optional skills
 from the research shortlist are not installed.
+
+## Packaging and release commands
+
+Linux is the active packaging target. The release scripts build a reproducible versioned tarball
+and both the deb and RPM with pinned nfpm. AUR and Nix inputs live under `packaging/aur/` and
+`packaging/nix/`; the root `flake.nix` builds the Nix package.
+
+```sh
+packaging/linux/build-package.sh
+packaging/linux/package-linux.sh
+packaging/linux/verify-package.sh target/packaging/linux/laqtah-0.1.0-linux-x86_64.tar.gz
+```
+
+Output goes to `target/packaging/linux/`. `SKIP_BUILD=1` reuses the existing release binary,
+`VERSION` overrides the package version and `SOURCE_DATE_EPOCH` controls archive timestamps.
+`package-linux.sh` builds both the deb and RPM with pinned nfpm and normalizes prerelease
+versions for the package metadata.
+
+Pull requests run `.github/workflows/compile.yml`: format and clippy on Linux and Windows, with
+no build or test step. Full suites are reusable workflows in `check-linux.yml` and
+`check-windows.yml`; release candidates run them for `check` and `stable`.
+
+`.github/workflows/release.yml` is manual (`check`, `dev`, `stable`). Linux packages are built
+on Ubuntu 22.04 (glibc 2.35) and checked against a glibc 2.36 ceiling. Verification checks the build digest,
+every sidecar, the manifest, the glibc floor and installs the deb/rpm in Debian 12/Fedora
+containers. Signing runs in the `release` environment and is mandatory for stable. Build jobs
+have no secrets; only publish can write, and it creates the tag after verification. The Windows
+workflow is a source check only; no Windows runtime support is claimed.
+
+CLI checks in CI run `cargo clippy --workspace --all-targets --locked -- -D warnings`. Library
+and interface tests run through `cargo nextest` with the `ci` profile.
+Local release builds use `scripts/set-version.sh` to stamp one version across the workspace.
+
+User-facing changes belong in [CHANGELOG.md](../CHANGELOG.md). Stable builds show their own
+version's section in **What's New**; dev builds show `Unreleased`. See
+[packaging/README.md](../packaging/README.md) and [releases](releases/README.md) for the
+manifest format, channels and release-notes rules.
 
 ## Product goal
 

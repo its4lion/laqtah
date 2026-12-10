@@ -4,8 +4,8 @@
 use crate::storage;
 use anyhow::{Context, Result, bail};
 use laqtah_contract::{
-    CONTRACT_VERSION, CaptureMode, CaptureSettings, Quality, ReplayStorage, VideoCodec,
-    VideoEncoder,
+    CONTRACT_VERSION, CaptureMode, CaptureSettings, Quality, ReplayStorage, UpdateChannel,
+    VideoCodec, VideoEncoder,
 };
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -29,6 +29,26 @@ use windows::Win32::System::IO::OVERLAPPED;
 
 /// The file the interface's defaults are stored in.
 const FILE: &str = "settings.json";
+
+/// Notify-only update preferences. A private build ships disabled with no feed.
+///
+/// The check interval is enforced by the updater, not stored here: `last_check_unix` records the
+/// last attempt so an automatic check runs at most once per day. A skipped version is remembered
+/// until a newer release appears.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct UpdaterSettings {
+    /// Release manifest location. Empty means no feed.
+    pub feed_url: String,
+    /// Which release the feed describes for this install.
+    pub channel: UpdateChannel,
+    /// Whether automatic checks are enabled. Manual checks still require a configured feed.
+    pub enabled: bool,
+    /// Seconds since the Unix epoch of the last check attempt, successful or not.
+    pub last_check_unix: Option<u64>,
+    /// The last version the person chose to skip.
+    pub skipped_version: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +107,9 @@ pub struct StoredSettings {
     /// Zero disables automatic cleanup; favorites are never removed.
     #[serde(default)]
     pub keep_gb: u32,
+    /// Notify-only update check preferences. Old settings have no block and stay disabled.
+    #[serde(default)]
+    pub updater: UpdaterSettings,
 }
 
 /// Old settings files predate the save sound; it is on unless the user turned it off.
@@ -115,6 +138,7 @@ impl Default for StoredSettings {
             save_seconds: None,
             save_sound: true,
             keep_gb: 0,
+            updater: UpdaterSettings::default(),
         }
     }
 }
@@ -197,7 +221,8 @@ impl StoredSettings {
             auto_record,
             save_seconds,
             save_sound,
-            keep_gb
+            keep_gb,
+            updater
         );
     }
 
@@ -545,6 +570,46 @@ mod tests {
         desired.merge_into(&before, &mut latest);
         assert!(latest.auto_record);
         assert_eq!(latest.mode, CaptureMode::Session);
+    }
+
+    #[test]
+    fn updater_defaults_are_disabled_and_old_settings_keep_them_off() {
+        let default = StoredSettings::default();
+        assert!(!default.updater.enabled);
+        assert!(default.updater.feed_url.is_empty());
+        assert_eq!(default.updater.channel, UpdateChannel::Stable);
+        assert_eq!(default.updater.last_check_unix, None);
+        assert_eq!(default.updater.skipped_version, None);
+
+        let mut value = serde_json::to_value(StoredSettings::default()).unwrap();
+        value.as_object_mut().unwrap().remove("updater");
+        let old: StoredSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(old.updater, UpdaterSettings::default());
+    }
+
+    #[test]
+    fn updater_settings_survive_the_round_trip_and_a_stale_window_merge() {
+        let stored = StoredSettings {
+            updater: UpdaterSettings {
+                feed_url: "https://example.com/laqtah.json".into(),
+                channel: UpdateChannel::Dev,
+                enabled: true,
+                last_check_unix: Some(1_700_000_000),
+                skipped_version: Some("1.2.3".into()),
+            },
+            ..StoredSettings::default()
+        };
+        let restored: StoredSettings =
+            serde_json::from_str(&serde_json::to_string(&stored).unwrap()).unwrap();
+        assert_eq!(restored.updater, stored.updater);
+
+        let before = stored.clone();
+        let mut desired = before.clone();
+        desired.updater.skipped_version = Some("2.0.0".into());
+        let mut latest = StoredSettings { auto_record: true, ..before.clone() };
+        desired.merge_into(&before, &mut latest);
+        assert!(latest.auto_record);
+        assert_eq!(latest.updater.skipped_version.as_deref(), Some("2.0.0"));
     }
 
     #[test]
