@@ -942,7 +942,7 @@ mod tests {
 
     #[test]
     fn a_hotkey_id_keeps_the_length_of_its_binding() {
-        let bindings = vec![
+        let bindings = [
             SaveShortcut::new("CTRL+SHIFT+F8", None),
             SaveShortcut::new("CTRL+SHIFT+F9", Some(30)),
         ];

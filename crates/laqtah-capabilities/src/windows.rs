@@ -165,9 +165,13 @@ fn application_sources(enumerator: &IMMDeviceEnumerator) -> Vec<AudioSource> {
         .collect()
 }
 
-/// Windows keeps its replay ring in memory; the WGC/FFmpeg path has no file-backed ring yet.
+/// Whether the Windows engine can keep its replay ring on disk.
+///
+/// The WGC adapter has a file-backed fragmented-MP4 ring, currently for H.264, HEVC and AV1.
+/// VP8/VP9 use Matroska and are refused by the engine when Disk is selected; that codec-level
+/// limitation is reported at start, not by this engine-wide flag.
 pub fn disk_replay_supported() -> bool {
-    false
+    true
 }
 
 /// Builds the capability report.

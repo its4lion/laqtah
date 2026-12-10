@@ -12,8 +12,8 @@
 //! - `audio` opens WASAPI loopback/microphone capture, applies the per-source percentage from
 //!   `CaptureSettings::audio_volume`, fills silence and writes PCM s16le into named pipes.
 //! - `encoder` owns the bundled `ffmpeg.exe` process, its job object and stderr tail.
-//! - `replay` parses the fragmented MP4 stdout into an encoded-fragment ring and performs the
-//!   save/remux/probe/atomic-rename path.
+//! - `engine::replay` parses the fragmented MP4 stdout into an encoded-fragment ring (RAM or a
+//!   file-backed disk ring) and performs the save/remux/probe/atomic-rename path.
 //! - `picker` resolves the persisted `CaptureTargetKind::Window`/`Monitor` id without ever
 //!   substituting a different target.
 //! - `worker` sequences startup, commands, loss and shutdown.
@@ -26,7 +26,6 @@ mod audio;
 mod capture;
 mod encoder;
 mod picker;
-mod replay;
 mod worker;
 
 use super::{Recorder, SaveOutcome};

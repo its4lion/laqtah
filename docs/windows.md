@@ -16,7 +16,7 @@ modules, and will not link libobs.
 | Video capture | `Windows.Graphics.Capture` (WGC), driven from Rust | Native desktop/window capture, no OBS runtime |
 | Audio capture | WASAPI shared-mode loopback, capture endpoints, and process loopback | One stack for system, microphone and per-app audio |
 | Encode and mux | Bundled `ffmpeg`/`ffprobe` child processes | Hardware and software H.264, AAC, and real multi-track output |
-| Replay | Our own ring of encoded fragmented-MP4 chunks in RAM | Neither WGC nor Media Foundation provides a replay buffer |
+| Replay | Our own ring of encoded fragmented-MP4 chunks in RAM, or a bounded file-backed ring for H.264/HEVC/AV1 Disk storage | Neither WGC nor Media Foundation provides a replay buffer |
 | Global shortcut | `RegisterHotKey` plus a scoped key poll for push-to-talk | Native, no input-group/admin requirement |
 | Tray and notifications | `Shell_NotifyIconW` and Windows toast notifications, with a tray-balloon fallback | Native Windows integration |
 | Single instance | Named mutex plus a per-user named pipe to the running controller | Existing controller/UI split stays intact |
@@ -35,8 +35,16 @@ Explicitly not part of this plan:
 
 - `crates/laqtah-engine/src/engine/wgc/` implements the `Recorder` contract behind
   `#[cfg(windows)]`: WGC capture and pacing, WASAPI loopback/microphone/process capture, FFmpeg
-  supervision, the fMP4 and Matroska replay rings, save/remux, and the window/monitor picker.
-  Codec and encoder selection maps to NVENC/QSV/AMF/software FFmpeg encoders.
+  supervision, the fMP4 RAM/disk and Matroska RAM replay rings, save/remux, and the
+  window/monitor picker. Codec and encoder selection maps to NVENC/QSV/AMF/software FFmpeg
+  encoders.
+- RAM replay is unchanged. Disk replay for H.264/HEVC/AV1 uses a file-backed circular fragment
+  ring (`engine/replay_disk.rs`); VP8/VP9 remain Matroska/RAM-only and are refused with an
+  explicit error when Disk is selected. `laqtah-capabilities/src/windows.rs` now reports
+  `disk_replay_supported() == true`, so the controller's Auto policy can choose Disk.
+- Remaining replay gaps: no Matroska/VP8/VP9 disk ring, and neither RAM nor disk replay has been
+  exercised on a real Windows machine yet. The disk/index/parser unit tests run on Linux with
+  synthetic fragments.
 - `laqtah-capabilities/src/windows.rs`, `laqtah-controller/src/desktop_windows.rs`,
   `laqtah-ipc/src/*_windows.rs`, `laqtah-session/src/windows.rs`, `laqtah-storage`'s Windows
   branches, `laqtah-detect/src/windows.rs` and `laqtah-client` lifecycle have Windows backends.
@@ -109,7 +117,7 @@ Crate ownership:
 | Work | Crate |
 | --- | --- |
 | Window/monitor/audio capability discovery, labels and ids | `laqtah-capabilities/src/windows.rs` (app-audio sessions still missing) |
-| `Recorder` implementation, WGC, WASAPI capture, FFmpeg supervision, replay ring | `laqtah-engine`, `src/engine/wgc.rs` |
+| `Recorder` implementation, WGC, WASAPI capture, FFmpeg supervision, replay ring | `laqtah-engine`, `src/engine/wgc.rs` and `src/engine/replay*.rs` |
 | Global shortcut, tray, toast, activation, single instance | `laqtah-controller`/`laqtah-ipc` Windows backends |
 | Game/window title detection | `laqtah-detect` Windows backend |
 | Library, probing, editor, export | unchanged; they already use FFmpeg/FFprobe |
@@ -454,8 +462,9 @@ FFmpeg writes a fragmented MP4 to stdout with `empty_moov`, `frag_keyframe` and
 - never split a `moof`/`mdat` pair; skip unknown top-level boxes only when their size is valid,
   and fail the session on truncation or an implausible box size.
 
-Each ring entry is a contiguous byte buffer plus metadata. The ring trims oldest complete entries
-so both limits hold:
+In RAM each ring entry is a contiguous byte buffer plus metadata. A disk entry is a byte range
+(offset and length) plus the same metadata. Both rings trim oldest complete entries so both
+limits hold:
 
 - retained video duration does not exceed the configured `replay_seconds` once enough history
   exists, and never drops below one complete keyframe fragment;
@@ -471,18 +480,46 @@ the first implementation. For an MKV variant, run FFmpeg with `-f matroska` and 
 `Cluster` elements as entries; the final file is then `.mkv`, never a mix of the two containers.
 Do not pretend a fragmented MP4 is a plain fast-start MP4: the final save step remuxes it.
 
+### Disk storage (H.264/HEVC/AV1)
+
+When the resolved storage is Disk, `engine/replay_disk.rs` owns the encoded history instead of the
+RAM ring:
+
+- Complete `moof` + `mdat` fragments are appended to one circular temporary file named
+  `.laqtah-replay-<pid>-<nonce>.fmp4` in the controller-provided inbox. Only a bounded index stays
+  in memory: byte offset, length, start decode time, duration and keyframe state. The `ftyp` +
+  `moov` init segment stays in memory because it is small and every save starts with it.
+- The fragment area has exactly the configured byte cap. When the newest fragment reaches the end,
+  the next append wraps to the start and reuses the space released by evicted entries. No live
+  fragment is copied or compacted during capture, and the file never exceeds the cap.
+- Time and byte limits evict from the front exactly like the RAM ring; the newest complete
+  fragment is always kept. A single fragment larger than the cap stops the session with an
+  actionable error instead of exceeding the cap or dropping history.
+- Start preflights the volume and requires the byte cap plus 16 MiB of headroom. A refusal names
+  the free space, the required space and the replay folder; it never falls back to RAM.
+- A failed append (full volume, removed drive, I/O error) fails the capture with the underlying
+  error and a "free space or choose RAM" instruction. History is not silently dropped.
+- The file is removed on stop and on every failed start. The worker sweeps names containing
+  `.laqtah-replay-` before each start, which also covers a controller or capture crash. A partial
+  ring or a partial save snapshot is never adopted as a saved recording.
+- Disk replay is restricted to the fragmented-MP4 codecs. Selecting Disk with VP8 or VP9 fails
+  with "Disk replay is not implemented for VP8/VP9 yet"; it never substitutes RAM or another
+  codec. The Matroska ring remains RAM-only.
+
 ### Save
 
 `save(seconds)`:
 
-1. Lock the ring briefly and copy an `Arc` snapshot of the init segment and the selected whole
-   entries. Do not hold the ring lock while writing or probing.
+1. Lock the ring and choose the newest entries covering the requested seconds. RAM copies the init
+   segment and selected buffers; Disk streams the init segment and only the selected ranges from
+   the ring file to the intermediate snapshot in bounded chunks. Release the lock before remuxing
+   or probing.
 2. Choose the newest entries covering the requested seconds, plus the keyframe entry immediately
    before the cutoff. If no keyframe/video entry exists, fail with "the replay buffer has no
    complete segment yet".
 3. Write the snapshot to a uniquely named `.part` file in the controller-provided `inbox`
    (same filesystem as the final file). This is an intermediate fragmented MP4, not the product
-   file.
+   file. A failed disk snapshot write removes its partial `.part` file.
 4. Remux with the bundled FFmpeg to normalize timestamps and produce a seekable file:
 
    ```text
@@ -509,10 +546,14 @@ entry.
 ### Failure and shutdown rules
 
 - An encoder exit, broken stdin/named pipe, WGC close, device invalidation or ring overflow that
-  cannot evict safely fails the session. Report the source and keep any file already fully saved.
-- A crash loses the RAM ring. Do not claim recovery of unsaved history.
-- Stale `.part` files from an interrupted save are cleaned on the next start only when they are
-  demonstrably Laqtah's and old; never delete saved recordings.
+  cannot evict safely fails the session. A disk ring append error also fails the session instead
+  of silently shortening the replay. Report the source and keep any file already fully saved.
+- A crash loses the RAM ring. A disk ring's temporary file is removed by the next start's
+  `.laqtah-replay-` sweep; unsaved history is not recovered or claimed.
+- A failed disk snapshot write removes its own partial `.part` file. A crash during a save can
+  leave a `.part` snapshot in the capture inbox; the library excludes that folder from scans and
+  never adopts a `.part` file. The private replay temp file is removed at stop even when the save
+  path fails.
 - A save is complete only after the final file passes the stream-layout probe. "The encoder said
   it wrote bytes" is not a save confirmation.
 
@@ -533,6 +574,9 @@ contract types, including applications with an active render session:
   an app is protected, or when only a subset of devices can be opened.
 - `qualities` and `replay_seconds_options`: shared constants, filtered by what WGC and the encoder
   can actually sustain on the machine.
+- `disk_replay_supported()`: `true`. The controller fills `MemoryInfo.disk_replay_supported` from
+  it, so RAM/Disk/Auto policies and the Settings storage list reflect the Windows disk ring. The
+  flag is engine-wide; the VP8/VP9 restriction is enforced at start.
 
 Capability discovery is read-only and must not prompt for permissions, start a capture or leave
 COM objects alive. It runs from a background thread and results are cached briefly so the tray and
@@ -662,6 +706,12 @@ GPU/driver and the bundled FFmpeg hash.
 | Encoders | NVENC, QSV, AMF and `libx264` | Actual encoder reported; failed hardware fails visibly, no silent fallback |
 | Multi-track | Record 2, 4 and 7 sources plus compatibility mix | One video stream and exactly one audio stream per selected source/mix |
 | Replay start | Start a 5 min buffer | State fills; retained history grows; no unbounded RAM growth |
+| Disk replay start | Start a 5 min H.264 buffer with Disk storage | Temp replay file appears, stays under the cap, retained history grows; task manager shows the expected disk writes |
+| Disk replay save | Save 30 s and 5 min from the disk ring | Playable file with correct tracks; source ring keeps running; temp file remains bounded |
+| Disk replay cleanup | Stop, restart after killing the controller, and fail a start | Temp file removed on stop/failed start; stale `.laqtah-replay-*` swept on the next start |
+| Disk replay refusal | Select Disk with VP8/VP9 | Error says disk replay is not implemented for VP8/VP9 yet; no capture starts, no RAM/container fallback |
+| Disk replay preflight | Start Disk on a volume below cap + headroom | Clear refusal names required and available space; no temp file is left |
+| Disk replay full | Make the replay volume full during a Disk capture | Session stops with the append error and a free-space/RAM instruction; temp file is removed |
 | Save 30 s | Save before the buffer is full | Playable file, correct short duration, capture continues |
 | Save 5 min | Save under capture load | Playable file, correct tracks, start/end timing, latency recorded |
 | Save repeated | Save twice in a row | Separate files, no ring corruption, no unbounded copy |

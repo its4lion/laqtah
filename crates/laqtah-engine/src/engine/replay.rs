@@ -5,16 +5,24 @@
 //! `moof` + `mdat` fragments. Each fragment is kept whole, with its decode time and video
 //! duration read from the movie boxes; the ring trims from the front by duration and bytes.
 //!
+//! The default ring keeps fragments in RAM. Disk storage uses [`replay_disk::DiskRing`], which
+//! writes fragments to a circular temporary file and keeps only the bounded index in memory.
+//! VP8/VP9 use the Matroska parser and stay RAM-only; the WGC worker refuses Disk for them
+//! before a capture opens.
+//!
 //! This is deliberately a byte-for-byte container ring, not a decoded-frame buffer. Save writes
 //! the init segment plus the selected fragments, then `encoder::remux_and_probe` produces the
 //! final fast-start file.
+#![allow(dead_code)] // Windows-only helpers; the Linux test build exercises a subset.
 
+use super::replay_disk::{self, DiskRing};
 use anyhow::{Result, bail};
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 
 /// One complete fragmented-MP4 media fragment.
 #[derive(Debug)]
-struct Fragment {
+pub(super) struct Fragment {
     bytes: Vec<u8>,
     start_seconds: f64,
     duration_seconds: f64,
@@ -24,6 +32,18 @@ struct Fragment {
 /// Recent encoded history, bounded by duration and bytes.
 #[derive(Debug)]
 pub(super) struct Ring {
+    storage: Storage,
+}
+
+#[derive(Debug)]
+enum Storage {
+    Ram(RamRing),
+    Disk(DiskRing),
+}
+
+/// The in-memory ring. This path is unchanged for RAM storage and the Matroska container.
+#[derive(Debug)]
+struct RamRing {
     init: Vec<u8>,
     fragments: VecDeque<Fragment>,
     max_seconds: f64,
@@ -34,18 +54,111 @@ pub(super) struct Ring {
 impl Ring {
     pub(super) fn new(max_seconds: u32, max_bytes: usize) -> Self {
         Self {
-            init: Vec::new(),
-            fragments: VecDeque::new(),
-            max_seconds: max_seconds as f64,
-            max_bytes: max_bytes.max(1),
-            total_bytes: 0,
+            storage: Storage::Ram(RamRing {
+                init: Vec::new(),
+                fragments: VecDeque::new(),
+                max_seconds: max_seconds as f64,
+                max_bytes: max_bytes.max(1),
+                total_bytes: 0,
+            }),
         }
     }
 
-    fn set_init(&mut self, init: Vec<u8>) {
-        self.init = init;
+    /// Creates the file-backed fragmented-MP4 ring. The caller must already have rejected
+    /// containers without a disk variant (VP8/VP9 use Matroska).
+    pub(super) fn new_disk(
+        path: std::path::PathBuf,
+        max_seconds: u32,
+        max_bytes: usize,
+    ) -> Result<Self> {
+        let free = path.parent().and_then(replay_disk::free_bytes);
+        Ok(Self { storage: Storage::Disk(DiskRing::create(path, max_seconds, max_bytes, free)?) })
     }
 
+    pub(super) fn is_disk(&self) -> bool {
+        matches!(self.storage, Storage::Disk(_))
+    }
+
+    pub(super) fn set_init(&mut self, init: &[u8]) -> Result<()> {
+        match &mut self.storage {
+            Storage::Ram(ring) => {
+                ring.init.clear();
+                ring.init.extend_from_slice(init);
+                Ok(())
+            }
+            Storage::Disk(ring) => ring.set_init(init),
+        }
+    }
+
+    pub(super) fn push(&mut self, fragment: Fragment) -> Result<()> {
+        match &mut self.storage {
+            Storage::Ram(ring) => {
+                ring.push(fragment);
+                Ok(())
+            }
+            Storage::Disk(ring) => ring.push(
+                &fragment.bytes,
+                fragment.start_seconds,
+                fragment.duration_seconds,
+                fragment.keyframe,
+            ),
+        }
+    }
+
+    /// Refines the duration estimate of the newest Matroska cluster once the next cluster's
+    /// timestamp arrives. The last cluster initially carries the cluster-time-limit estimate.
+    pub(super) fn adjust_last_duration(&mut self, duration_seconds: f64) {
+        match &mut self.storage {
+            Storage::Ram(ring) => ring.adjust_last_duration(duration_seconds),
+            Storage::Disk(ring) => ring.adjust_last_duration(duration_seconds),
+        }
+    }
+
+    pub(super) fn retained_seconds(&self) -> f64 {
+        match &self.storage {
+            Storage::Ram(ring) => ring.retained_seconds(),
+            Storage::Disk(ring) => ring.retained_seconds(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        match &self.storage {
+            Storage::Ram(ring) => ring.fragments.is_empty(),
+            Storage::Disk(ring) => ring.is_empty(),
+        }
+    }
+
+    /// Builds a playable fragmented-MP4 candidate from the newest complete fragments.
+    /// Returns `None` while the ring has no complete fragment.
+    pub(super) fn snapshot(&self, seconds: Option<u64>) -> Result<Option<Vec<u8>>> {
+        match &self.storage {
+            Storage::Ram(ring) => Ok(ring.snapshot(seconds)),
+            Storage::Disk(ring) => ring.snapshot(seconds),
+        }
+    }
+
+    /// Streams a disk-backed snapshot to `output`. RAM mode is saved through
+    /// [`Self::snapshot`] and the byte-slice remux path instead.
+    pub(super) fn write_disk_snapshot(
+        &self,
+        seconds: Option<u64>,
+        output: &Path,
+    ) -> Result<Option<u64>> {
+        match &self.storage {
+            Storage::Disk(ring) => ring.write_snapshot(seconds, output),
+            Storage::Ram(_) => bail!("The replay buffer is not disk-backed"),
+        }
+    }
+
+    /// Removes a disk ring's temporary file. A no-op for RAM and safe to call twice.
+    pub(super) fn cleanup(&mut self) {
+        if let Storage::Disk(ring) = &mut self.storage {
+            let _ = ring.cleanup();
+        }
+    }
+}
+
+impl RamRing {
     fn push(&mut self, fragment: Fragment) {
         self.total_bytes += fragment.bytes.len();
         self.fragments.push_back(fragment);
@@ -67,8 +180,6 @@ impl Ring {
         }
     }
 
-    /// Refines the duration estimate of the newest Matroska cluster once the next cluster's
-    /// timestamp arrives. The last cluster initially carries the cluster-time-limit estimate.
     fn adjust_last_duration(&mut self, duration_seconds: f64) {
         if let Some(fragment) = self.fragments.back_mut() {
             fragment.duration_seconds = duration_seconds.max(0.01);
@@ -76,48 +187,23 @@ impl Ring {
         }
     }
 
-    pub(super) fn retained_seconds(&self) -> f64 {
+    fn retained_seconds(&self) -> f64 {
         self.fragments.iter().map(|fragment| fragment.duration_seconds).sum()
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.fragments.is_empty()
-    }
-
-    /// Builds a playable fragmented-MP4 candidate from the newest complete fragments.
-    /// Returns `None` while the ring has no complete fragment.
-    pub(super) fn snapshot(&self, seconds: Option<u64>) -> Option<Vec<u8>> {
+    fn snapshot(&self, seconds: Option<u64>) -> Option<Vec<u8>> {
         if self.fragments.is_empty() || self.init.is_empty() {
             return None;
         }
         let wanted = seconds.map(|value| value as f64).unwrap_or(self.max_seconds);
-        let mut selected = Vec::new();
-        let mut accumulated = 0.0;
-        for fragment in self.fragments.iter().rev() {
-            selected.push(fragment);
-            accumulated += fragment.duration_seconds;
-            if accumulated >= wanted {
-                break;
-            }
-        }
-        selected.reverse();
-
-        // A fragment produced by `frag_keyframe` starts at a keyframe. If the first selected
-        // fragment somehow does not, include the previous one rather than writing a file that
-        // cannot be decoded from its first frame.
-        if selected.first().is_some_and(|fragment| !fragment.keyframe) {
-            let first = selected[0];
-            if let Some(index) =
-                self.fragments.iter().position(|fragment| std::ptr::eq(fragment, first))
-                && index > 0
-                && let Some(previous) = self.fragments.get(index - 1)
-            {
-                selected.insert(0, previous);
-            }
-        }
-
+        let (start, end) = replay_disk::select_window(
+            &self.fragments,
+            wanted,
+            |fragment| fragment.duration_seconds,
+            |fragment| fragment.keyframe,
+        )?;
         let mut output = self.init.clone();
-        for fragment in selected {
+        for fragment in self.fragments.iter().skip(start).take(end - start) {
             output.extend_from_slice(&fragment.bytes);
         }
         Some(output)
@@ -154,7 +240,7 @@ impl Parser {
         }
     }
 
-    pub(super) fn push(&mut self, data: &[u8], ring: &mut Ring) {
+    pub(super) fn push(&mut self, data: &[u8], ring: &mut Ring) -> Result<()> {
         match self {
             Self::Mp4(parser) => parser.push(data, ring),
             Self::Matroska(parser) => parser.push(data, ring),
@@ -189,7 +275,7 @@ impl Mp4Parser {
         Self { buffer: Vec::new(), init: Vec::new(), tracks: HashMap::new(), pending: None }
     }
 
-    fn push(&mut self, data: &[u8], ring: &mut Ring) {
+    fn push(&mut self, data: &[u8], ring: &mut Ring) -> Result<()> {
         self.buffer.extend_from_slice(data);
         while let Some(header) = top_box_header(&self.buffer) {
             if header.size > self.buffer.len() {
@@ -201,12 +287,12 @@ impl Mp4Parser {
             match &kind {
                 b"ftyp" => {
                     self.init.extend_from_slice(&bytes);
-                    ring.set_init(self.init.clone());
+                    ring.set_init(&self.init)?;
                 }
                 b"moov" => {
                     self.parse_moov(payload);
                     self.init.extend_from_slice(&bytes);
-                    ring.set_init(self.init.clone());
+                    ring.set_init(&self.init)?;
                 }
                 b"moof" => {
                     // A previous moof without an mdat is truncated; discard it rather than
@@ -232,7 +318,7 @@ impl Mp4Parser {
                             start_seconds: pending.start_seconds,
                             duration_seconds: pending.duration_seconds,
                             keyframe: pending.keyframe,
-                        });
+                        })?;
                     }
                 }
                 b"styp" | b"sidx" | b"free" => {
@@ -247,6 +333,7 @@ impl Mp4Parser {
                 }
             }
         }
+        Ok(())
     }
 
     fn parse_moov(&mut self, payload: &[u8]) {
@@ -291,7 +378,7 @@ impl MatroskaParser {
         }
     }
 
-    fn push(&mut self, data: &[u8], ring: &mut Ring) {
+    fn push(&mut self, data: &[u8], ring: &mut Ring) -> Result<()> {
         self.buffer.extend_from_slice(data);
         while let Some(element) = read_ebml_element(&self.buffer) {
             match self.state {
@@ -340,7 +427,7 @@ impl MatroskaParser {
                             start_seconds: start,
                             duration_seconds: 2.0,
                             keyframe,
-                        });
+                        })?;
                         self.last_cluster_start = Some(start);
                         self.seen_cluster = true;
                     } else if !self.seen_cluster {
@@ -355,6 +442,7 @@ impl MatroskaParser {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -610,6 +698,16 @@ fn parse_moof(data: &[u8], tracks: &HashMap<u32, Track>) -> (f64, f64, bool) {
 }
 
 fn parse_tfhd(data: &[u8]) -> Option<(u32, u32)> {
+    let mut found = None;
+    for_each_box(data, |kind, body| {
+        if kind == b"tfhd" && found.is_none() {
+            found = parse_tfhd_payload(body);
+        }
+    });
+    found
+}
+
+fn parse_tfhd_payload(data: &[u8]) -> Option<(u32, u32)> {
     let flags = read_u32(data, 0)? & 0x00ff_ffff;
     let track_id = read_u32(data, 4)?;
     let mut offset = 8;
@@ -631,6 +729,16 @@ fn parse_tfhd(data: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn parse_tfdt(data: &[u8]) -> Option<u64> {
+    let mut found = None;
+    for_each_box(data, |kind, body| {
+        if kind == b"tfdt" && found.is_none() {
+            found = parse_tfdt_payload(body);
+        }
+    });
+    found
+}
+
+fn parse_tfdt_payload(data: &[u8]) -> Option<u64> {
     let version = *data.first()?;
     if version == 1 { read_u64(data, 4) } else { read_u32(data, 4).map(u64::from) }
 }
@@ -713,4 +821,192 @@ pub(super) fn validate_candidate(candidate: &[u8], _expected_tracks: usize) -> R
         bail!("The replay buffer has no complete encoded fragment yet");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::replay_disk;
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "laqtah-replay-ring-{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut output = Vec::with_capacity(8 + payload.len());
+        output.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        output.extend_from_slice(kind);
+        output.extend_from_slice(payload);
+        output
+    }
+
+    fn full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut payload = vec![
+            version,
+            ((flags >> 16) & 0xff) as u8,
+            ((flags >> 8) & 0xff) as u8,
+            (flags & 0xff) as u8,
+        ];
+        payload.extend_from_slice(body);
+        boxed(kind, &payload)
+    }
+
+    fn u32_bytes(value: u32) -> [u8; 4] {
+        value.to_be_bytes()
+    }
+
+    fn init_segment() -> Vec<u8> {
+        let mut ftyp_body = Vec::new();
+        ftyp_body.extend_from_slice(b"isom");
+        ftyp_body.extend_from_slice(&[0, 0, 2, 0]);
+        ftyp_body.extend_from_slice(b"isomiso2");
+        let ftyp = boxed(b"ftyp", &ftyp_body);
+
+        let mut tkhd_body = Vec::new();
+        tkhd_body.extend_from_slice(&[0; 4]); // creation time
+        tkhd_body.extend_from_slice(&[0; 4]); // modification time
+        tkhd_body.extend_from_slice(&u32_bytes(1)); // track id at version-0 offset 12
+        let tkhd = full_box(b"tkhd", 0, 0, &tkhd_body);
+
+        let mut mdhd_body = Vec::new();
+        mdhd_body.extend_from_slice(&[0; 4]); // creation time
+        mdhd_body.extend_from_slice(&[0; 4]); // modification time
+        mdhd_body.extend_from_slice(&u32_bytes(1000)); // timescale
+        mdhd_body.extend_from_slice(&u32_bytes(0)); // duration
+        let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
+
+        let mut hdlr_body = Vec::new();
+        hdlr_body.extend_from_slice(&[0; 4]); // pre-defined
+        hdlr_body.extend_from_slice(b"vide");
+        hdlr_body.extend_from_slice(&[0; 13]); // reserved + empty name
+        let hdlr = full_box(b"hdlr", 0, 0, &hdlr_body);
+
+        let mdia = boxed(b"mdia", &[mdhd, hdlr].concat());
+        let trak = boxed(b"trak", &[tkhd, mdia].concat());
+        let moov = boxed(b"moov", &trak);
+        [ftyp, moov].concat()
+    }
+
+    /// One `moof` + `mdat` pair with a single one-second video sample.
+    fn fragment(start_seconds: u32, keyframe: bool) -> Vec<u8> {
+        let tfhd = full_box(
+            b"tfhd",
+            0,
+            0x02_0008, // default-base-is-moof + default sample duration
+            &[u32_bytes(1), u32_bytes(1000)].concat(),
+        );
+        let tfdt = full_box(b"tfdt", 0, 0, &u32_bytes(start_seconds * 1000));
+        let mut trun_body = Vec::new();
+        trun_body.extend_from_slice(&u32_bytes(1)); // sample count
+        trun_body.extend_from_slice(&u32_bytes(1000)); // sample duration
+        if !keyframe {
+            trun_body.extend_from_slice(&u32_bytes(0x0001_0000)); // not a sync sample
+        }
+        let trun = full_box(b"trun", 0, if keyframe { 0x000100 } else { 0x000500 }, &trun_body);
+        let traf = boxed(b"traf", &[tfhd, tfdt, trun].concat());
+        let moof = boxed(b"moof", &traf);
+        let mdat = boxed(b"mdat", &[0x5a; 32]);
+        [moof, mdat].concat()
+    }
+
+    fn stream() -> Vec<u8> {
+        [init_segment(), fragment(0, true), fragment(1, true), fragment(2, false)].concat()
+    }
+
+    fn feed(parser: &mut Parser, ring: &mut Ring, bytes: &[u8]) {
+        // Small chunks exercise the incremental box splitter, not just whole boxes.
+        for chunk in bytes.chunks(7) {
+            parser.push(chunk, ring).unwrap();
+        }
+    }
+
+    #[test]
+    fn ram_ring_keeps_the_init_segment_and_complete_fragments() {
+        let mut ring = Ring::new(60, 1024 * 1024);
+        let mut parser = Parser::new(Container::Fmp4);
+        feed(&mut parser, &mut ring, &stream());
+        assert!(!ring.is_disk());
+        assert!((ring.retained_seconds() - 3.0).abs() < 1e-9);
+        assert_eq!(ring.snapshot(None).unwrap().unwrap(), stream());
+    }
+
+    #[test]
+    fn ram_ring_trims_by_duration_and_bytes_without_splitting_a_fragment() {
+        let mut ring = Ring::new(2, 1024 * 1024);
+        let mut parser = Parser::new(Container::Fmp4);
+        feed(&mut parser, &mut ring, &stream());
+        let snapshot = ring.snapshot(None).unwrap().unwrap();
+        assert_eq!(snapshot, [init_segment(), fragment(1, true), fragment(2, false)].concat());
+
+        let mut ring = Ring::new(60, init_segment().len() + 1);
+        let mut parser = Parser::new(Container::Fmp4);
+        feed(&mut parser, &mut ring, &stream());
+        // The ring never drops below one complete fragment, matching the previous behavior;
+        // the surviving fragment is the newest one.
+        assert_eq!(
+            ring.snapshot(None).unwrap().unwrap(),
+            [init_segment(), fragment(2, false)].concat()
+        );
+    }
+
+    #[test]
+    fn a_disk_ring_accepts_the_same_fmp4_parser_path_and_cleans_up() {
+        let dir = TempDir::new("disk-parser");
+        let path = replay_disk::new_path(dir.path());
+        let mut ring = Ring::new_disk(path.clone(), 60, 1024 * 1024).unwrap();
+        assert!(ring.is_disk());
+        let mut parser = Parser::new(Container::Fmp4);
+        feed(&mut parser, &mut ring, &stream());
+        assert!((ring.retained_seconds() - 3.0).abs() < 1e-9);
+        assert_eq!(ring.snapshot(None).unwrap().unwrap(), stream());
+
+        // This is the exact input the remux/probe step consumes after a disk save.
+        let snapshot = dir.path().join("Laqtah-disk-test.fmp4.part");
+        let written = ring.write_disk_snapshot(None, &snapshot).unwrap().unwrap();
+        let bytes = std::fs::read(&snapshot).unwrap();
+        assert_eq!(written, bytes.len() as u64);
+        assert_eq!(bytes, stream());
+        assert!(validate_candidate(&bytes, 1).is_ok());
+
+        ring.cleanup();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_disk_ring_evicts_whole_fragments_by_duration() {
+        let dir = TempDir::new("disk-duration");
+        let path = replay_disk::new_path(dir.path());
+        let mut ring = Ring::new_disk(path, 2, 1024 * 1024).unwrap();
+        let mut parser = Parser::new(Container::Fmp4);
+        feed(&mut parser, &mut ring, &stream());
+        // Fragment timestamps are 0, 1 and 2 seconds; a two-second window keeps the newest two.
+        assert_eq!(
+            ring.snapshot(None).unwrap().unwrap(),
+            [init_segment(), fragment(1, true), fragment(2, false)].concat()
+        );
+    }
 }

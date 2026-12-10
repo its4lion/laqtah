@@ -12,6 +12,13 @@ use std::path::PathBuf;
 
 #[cfg(not(windows))]
 mod gsr;
+// The encoded-fragment ring is only used by the Windows WGC adapter in production. It is
+// platform-independent and compiled under `test` so its disk/index/parser unit tests run on
+// Linux as well.
+#[cfg(any(windows, test))]
+mod replay;
+#[cfg(any(windows, test))]
+mod replay_disk;
 #[cfg(windows)]
 mod wgc;
 

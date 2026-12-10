@@ -203,7 +203,7 @@ impl Controller {
         let stored_shortcuts =
             laqtah_storage::shortcuts::StoredShortcuts::load().unwrap_or_default();
         let save_sound = laqtah_storage::settings::StoredSettings::load()
-            .map_or(true, |settings| settings.save_sound);
+            .is_none_or(|settings| settings.save_sound);
         let mut desktop = DesktopStatus {
             shortcut_disabled: stored_shortcuts.disabled,
             save_sound,

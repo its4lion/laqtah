@@ -9,10 +9,11 @@ use super::audio::{self, AudioInfo, SourceHandle};
 use super::capture;
 use super::encoder::{self, Encoder};
 use super::picker;
-use super::replay::Ring;
 use super::{Command, Shared, StartInfo};
+use crate::engine::replay::Ring;
+use crate::engine::replay_disk;
 use anyhow::{Context, Result, anyhow, bail};
-use laqtah_contract::CaptureSettings;
+use laqtah_contract::{CaptureSettings, ReplayStorage, VideoCodec};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -72,6 +73,7 @@ impl Drop for Session {
         if let Some(encoder) = self.encoder.take() {
             encoder.stop();
         }
+        self.cleanup_ring();
     }
 }
 
@@ -90,6 +92,15 @@ impl Session {
         for audio in self.audio.drain(..) {
             let _ = audio.join();
         }
+        self.cleanup_ring();
+    }
+
+    /// Removes a disk replay's temporary file after the encoder reader has released its handle.
+    /// If the lock is poisoned, the next start's stale sweep removes it instead.
+    fn cleanup_ring(&self) {
+        if let Ok(mut ring) = self.ring.lock() {
+            ring.cleanup();
+        }
     }
 }
 
@@ -98,6 +109,12 @@ fn start(
     inbox: &std::path::Path,
     shared: &Arc<Shared>,
 ) -> Result<Session> {
+    // A previous controller or capture crash may have left a disk replay file behind. The
+    // sweep only touches the private replay prefix and runs before this session creates one.
+    if let Err(error) = replay_disk::sweep_stale(inbox) {
+        eprintln!("Laqtah could not remove stale replay files: {error:#}");
+    }
+
     let (ffmpeg, _ffprobe) = encoder::ensure_sidecars()?;
     let target = picker::resolve(&settings.target_id)?;
     let output_width = even(settings.quality.width.max(2));
@@ -105,7 +122,21 @@ fn start(
 
     let max_bytes = (settings.estimated_payload_megabytes() * 1.35 * 1024.0 * 1024.0)
         .clamp(64.0 * 1024.0 * 1024.0, 8.0 * 1024.0 * 1024.0 * 1024.0) as usize;
-    let ring = Arc::new(Mutex::new(Ring::new(settings.replay_seconds, max_bytes)));
+    // The controller resolves Auto before starting the engine. Treat an unresolved Auto as RAM
+    // rather than opening a disk ring the user did not explicitly select.
+    let ring = if settings.replay_storage == ReplayStorage::Disk {
+        if matches!(settings.codec, VideoCodec::Vp8 | VideoCodec::Vp9) {
+            bail!(
+                "Disk replay is not implemented for VP8/VP9 yet. Choose RAM storage or an \
+                 H.264, HEVC, or AV1 codec; disk replay will not silently fall back to RAM or \
+                 another codec."
+            );
+        }
+        let path = replay_disk::new_path(inbox);
+        Arc::new(Mutex::new(Ring::new_disk(path, settings.replay_seconds, max_bytes)?))
+    } else {
+        Arc::new(Mutex::new(Ring::new(settings.replay_seconds, max_bytes)))
+    };
 
     let mut parts = Parts::default();
     let mut sources = Vec::new();
@@ -324,15 +355,36 @@ fn save(session: &Session, seconds: Option<u64>) -> Result<PathBuf> {
     if session.shared.stop_requested() {
         bail!("The capture is no longer running; start it again before saving");
     }
-    let candidate = session
-        .ring
-        .lock()
-        .map_err(|_| anyhow!("The replay buffer lock was poisoned"))?
-        .snapshot(seconds)
-        .context("The replay buffer has no complete encoded segment yet")?;
     let (ffmpeg, ffprobe) = encoder::ensure_sidecars()?;
     let expected = session.sources.len() + usize::from(session.mix_first);
-    encoder::remux_and_probe(&ffmpeg, &ffprobe, &candidate, expected, &session.inbox)
+    let ring = session.ring.lock().map_err(|_| anyhow!("The replay buffer lock was poisoned"))?;
+    if ring.is_disk() {
+        let id = encoder::save_id();
+        let snapshot = encoder::snapshot_path(&session.inbox, &id, false);
+        // The ring lock covers only the range copy. Remuxing and probing run after it is
+        // released so the encoder reader resumes as soon as the snapshot is on disk.
+        let written = ring.write_disk_snapshot(seconds, &snapshot)?;
+        drop(ring);
+        if written.is_none() {
+            bail!("The replay buffer has no complete encoded segment yet");
+        }
+        encoder::validate_snapshot_file(&snapshot)?;
+        encoder::finalize_candidate(
+            &ffmpeg,
+            &ffprobe,
+            &snapshot,
+            false,
+            expected,
+            &session.inbox,
+            &id,
+        )
+    } else {
+        let candidate = ring
+            .snapshot(seconds)?
+            .context("The replay buffer has no complete encoded segment yet")?;
+        drop(ring);
+        encoder::remux_and_probe(&ffmpeg, &ffprobe, &candidate, expected, &session.inbox)
+    }
 }
 
 fn nonce() -> u128 {

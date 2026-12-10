@@ -7,7 +7,7 @@
 
 use super::Shared;
 use super::audio::AudioInput;
-use super::replay::{Container, Parser, Ring, validate_candidate};
+use crate::engine::replay::{Container, Parser, Ring, validate_candidate};
 use anyhow::{Context, Result, bail};
 use laqtah_contract::{CaptureSettings, VideoCodec, VideoEncoder};
 use std::collections::VecDeque;
@@ -223,7 +223,16 @@ fn read_fragments(
                     shared.fail("The replay buffer lock was poisoned");
                     return;
                 };
-                parser.push(&buffer[..read], &mut ring);
+                let disk = ring.is_disk();
+                if let Err(error) = parser.push(&buffer[..read], &mut ring) {
+                    drop(ring);
+                    let stop =
+                        if disk { "Disk replay write failed" } else { "The replay buffer failed" };
+                    shared.fail(format!(
+                        "{stop}: {error:#}. The capture was stopped instead of silently dropping replay history; free space on the replay drive or choose RAM storage, then start again."
+                    ));
+                    return;
+                }
             }
             Err(_) => break,
         }
@@ -480,36 +489,79 @@ pub(super) fn remux_and_probe(
 ) -> Result<PathBuf> {
     validate_candidate(candidate, expected_audio_tracks)?;
     std::fs::create_dir_all(inbox).context("Could not create the capture inbox")?;
-    let id = format!(
+    let id = save_id();
+    let matroska_input = candidate.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let snapshot = snapshot_path(inbox, &id, matroska_input);
+    std::fs::write(&snapshot, candidate).context("Could not write the replay snapshot")?;
+    finalize_candidate(
+        ffmpeg,
+        ffprobe,
+        &snapshot,
+        matroska_input,
+        expected_audio_tracks,
+        inbox,
+        &id,
+    )
+}
+
+/// A unique save id shared by the snapshot file and the final recording name.
+pub(super) fn save_id() -> String {
+    format!(
         "{}-{}",
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
         std::process::id()
-    );
-    let matroska_input = candidate.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
-    let snapshot = inbox
-        .join(format!(".laqtah-{id}.{}", if matroska_input { "mkv.part" } else { "fmp4.part" }));
-    std::fs::write(&snapshot, candidate).context("Could not write the replay snapshot")?;
+    )
+}
 
+/// The intermediate `.part` path for one save. Disk rings stream their selected ranges here
+/// before the existing remux/probe/rename path runs.
+pub(super) fn snapshot_path(inbox: &Path, id: &str, matroska_input: bool) -> PathBuf {
+    inbox.join(format!(".laqtah-{id}.{}", if matroska_input { "mkv.part" } else { "fmp4.part" }))
+}
+
+/// Checks that a disk snapshot reached the intermediate file. The full validation is the
+/// FFprobe stream layout in [`finalize_candidate`].
+pub(super) fn validate_snapshot_file(path: &Path) -> Result<()> {
+    let length = std::fs::metadata(path)
+        .with_context(|| format!("Could not inspect the replay snapshot {}", path.display()))?
+        .len();
+    if length < 16 {
+        bail!("The replay buffer has no complete encoded fragment yet");
+    }
+    Ok(())
+}
+
+/// Remuxes an already-written intermediate snapshot, probes it and atomically renames it. The
+/// snapshot is removed only after a successful final rename; a failed save preserves it.
+pub(super) fn finalize_candidate(
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    snapshot: &Path,
+    matroska_input: bool,
+    expected_audio_tracks: usize,
+    inbox: &Path,
+    id: &str,
+) -> Result<PathBuf> {
     let (candidate_path, container) = if matroska_input {
         // VP8/VP9 are Matroska-only here, and AAC is valid in Matroska but not in WebM.
         let matroska = inbox.join(format!(".laqtah-{id}.mkv.part"));
-        if remux_to(ffmpeg, &snapshot, &matroska, "matroska") {
+        if remux_to(ffmpeg, snapshot, &matroska, "matroska") {
             (matroska, "mkv")
         } else {
-            (snapshot.clone(), "mkv")
+            (snapshot.to_path_buf(), "mkv")
         }
     } else {
         let remuxed = inbox.join(format!(".laqtah-{id}.mp4.part"));
-        if remux_to(ffmpeg, &snapshot, &remuxed, "mp4") {
+        if remux_to(ffmpeg, snapshot, &remuxed, "mp4") {
             (remuxed.clone(), "mp4")
         } else {
             // MP4 is the preferred container; Matroska is the fallback when this build's MP4
             // muxer rejects the exact multi-track layout.
             let matroska = inbox.join(format!(".laqtah-{id}.mkv.part"));
-            if remux_to(ffmpeg, &snapshot, &matroska, "matroska") {
+            if remux_to(ffmpeg, snapshot, &matroska, "matroska") {
                 (matroska, "mkv")
             } else {
-                (snapshot.clone(), "mp4")
+                (snapshot.to_path_buf(), "mp4")
             }
         }
     };
@@ -530,7 +582,7 @@ pub(super) fn remux_and_probe(
     match std::fs::rename(&candidate_path, &final_path) {
         Ok(()) => {
             if snapshot.exists() && snapshot != final_path {
-                let _ = std::fs::remove_file(&snapshot);
+                let _ = std::fs::remove_file(snapshot);
             }
             Ok(final_path)
         }
