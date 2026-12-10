@@ -43,19 +43,20 @@ from the research shortlist are not installed.
 
 ## Packaging and release commands
 
-Linux is the active packaging target. The release scripts build the binary and write a
-reproducible versioned tarball, a Debian package and an RPM package. AUR and Nix inputs live
-under `packaging/aur/` and `packaging/nix/`; the root `flake.nix` builds the Nix package.
+Linux is the active packaging target. The release scripts build a reproducible versioned tarball
+and both the deb and RPM with pinned nfpm. AUR and Nix inputs live under `packaging/aur/` and
+`packaging/nix/`; the root `flake.nix` builds the Nix package.
 
 ```sh
 packaging/linux/build-package.sh
-packaging/linux/build-deb.sh
-packaging/linux/build-rpm.sh
+packaging/linux/package-linux.sh
 packaging/linux/verify-package.sh target/packaging/linux/laqtah-0.1.0-linux-x86_64.tar.gz
 ```
 
 Output goes to `target/packaging/linux/`. `SKIP_BUILD=1` reuses the existing release binary,
 `VERSION` overrides the package version and `SOURCE_DATE_EPOCH` controls archive timestamps.
+`package-linux.sh` builds both the deb and RPM with pinned nfpm and normalizes prerelease
+versions for the package metadata.
 
 Pull requests run `.github/workflows/compile.yml`: format and clippy on Linux and Windows, with
 no build or test step. Full suites are reusable workflows in `check-linux.yml` and

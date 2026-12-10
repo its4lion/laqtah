@@ -8,8 +8,8 @@ implemented but have never been built or run on Windows; nothing here claims Win
 | Artifact | Build | Output |
 | --- | --- | --- |
 | Reproducible tarball | `packaging/linux/build-package.sh` | `target/packaging/linux/laqtah-<version>-linux-<arch>.tar.gz` |
-| Debian package | `packaging/linux/build-deb.sh` | `target/packaging/linux/laqtah_<version>_<arch>.deb` |
-| RPM package | `packaging/linux/build-rpm.sh` | `target/packaging/linux/laqtah-<version>-1.<arch>.rpm` |
+| Debian package | `packaging/linux/package-linux.sh` (nfpm) | `target/packaging/linux/laqtah-<version>-linux-<label>.deb` |
+| RPM package | `packaging/linux/package-linux.sh` (nfpm) | `target/packaging/linux/laqtah-<version>-linux-<label>.rpm` |
 | Arch package | `packaging/aur/PKGBUILD` | built by `makepkg` |
 | Nix package | `flake.nix` (repo root) | `nix build .` |
 
@@ -18,25 +18,32 @@ then inspects the tarball contents, Debian metadata or RPM metadata without inst
 
 ```sh
 packaging/linux/build-package.sh
-packaging/linux/build-deb.sh
-packaging/linux/build-rpm.sh
+packaging/linux/package-linux.sh
 packaging/linux/verify-package.sh target/packaging/linux/laqtah-0.1.0-linux-x86_64.tar.gz
 ```
 
+`package-linux.sh` requires **nfpm 2.48.0**; the release workflow downloads that exact version and
+checks its SHA-256. Set `NFPM` to a local path when testing. `LAQTAH_BINARY` selects a specific
+executable.
+
 `SOURCE_DATE_EPOCH` controls archive timestamps and defaults to the current commit time.
 `SKIP_BUILD=1` reuses `target/release/laqtah`; `VERSION` overrides the version read from the
-`laqtah-cli` package. The Debian package uses `LAQTAH_MAINTAINER` when set, otherwise a
-placeholder maintainer that must be replaced before public distribution.
+`laqtah-cli` package. `package-linux.sh` normalizes prerelease versions for package metadata:
+`0.1.0-dev.1` becomes `0.1.0~dev.1`, because RPM rejects a hyphen in `Version` and Debian orders
+the tilde before the release. The artifact filename keeps the semver spelling. The packages use
+`LAQTAH_MAINTAINER` when set, otherwise a placeholder maintainer that must be replaced before
+public distribution.
 
 The tarball contains the release binary, desktop entry, icon, `install.sh`, `README.md`,
-`CHANGELOG.md` and `SHA256SUMS`. The Debian and RPM packages install the same binary and
-launcher into system paths. None of the scripts install packages, create system directories or
-change permissions.
+`CHANGELOG.md` and `SHA256SUMS`. The nfpm deb/RPM install the binary, desktop entry, icon,
+README and changelog into system paths. None of the scripts install packages, create system
+directories or change permissions.
 
 Runtime dependencies are `gpu-screen-recorder` for capture and `ffmpeg`/`ffprobe` for media
-work. The tarball installer checks for all three and stops with a clear message. Debian and RPM
-declare `ffmpeg` as a dependency and recommend `gpu-screen-recorder`, because not every
-distribution packages the recorder under that exact name.
+work. The tarball installer checks for all three and stops with a clear message. The nfpm
+packages depend on `ffmpeg` and the display/audio libraries Rune loads at runtime, and recommend
+`gpu-screen-recorder` and `mesa-vulkan-drivers` because distributions name the recorder and
+drivers differently.
 
 ## AUR
 
