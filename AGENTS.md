@@ -56,9 +56,9 @@ circular dependencies or a second binary target for test convenience.
 - Follow `docs/`. The Linux path is the active target. Windows is implemented in source
   (WGC + WASAPI + bundled FFmpeg) but unvalidated; never claim Windows support from a Linux build.
 - Routine checks: `cargo fmt --all --check`,
-  `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace`,
-  `cargo test --workspace --lib`, `cargo test -p laqtah-ui`,
-  `cargo test --no-run --workspace`, and a Rune `--snap` render when changing the UI.
+  `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo build --workspace`,
+  `cargo nextest run --workspace --lib --locked`, `cargo nextest run -p laqtah-ui --lib --locked`,
+  `cargo nextest list --workspace --locked`, and a Rune `--snap` render when changing the UI.
 - Do not run capture, audio, lifecycle, app or workflow integration tests as routine checks.
   They need a real graphical/audio session and should be run deliberately at final validation.
 - Do not start long captures or play audible test tones without asking.

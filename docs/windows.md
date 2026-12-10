@@ -678,9 +678,9 @@ Windows 10/11 SDK:
 ```powershell
 cargo fmt --all --check
 cargo build --workspace
-cargo test --workspace --lib
-cargo test -p laqtah-engine --lib
-cargo test --no-run --workspace
+cargo nextest run --workspace --lib --locked
+cargo nextest run -p laqtah-engine --lib --locked
+cargo nextest list --workspace --locked
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 

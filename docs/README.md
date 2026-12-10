@@ -69,8 +69,9 @@ containers. Signing runs in the `release` environment and is mandatory for stabl
 have no secrets; only publish can write, and it creates the tag after verification. The Windows
 workflow is a source check only; no Windows runtime support is claimed.
 
-CLI checks in CI run `cargo clippy --workspace --all-targets --locked -- -D warnings`. Local
-release builds use `scripts/set-version.sh` to stamp one version across the workspace.
+CLI checks in CI run `cargo clippy --workspace --all-targets --locked -- -D warnings`. Library
+and interface tests run through `cargo nextest` with the `ci` profile.
+Local release builds use `scripts/set-version.sh` to stamp one version across the workspace.
 
 User-facing changes belong in [CHANGELOG.md](../CHANGELOG.md). Stable builds show their own
 version's section in **What's New**; dev builds show `Unreleased`. See

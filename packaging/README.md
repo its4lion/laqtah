@@ -148,9 +148,9 @@ Run the same local checks before dispatching a release:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --workspace --locked
-cargo test --workspace --lib
-cargo test -p laqtah-ui
-cargo test --no-run --workspace
+cargo nextest run --workspace --lib --locked
+cargo nextest run -p laqtah-ui --lib --locked
+cargo nextest list --workspace --locked
 ```
 
 The Nix package is checked in `check-linux.yml` with `nix flake check --no-build` and
