@@ -112,9 +112,9 @@ Every tag is created during publish, after verification. There is no tag-push re
 
 ## Release workflow
 
-`.github/workflows/release.yml` is manual (`check`, `dev`, `stable`) and builds the dev channel
-on pushes to `main`. Pull requests run only `.github/workflows/compile.yml` (format + clippy);
-the full suites are reusable workflows called for `check` and `stable` release candidates.
+`.github/workflows/release.yml` is manual (`check`, `dev`, `stable`). Pull requests run only
+`.github/workflows/compile.yml` (format + clippy); the full suites are reusable workflows called
+for `check` and `stable` release candidates. There is no tag-push or main-push release trigger.
 
 1. **plan** — derives the version, channel and tag. `check` and `dev` get a prerelease version;
    `stable` uses the workspace version.

@@ -22,17 +22,12 @@ on:
         description: "Optional version override; empty derives it from the workspace or run number"
         required: false
         type: string
-  push:
-    branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'dev' }}
+  group: release-${{ inputs.channel || 'check' }}
   # Releases never cancel each other. A running release finishes; a newer pending release waits.
   cancel-in-progress: false
 
@@ -67,19 +62,14 @@ jobs:
           print(match.group(1))
           PY
           )"
-          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            channel=dev
-            version="${base}-dev.${GITHUB_RUN_NUMBER}"
-          else
-            channel="$INPUT_CHANNEL"
-            version="$INPUT_VERSION"
-            if [ -z "$version" ]; then
-              case "$channel" in
-                check) version="${base}-check.${GITHUB_RUN_NUMBER}" ;;
-                dev) version="${base}-dev.${GITHUB_RUN_NUMBER}" ;;
-                stable) version="$base" ;;
-              esac
-            fi
+          channel="$INPUT_CHANNEL"
+          version="$INPUT_VERSION"
+          if [ -z "$version" ]; then
+            case "$channel" in
+              check) version="${base}-check.${GITHUB_RUN_NUMBER}" ;;
+              dev) version="${base}-dev.${GITHUB_RUN_NUMBER}" ;;
+              stable) version="$base" ;;
+            esac
           fi
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid version: $version" >&2

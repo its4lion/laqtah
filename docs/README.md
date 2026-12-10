@@ -61,9 +61,8 @@ Pull requests run `.github/workflows/compile.yml`: format and clippy on Linux an
 no build or test step. Full suites are reusable workflows in `check-linux.yml` and
 `check-windows.yml`; release candidates run them for `check` and `stable`.
 
-`.github/workflows/release.yml` is manual (`check`, `dev`, `stable`) and also builds the dev
-channel on pushes to `main` (docs-only pushes are skipped). Linux packages are built on Ubuntu
-22.04 (glibc 2.35) and checked against a glibc 2.36 ceiling. Verification checks the build digest,
+`.github/workflows/release.yml` is manual (`check`, `dev`, `stable`). Linux packages are built
+on Ubuntu 22.04 (glibc 2.35) and checked against a glibc 2.36 ceiling. Verification checks the build digest,
 every sidecar, the manifest, the glibc floor and installs the deb/rpm in Debian 12/Fedora
 containers. Signing runs in the `release` environment and is mandatory for stable. Build jobs
 have no secrets; only publish can write, and it creates the tag after verification. The Windows
