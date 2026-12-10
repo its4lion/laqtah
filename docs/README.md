@@ -45,7 +45,7 @@ from the research shortlist are not installed.
 
 Linux is the active packaging target. The release scripts build the binary and write a
 reproducible versioned tarball, a Debian package and an RPM package. AUR and Nix inputs live
-under `packaging/aur/` and `packaging/nix/`.
+under `packaging/aur/` and `packaging/nix/`; the root `flake.nix` builds the Nix package.
 
 ```sh
 packaging/linux/build-package.sh

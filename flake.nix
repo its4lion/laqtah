@@ -8,7 +8,7 @@
       systems = [ "x86_64-linux" "aarch64-linux" ];
     in {
       packages = nixpkgs.lib.genAttrs systems (system: {
-        default = nixpkgs.legacyPackages.${system}.callPackage ./package.nix { };
+        default = nixpkgs.legacyPackages.${system}.callPackage ./packaging/nix/package.nix { };
       });
 
       formatter = nixpkgs.lib.genAttrs systems (system:

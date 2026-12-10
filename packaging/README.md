@@ -11,7 +11,7 @@ implemented but have never been built or run on Windows; nothing here claims Win
 | Debian package | `packaging/linux/build-deb.sh` | `target/packaging/linux/laqtah_<version>_<arch>.deb` |
 | RPM package | `packaging/linux/build-rpm.sh` | `target/packaging/linux/laqtah-<version>-1.<arch>.rpm` |
 | Arch package | `packaging/aur/PKGBUILD` | built by `makepkg` |
-| Nix package | `packaging/nix/flake.nix` | `nix build ./packaging/nix` |
+| Nix package | `flake.nix` (repo root) | `nix build .` |
 
 Every artifact gets a `.sha256` sidecar. `packaging/linux/verify-package.sh` checks a sidecar,
 then inspects the tarball contents, Debian metadata or RPM metadata without installing anything.
@@ -54,14 +54,14 @@ URL. `laqtah-bin` can be added later by pointing `source` at the release tarball
 ## Nix
 
 ```sh
-nix build ./packaging/nix
+nix build .
 ./result/bin/laqtah --version
 ```
 
-`packaging/nix/package.nix` builds the workspace with `rustPlatform.buildRustPackage` and the
-pinned `Cargo.lock`. It includes the desktop entry and icon. The derivation has not been built
-on this Linux host because Nix is not installed here; validate it on a Nix system before
-publishing a Nix package.
+The root `flake.nix` calls `packaging/nix/package.nix`, which builds the workspace with
+`rustPlatform.buildRustPackage` and the pinned `Cargo.lock`. It includes the desktop entry,
+icon and changelog. The derivation has not been built on this Linux host because Nix is not
+installed here; validate it on a Nix system before publishing a Nix package.
 
 ## Update feed
 
