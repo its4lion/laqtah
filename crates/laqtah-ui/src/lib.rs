@@ -192,15 +192,24 @@ const SCENES: &[Scene] = &[
         s.library_game_filter = state::GameFilter::Game("A Short Hike".into());
         s.library_favorites = true;
     }),
-    ("library-grouped", |s| {
+    ("library-date-groups", |s| {
         *s = sample_library();
-        if let Some(clip) = s.clips.get_mut(1) {
-            clip.game = Some("Another game".into());
-        }
-        if let Some(clip) = s.clips.get_mut(2) {
-            clip.game = None;
-        }
-        s.library_group_by_game = true;
+        let now = state::unix_now();
+        let template = s.clips[0].clone();
+        // Today, last week, last month and two older calendar months, independent of the
+        // clock time the snapshot runs at.
+        s.clips = [0, 2, 15, 45, 75]
+            .into_iter()
+            .enumerate()
+            .map(|(index, days_ago)| {
+                let mut clip = template.clone();
+                clip.clip_id = format!("date-{index}");
+                clip.title = Some(format!("Date group sample {index}"));
+                clip.created_at_unix = now.saturating_sub(days_ago * 86_400);
+                clip.favorite = index % 2 == 0;
+                clip
+            })
+            .collect();
     }),
     ("editor", |s| *s = sample_editor()),
     ("viewer", |s| *s = sample_viewer()),
@@ -2345,16 +2354,24 @@ mod tests {
     }
 
     #[test]
-    fn viewer_arrows_follow_the_chosen_sort() {
+    fn viewer_arrows_follow_the_chosen_sort_inside_date_sections() {
         let mut state = sample_viewer();
+        // Two clips today and one yesterday: date sections stay newest-first even with the
+        // Oldest sort, and the sort only reorders clips inside Today.
+        state.clips[0].created_at_unix = local_days_ago(0, 12);
+        state.clips[1].created_at_unix = local_days_ago(0, 10);
+        state.clips[2].created_at_unix = local_days_ago(1, 12);
         state.library_sort = state::LibrarySort::Oldest;
         let mut rt = Runtime::new(state, view::view, view::MIN_WINDOW, Env::new(true, 1.0));
         rt.frame(0.0);
-        // Oldest order is sample-2, sample-1, sample-0, so the newest clip's previous arrow
-        // lands on sample-1.
+        // Oldest order is the older clip today, the newer clip today, then yesterday's clip.
         click(&mut rt, "viewer-previous");
         assert_eq!(rt.state.selected_clip.as_deref(), Some("sample-1"));
         click(&mut rt, "viewer-next");
+        assert_eq!(rt.state.selected_clip.as_deref(), Some("sample-0"));
+        click(&mut rt, "viewer-next");
+        assert_eq!(rt.state.selected_clip.as_deref(), Some("sample-2"));
+        click(&mut rt, "viewer-previous");
         assert_eq!(rt.state.selected_clip.as_deref(), Some("sample-0"));
     }
 
@@ -2534,13 +2551,45 @@ mod tests {
         }
     }
 
+    /// A Unix timestamp for a local calendar time, used by the date-section tests.
+    fn local_unix(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> u64 {
+        use chrono::TimeZone;
+        chrono::Local
+            .with_ymd_and_hms(year, month, day, hour, minute, second)
+            .single()
+            .expect("the test timestamp exists in the local calendar")
+            .timestamp()
+            .try_into()
+            .expect("the test timestamp is after the Unix epoch")
+    }
+
+    /// A local calendar time some whole days before today, so bucket tests do not depend on the
+    /// wall-clock hour.
+    fn local_days_ago(days: u32, hour: u32) -> u64 {
+        use chrono::Datelike;
+        let date = chrono::Local::now().date_naive() - chrono::Duration::days(i64::from(days));
+        local_unix(date.year(), date.month(), date.day(), hour, 0, 0)
+    }
+
     fn visible_ids(state: &State) -> Vec<String> {
         state.visible_clips().map(|clip| clip.clip_id.clone()).collect()
     }
 
+    fn visible_ids_at(state: &State, now: u64) -> Vec<String> {
+        state.visible_clips_at(now).map(|clip| clip.clip_id.clone()).collect()
+    }
+
+    fn section_ids<'a>(sections: &'a [(String, Vec<&'a ClipSummary>)]) -> Vec<Vec<&'a str>> {
+        sections
+            .iter()
+            .map(|(_, clips)| clips.iter().map(|clip| clip.clip_id.as_str()).collect())
+            .collect()
+    }
+
     #[test]
-    fn library_sort_modes_order_the_grid() {
+    fn library_sort_modes_order_clips_inside_one_date_section() {
         let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        // All three timestamps share one calendar month, so the selected sort decides the order.
         state.clips = vec![
             library_clip("zulu", "Zulu", Some("Beta"), 300, Some(50), true),
             library_clip("alpha", "alpha", Some("alpha"), 100, Some(300), false),
@@ -2591,66 +2640,299 @@ mod tests {
     }
 
     #[test]
-    fn game_sections_put_no_game_last_and_follow_the_viewer_order() {
-        let (mut state, _actions) = connected(CaptureStatus::Stopped);
-        state.clips = vec![
-            library_clip("beta-new", "Beta new", Some("Beta"), 300, Some(10), false),
-            library_clip("alpha", "Alpha", Some("Alpha"), 100, Some(20), false),
-            library_clip("none", "No game clip", None, 400, Some(30), false),
-            library_clip("beta-old", "Beta old", Some("Beta"), 200, Some(40), false),
-        ];
-        state.clips_loaded = true;
-        state.library_group_by_game = true;
-        state.library_sort = state::LibrarySort::Newest;
+    fn date_buckets_split_on_local_calendar_days_and_months() {
+        let today = state::CivilDate::new(2026, 12, 10);
+        for (date, expected) in [
+            (state::CivilDate::new(2026, 12, 10), state::DateBucket::Today),
+            (state::CivilDate::new(2026, 12, 9), state::DateBucket::LastWeek),
+            (state::CivilDate::new(2026, 12, 3), state::DateBucket::LastWeek),
+            (state::CivilDate::new(2026, 12, 2), state::DateBucket::LastMonth),
+            (state::CivilDate::new(2026, 11, 10), state::DateBucket::LastMonth),
+            (
+                state::CivilDate::new(2026, 11, 9),
+                state::DateBucket::Month { year: 2026, month: 11 },
+            ),
+            (
+                state::CivilDate::new(2025, 12, 31),
+                state::DateBucket::Month { year: 2025, month: 12 },
+            ),
+        ] {
+            assert_eq!(state::date_bucket(date, today), expected, "{date:?}");
+        }
 
-        let sections = state.game_sections();
-        let labels: Vec<&str> = sections.iter().map(|(game, _)| game.as_str()).collect();
-        assert_eq!(labels, ["Alpha", "Beta", "No game"]);
-        let beta: Vec<&str> = sections[1].1.iter().map(|clip| clip.clip_id.as_str()).collect();
-        assert_eq!(beta, ["beta-new", "beta-old"], "newest first inside a section");
-        let flat: Vec<String> = sections
-            .iter()
-            .flat_map(|(_, clips)| clips.iter().map(|c| c.clip_id.clone()))
-            .collect();
-        assert_eq!(visible_ids(&state), flat, "the grid and viewer share one order");
+        // The same day-based boundaries survive a month rollover.
+        let january = state::CivilDate::new(2027, 1, 2);
+        assert_eq!(
+            state::date_bucket(state::CivilDate::new(2027, 1, 1), january),
+            state::DateBucket::LastWeek
+        );
+        assert_eq!(
+            state::date_bucket(state::CivilDate::new(2026, 12, 26), january),
+            state::DateBucket::LastWeek
+        );
+        assert_eq!(
+            state::date_bucket(state::CivilDate::new(2026, 12, 25), january),
+            state::DateBucket::LastMonth
+        );
+        assert_eq!(
+            state::date_bucket(state::CivilDate::new(2026, 12, 3), january),
+            state::DateBucket::LastMonth
+        );
+        assert_eq!(
+            state::date_bucket(state::CivilDate::new(2026, 12, 2), january),
+            state::DateBucket::Month { year: 2026, month: 12 }
+        );
 
-        state.library_sort = state::LibrarySort::Oldest;
-        let sections = state.game_sections();
-        let beta: Vec<&str> = sections[1].1.iter().map(|clip| clip.clip_id.as_str()).collect();
-        assert_eq!(beta, ["beta-old", "beta-new"], "the chosen sort runs inside sections");
-
-        state.library_game_filter = state::GameFilter::Game("Beta".into());
-        let sections = state.game_sections();
-        assert_eq!(sections.len(), 1);
-        assert_eq!(sections[0].0, "Beta");
-
-        state.library_group_by_game = false;
-        assert!(state.game_sections().is_empty(), "grouping off renders the flat grid");
+        assert_eq!(state::DateBucket::Today.label(), "Today");
+        assert_eq!(state::DateBucket::LastWeek.label(), "Last week");
+        assert_eq!(state::DateBucket::LastMonth.label(), "Last month");
+        assert_eq!(state::DateBucket::Month { year: 2026, month: 11 }.label(), "November 2026");
     }
 
     #[test]
-    fn viewer_neighbors_follow_sort_filters_and_game_sections() {
+    fn date_sections_split_at_local_midnight_and_order_months_newest_first() {
         let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        let now = local_unix(2026, 12, 10, 12, 0, 0);
         state.clips = vec![
-            library_clip("beta-new", "Beta new", Some("Beta"), 300, Some(10), true),
-            library_clip("alpha", "Alpha", Some("Alpha"), 100, Some(20), false),
-            library_clip("none", "No game clip", None, 400, Some(30), true),
-            library_clip("beta-old", "Beta old", Some("Beta"), 200, Some(40), false),
+            library_clip(
+                "today-morning",
+                "Today morning",
+                Some("Beta"),
+                local_unix(2026, 12, 10, 8, 0, 0),
+                Some(10),
+                false,
+            ),
+            library_clip(
+                "today-late",
+                "Today late",
+                Some("Beta"),
+                local_unix(2026, 12, 10, 9, 0, 0),
+                Some(20),
+                false,
+            ),
+            library_clip(
+                "midnight-after",
+                "After midnight",
+                None,
+                local_unix(2026, 12, 10, 0, 0, 1),
+                Some(30),
+                false,
+            ),
+            library_clip(
+                "midnight-before",
+                "Before midnight",
+                None,
+                local_unix(2026, 12, 9, 23, 59, 59),
+                Some(40),
+                false,
+            ),
+            library_clip(
+                "week",
+                "Week",
+                Some("Alpha"),
+                local_unix(2026, 12, 3, 12, 0, 0),
+                Some(50),
+                false,
+            ),
+            library_clip(
+                "month",
+                "Month",
+                None,
+                local_unix(2026, 12, 2, 12, 0, 0),
+                Some(60),
+                false,
+            ),
+            library_clip(
+                "november",
+                "November",
+                Some("Alpha"),
+                local_unix(2026, 11, 9, 12, 0, 0),
+                Some(70),
+                false,
+            ),
+            library_clip(
+                "october",
+                "October",
+                None,
+                local_unix(2026, 10, 20, 12, 0, 0),
+                Some(80),
+                false,
+            ),
         ];
         state.clips_loaded = true;
-        state.selected_clip = Some("beta-old".into());
-        state.library_group_by_game = true;
-        state.library_sort = state::LibrarySort::Newest;
-        let (previous, next) = state.viewer_neighbors();
-        assert_eq!(previous.map(|clip| clip.clip_id.as_str()), Some("beta-new"));
-        assert_eq!(next.map(|clip| clip.clip_id.as_str()), Some("none"));
+
+        let sections = state.date_sections_at(now);
+        let labels: Vec<&str> = sections.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["Today", "Last week", "Last month", "November 2026", "October 2026"]);
+        assert_eq!(
+            section_ids(&sections),
+            [
+                vec!["today-late", "today-morning", "midnight-after"],
+                vec!["midnight-before", "week"],
+                vec!["month"],
+                vec!["november"],
+                vec!["october"],
+            ]
+        );
+        let flat: Vec<String> = sections
+            .iter()
+            .flat_map(|(_, clips)| clips.iter().map(|clip| clip.clip_id.clone()))
+            .collect();
+        assert_eq!(visible_ids_at(&state, now), flat, "the grid and viewer share one order");
+
+        state.library_sort = state::LibrarySort::Oldest;
+        let sections = state.date_sections_at(now);
+        let labels: Vec<&str> = sections.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["Today", "Last week", "Last month", "November 2026", "October 2026"],
+            "the chosen sort never reorders the sections"
+        );
+        assert_eq!(
+            section_ids(&sections),
+            [
+                vec!["midnight-after", "today-morning", "today-late"],
+                vec!["week", "midnight-before"],
+                vec!["month"],
+                vec!["november"],
+                vec!["october"],
+            ],
+            "the chosen sort runs inside each section"
+        );
+    }
+
+    #[test]
+    fn date_sections_keep_search_game_and_favorites_filters() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        let now = local_unix(2026, 12, 10, 12, 0, 0);
+        state.clips = vec![
+            library_clip(
+                "today-favorite",
+                "Today favorite",
+                Some("Alpha"),
+                local_unix(2026, 12, 10, 9, 0, 0),
+                Some(10),
+                true,
+            ),
+            library_clip(
+                "today-other",
+                "Today other",
+                Some("Beta"),
+                local_unix(2026, 12, 10, 10, 0, 0),
+                Some(20),
+                false,
+            ),
+            library_clip(
+                "week-favorite",
+                "Week favorite",
+                Some("Alpha"),
+                local_unix(2026, 12, 3, 12, 0, 0),
+                Some(30),
+                true,
+            ),
+            library_clip(
+                "november-favorite",
+                "November favorite",
+                Some("Alpha"),
+                local_unix(2026, 11, 9, 12, 0, 0),
+                Some(40),
+                true,
+            ),
+        ];
+        state.clips_loaded = true;
+
+        state.library_favorites = true;
+        let sections = state.date_sections_at(now);
+        let labels: Vec<&str> = sections.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["Today", "Last week", "November 2026"]);
+        assert_eq!(
+            section_ids(&sections),
+            [vec!["today-favorite"], vec!["week-favorite"], vec!["november-favorite"],]
+        );
 
         state.library_favorites = false;
         state.library_game_filter = state::GameFilter::Game("Beta".into());
+        let sections = state.date_sections_at(now);
+        let labels: Vec<&str> = sections.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["Today"]);
+        assert_eq!(section_ids(&sections), [vec!["today-other"]]);
+
+        state.library_game_filter = state::GameFilter::All;
+        state.library_search = rune::TextEdit::new("favorite");
+        let sections = state.date_sections_at(now);
+        let labels: Vec<&str> = sections.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["Today", "Last week", "November 2026"]);
+        assert_eq!(
+            section_ids(&sections),
+            [vec!["today-favorite"], vec!["week-favorite"], vec!["november-favorite"],]
+        );
+    }
+
+    #[test]
+    fn viewer_neighbors_follow_date_sections_and_the_chosen_sort() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        let now = local_unix(2026, 12, 10, 12, 0, 0);
+        state.clips = vec![
+            library_clip(
+                "today-old",
+                "Today old",
+                Some("Beta"),
+                local_unix(2026, 12, 10, 8, 0, 0),
+                Some(10),
+                true,
+            ),
+            library_clip(
+                "today-new",
+                "Today new",
+                Some("Beta"),
+                local_unix(2026, 12, 10, 10, 0, 0),
+                Some(20),
+                true,
+            ),
+            library_clip(
+                "week",
+                "Week",
+                Some("Alpha"),
+                local_unix(2026, 12, 3, 12, 0, 0),
+                Some(30),
+                false,
+            ),
+            library_clip("month", "Month", None, local_unix(2026, 12, 2, 12, 0, 0), Some(40), true),
+            library_clip(
+                "older",
+                "Older",
+                Some("Alpha"),
+                local_unix(2026, 11, 9, 12, 0, 0),
+                Some(50),
+                false,
+            ),
+        ];
+        state.clips_loaded = true;
+        state.selected_clip = Some("today-old".into());
+        state.library_sort = state::LibrarySort::Newest;
+        let (previous, next) = state.viewer_neighbors_at(now);
+        assert_eq!(previous.map(|clip| clip.clip_id.as_str()), Some("today-new"));
+        assert_eq!(
+            next.map(|clip| clip.clip_id.as_str()),
+            Some("week"),
+            "Last week follows Today even though it sorts after Today's clips"
+        );
+
         state.library_sort = state::LibrarySort::Oldest;
-        let (previous, next) = state.viewer_neighbors();
-        assert!(previous.is_none(), "the filtered list starts at beta-old");
-        assert_eq!(next.map(|clip| clip.clip_id.as_str()), Some("beta-new"));
+        state.selected_clip = Some("today-new".into());
+        let (previous, next) = state.viewer_neighbors_at(now);
+        assert_eq!(previous.map(|clip| clip.clip_id.as_str()), Some("today-old"));
+        assert_eq!(
+            next.map(|clip| clip.clip_id.as_str()),
+            Some("week"),
+            "the chosen sort reorders clips inside Today, not the sections"
+        );
+
+        state.library_game_filter = state::GameFilter::Game("Beta".into());
+        state.library_favorites = false;
+        let (previous, next) = state.viewer_neighbors_at(now);
+        assert_eq!(previous.map(|clip| clip.clip_id.as_str()), Some("today-old"));
+        assert!(next.is_none(), "the filtered list ends after the two Today clips");
     }
 
     #[test]
@@ -2691,15 +2973,10 @@ mod tests {
         rt.frame(0.0);
         let (controls, _) = rt.presented("library-controls").unwrap();
         let (count, _) = rt.presented("library-count").unwrap();
-        for key in [
-            "library-search",
-            "library-sort",
-            "library-game-filter",
-            "library-favorites",
-            "library-group",
-        ] {
+        for key in ["library-search", "library-sort", "library-game-filter", "library-favorites"] {
             assert!(rt.find(key).is_some(), "{key} is on screen at the minimum window");
         }
+        assert!(rt.find("library-group").is_none(), "there is no group-by-game control");
         assert!(count[0] + count[2] <= view::MIN_WINDOW.0);
         assert!(controls[0] + controls[2] <= view::MIN_WINDOW.0);
     }
@@ -2733,34 +3010,36 @@ mod tests {
     }
 
     #[test]
-    fn group_by_game_renders_sections_and_resets_the_scroll() {
+    fn library_renders_date_sections_and_has_no_group_by_game_control() {
         let mut state = sample_library();
-        state.clips[1].game = Some("Another game".into());
-        state.clips[2].game = None;
-        state.library_scroll.set(80.0);
-        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
+        state.clips = vec![
+            library_clip("today", "Today", Some("Beta"), local_days_ago(0, 12), Some(10), false),
+            library_clip("week", "Week", Some("Beta"), local_days_ago(2, 12), Some(20), false),
+            library_clip("month", "Month", Some("Beta"), local_days_ago(15, 12), Some(30), false),
+            library_clip("older", "Older", Some("Beta"), local_days_ago(45, 12), Some(40), false),
+        ];
+        let mut rt = Runtime::new(state, view::view, (1180.0, 1600.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        click(&mut rt, "library-group");
-        assert!(rt.state.library_group_by_game);
-        assert_eq!(rt.state.library_scroll.get(), 0.0, "grouping resets the grid scroll");
-        for index in 0..3 {
+        assert!(rt.find("library-group").is_none(), "the group-by-game toggle is gone");
+        for index in 0..4 {
             assert!(
-                rt.find(&format!("library-game-section-{index}")).is_some(),
+                rt.find(&format!("library-date-section-{index}")).is_some(),
                 "section {index} renders"
             );
-            assert!(rt.find(&format!("library-game-heading-{index}")).is_some());
+            assert!(rt.find(&format!("library-date-heading-{index}")).is_some());
         }
-        assert!(rt.find("library-game-section-3").is_none());
-        let (first, _) = rt.presented("library-game-heading-0").unwrap();
-        let (last, _) = rt.presented("library-game-heading-2").unwrap();
-        assert!(first[1] < last[1]);
-        assert!(rt.find("clip-card-sample-0").is_some());
-        assert!(rt.find("clip-card-sample-2").is_some());
+        assert!(rt.find("library-date-section-4").is_none());
+        let heading_y: Vec<f32> = (0..4)
+            .map(|index| rt.presented(&format!("library-date-heading-{index}")).unwrap().0[1])
+            .collect();
+        assert!(
+            heading_y.windows(2).all(|pair| pair[0] < pair[1]),
+            "sections run newest first: {heading_y:?}"
+        );
+        for id in ["today", "week", "month", "older"] {
+            assert!(rt.find(&format!("clip-card-{id}")).is_some(), "{id} stays in the grid");
+        }
         assert!(rt.find("clip-grid").is_some(), "the shared scroll key is kept");
-
-        click(&mut rt, "library-group");
-        assert!(!rt.state.library_group_by_game);
-        assert!(rt.find("library-game-section-0").is_none());
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 use crate::bridge::{Action, Bridge};
 use crate::preview::Preview;
+use chrono::Datelike;
 use laqtah_contract::{
     AudioSourceKind, Capabilities, CaptureMode, CaptureState, CaptureStatus, ClipSummary,
     DesktopStatus, EditModel, PreparedClip, RecordingChange, RecordingDefaults, Reply, SaveResult,
@@ -65,8 +66,111 @@ impl LibrarySort {
     }
 }
 
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// One local calendar date, used to place library clips in date sections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CivilDate {
+    pub(crate) year: i32,
+    pub(crate) month: u32,
+    pub(crate) day: u32,
+}
+
+impl CivilDate {
+    pub(crate) fn new(year: i32, month: u32, day: u32) -> Self {
+        Self { year, month, day }
+    }
+
+    fn day_number(self) -> Option<i64> {
+        chrono::NaiveDate::from_ymd_opt(self.year, self.month, self.day)
+            .map(|date| i64::from(date.num_days_from_ce()))
+    }
+}
+
+/// The date heading a filtered clip belongs to. Today, last week and last month are relative
+/// to the local calendar; older clips keep their calendar month.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DateBucket {
+    Today,
+    LastWeek,
+    LastMonth,
+    Month { year: i32, month: u32 },
+}
+
+impl DateBucket {
+    /// Section order: relative buckets first, then calendar months newest first.
+    fn order(self) -> (u8, i64) {
+        match self {
+            Self::Today => (0, 0),
+            Self::LastWeek => (1, 0),
+            Self::LastMonth => (2, 0),
+            Self::Month { year, month } => (3, -(i64::from(year) * 12 + i64::from(month))),
+        }
+    }
+
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::Today => "Today".into(),
+            Self::LastWeek => "Last week".into(),
+            Self::LastMonth => "Last month".into(),
+            Self::Month { year, month } => {
+                let name =
+                    MONTH_NAMES.get(month.saturating_sub(1) as usize).copied().unwrap_or("Unknown");
+                format!("{name} {year}")
+            }
+        }
+    }
+}
+
+/// Places a local calendar date in its date section relative to `today`.
+pub(crate) fn date_bucket(date: CivilDate, today: CivilDate) -> DateBucket {
+    let (Some(today), Some(date_number)) = (today.day_number(), date.day_number()) else {
+        return DateBucket::Month { year: date.year, month: date.month };
+    };
+    match today - date_number {
+        // A future timestamp can only come from clock skew; keep it in Today rather than
+        // inventing a section after Today.
+        ..=0 => DateBucket::Today,
+        1..=7 => DateBucket::LastWeek,
+        8..=30 => DateBucket::LastMonth,
+        _ => DateBucket::Month { year: date.year, month: date.month },
+    }
+}
+
+/// The local calendar date of a Unix timestamp.
+fn local_date(unix: u64) -> CivilDate {
+    i64::try_from(unix)
+        .ok()
+        .and_then(|seconds| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0))
+        .map(|utc| utc.with_timezone(&chrono::Local))
+        .map_or(CivilDate::new(1970, 1, 1), |local| {
+            CivilDate::new(local.year(), local.month(), local.day())
+        })
+}
+
+/// Seconds since the Unix epoch. The library uses one clock for dates and relative labels.
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
 /// The game a library card is filtered by. "No game" is a real, selectable filter rather than
-/// an absence of filtering, and it always sorts last together with the game sections.
+/// an absence of filtering, and it always sorts last together with the game sort.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum GameFilter {
     #[default]
@@ -408,7 +512,6 @@ pub struct State {
     pub library_sort: LibrarySort,
     pub library_game_filter: GameFilter,
     pub library_favorites: bool,
-    pub library_group_by_game: bool,
     /// Which library header select is open, if any.
     pub library_menu: Option<String>,
     /// The card whose muted hover preview is on screen, after the hover delay.
@@ -510,7 +613,6 @@ impl Default for State {
             library_sort: LibrarySort::default(),
             library_game_filter: GameFilter::default(),
             library_favorites: false,
-            library_group_by_game: false,
             library_menu: None,
             hover_clip: None,
             active_hover: None,
@@ -2131,16 +2233,6 @@ impl State {
         self.reset_library_scroll(tx);
     }
 
-    /// Switches between the flat grid and one section per game.
-    ///
-    /// The viewer's next/previous order follows the same section order while this is on.
-    pub fn toggle_library_group(&mut self, tx: &mut rune::Tx) {
-        self.library_group_by_game = !self.library_group_by_game;
-        self.library_menu = None;
-        self.stop_hover_preview();
-        self.reset_library_scroll(tx);
-    }
-
     /// Clears the search, game filter and favorites toggle, leaving the sort in place.
     pub fn clear_library_filters(&mut self, tx: &mut rune::Tx) {
         self.library_search = rune::TextEdit::new("");
@@ -2170,15 +2262,50 @@ impl State {
         games
     }
 
-    /// Sorts and filters the library. Search matches the title and the game; the game filter and
-    /// the favorites toggle then narrow it; finally the chosen order runs.
+    /// Filters and sorts the library. Search matches the title and the game; the game filter and
+    /// the favorites toggle then narrow it. Clips are always grouped by local date, newest
+    /// section first, and the chosen sort only runs inside each section.
     ///
-    /// "No game" last is the single rule shared by the Game sort, the game filter and the
-    /// grouped sections. With group-by-game on, the game becomes the primary key and the chosen
-    /// sort runs inside each section, so this iterator is exactly the order the viewer walks.
+    /// This is exactly the order the viewer walks, so the date sections and the cards share one
+    /// order.
     pub fn visible_clips(&self) -> impl Iterator<Item = &ClipSummary> {
+        self.visible_clips_at(unix_now())
+    }
+
+    /// The filtered and sorted order for a supplied clock, so date boundaries are testable.
+    pub(crate) fn visible_clips_at(&self, now_unix: u64) -> impl Iterator<Item = &ClipSummary> {
+        self.clips_in_buckets(now_unix).into_iter().map(|(_, clip)| clip)
+    }
+
+    /// The date sections, in viewer order. Empty only when the filters match nothing.
+    ///
+    /// Today, last week and last month come first; older clips are grouped by calendar month,
+    /// newest month first. Clips inside a section keep the selected sort.
+    pub fn date_sections(&self) -> Vec<(String, Vec<&ClipSummary>)> {
+        self.date_sections_at(unix_now())
+    }
+
+    /// The date sections for a supplied clock, so local-midnight and month-rollover boundaries
+    /// are testable.
+    pub(crate) fn date_sections_at(&self, now_unix: u64) -> Vec<(String, Vec<&ClipSummary>)> {
+        Self::sections_from(self.clips_in_buckets(now_unix))
+    }
+
+    fn sections_from(clips: Vec<(DateBucket, &ClipSummary)>) -> Vec<(String, Vec<&ClipSummary>)> {
+        let mut sections: Vec<(DateBucket, Vec<&ClipSummary>)> = Vec::new();
+        for (bucket, clip) in clips {
+            match sections.last_mut() {
+                Some((current, section)) if *current == bucket => section.push(clip),
+                _ => sections.push((bucket, vec![clip])),
+            }
+        }
+        sections.into_iter().map(|(bucket, clips)| (bucket.label(), clips)).collect()
+    }
+
+    fn clips_in_buckets(&self, now_unix: u64) -> Vec<(DateBucket, &ClipSummary)> {
+        let today = local_date(now_unix);
         let query = self.library_search.text.trim().to_lowercase();
-        let mut clips: Vec<&ClipSummary> = self
+        let mut clips: Vec<(DateBucket, &ClipSummary)> = self
             .clips
             .iter()
             .filter(|clip| {
@@ -2188,30 +2315,13 @@ impl State {
                     && self.library_game_filter.matches(clip)
                     && (!self.library_favorites || clip.favorite)
             })
+            .map(|clip| (date_bucket(local_date(clip.created_at_unix), today), clip))
             .collect();
-        clips.sort_by(|a, b| {
-            compare_library_clips(self.library_sort, self.library_group_by_game, a, b)
+        let sort = self.library_sort;
+        clips.sort_by(|(a_bucket, a), (b_bucket, b)| {
+            a_bucket.order().cmp(&b_bucket.order()).then_with(|| compare_sort(sort, a, b))
         });
-        clips.into_iter()
-    }
-
-    /// The grouped grid's sections, in viewer order. Empty when group-by-game is off.
-    ///
-    /// Sections run case-insensitively A–Z and "No game" is always last. Clips inside a section
-    /// keep the selected sort (Newest by default).
-    pub fn game_sections(&self) -> Vec<(String, Vec<&ClipSummary>)> {
-        if !self.library_group_by_game {
-            return Vec::new();
-        }
-        let mut sections: Vec<(String, Vec<&ClipSummary>)> = Vec::new();
-        for clip in self.visible_clips() {
-            let label = clip_game(clip).unwrap_or(NO_GAME_LABEL);
-            match sections.last_mut() {
-                Some((current, clips)) if current.eq_ignore_ascii_case(label) => clips.push(clip),
-                _ => sections.push((label.to_owned(), vec![clip])),
-            }
-        }
-        sections
+        clips
     }
 
     /// Starts or stops the card's muted hover preview.
@@ -2285,8 +2395,15 @@ impl State {
     }
 
     pub fn viewer_neighbors(&self) -> (Option<&ClipSummary>, Option<&ClipSummary>) {
+        self.viewer_neighbors_at(unix_now())
+    }
+
+    pub(crate) fn viewer_neighbors_at(
+        &self,
+        now_unix: u64,
+    ) -> (Option<&ClipSummary>, Option<&ClipSummary>) {
         let mut previous = None;
-        let mut clips = self.visible_clips();
+        let mut clips = self.visible_clips_at(now_unix);
         while let Some(clip) = clips.next() {
             if self.selected_clip.as_deref() == Some(clip.clip_id.as_str()) {
                 return (previous, clips.next());
@@ -2440,19 +2557,6 @@ fn compare_size(a: Option<u64>, b: Option<u64>, largest_first: bool) -> Ordering
 
 /// Equal sort keys keep the order the library listed them in (`sort_by` is stable), so a
 /// refresh does not reshuffle cards that share a timestamp or a size.
-fn compare_library_clips(
-    sort: LibrarySort,
-    group_by_game: bool,
-    a: &ClipSummary,
-    b: &ClipSummary,
-) -> Ordering {
-    if group_by_game {
-        compare_game(a, b).then_with(|| compare_sort(sort, a, b))
-    } else {
-        compare_sort(sort, a, b)
-    }
-}
-
 fn compare_sort(sort: LibrarySort, a: &ClipSummary, b: &ClipSummary) -> Ordering {
     match sort {
         LibrarySort::Newest => b.created_at_unix.cmp(&a.created_at_unix),
@@ -2460,7 +2564,7 @@ fn compare_sort(sort: LibrarySort, a: &ClipSummary, b: &ClipSummary) -> Ordering
         LibrarySort::Largest => compare_size(a.size_bytes, b.size_bytes, true),
         LibrarySort::Smallest => compare_size(a.size_bytes, b.size_bytes, false),
         LibrarySort::NameAsc => compare_text(&clip_title(a), &clip_title(b)),
-        // Within one game, "Game" reads newest first; across games it is the section order.
+        // Inside one date section, "Game" groups by game and reads newest first within it.
         LibrarySort::Game => {
             compare_game(a, b).then_with(|| b.created_at_unix.cmp(&a.created_at_unix))
         }
@@ -2489,10 +2593,7 @@ pub fn duration_label(seconds: f64) -> String {
 }
 
 pub fn relative_time(unix: u64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(unix);
+    let now = unix_now();
     let seconds = now.saturating_sub(unix);
     match seconds {
         0..=59 => "just now".to_string(),

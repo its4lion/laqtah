@@ -130,7 +130,7 @@ cargo test --no-run --workspace
 cargo run -p laqtah-cli -- --snap /tmp/opencode/laqtah.png --scene library
 ```
 
-`--scene` accepts `library`, `library-filtered`, `library-grouped`, `editor`, `viewer`, `settings`, `settings-saved`, `recording`, `recording-menu`, `recording-game-window`, `saved` and `offline`.
+`--scene` accepts `library`, `library-filtered`, `library-date-groups`, `editor`, `viewer`, `settings`, `settings-saved`, `recording`, `recording-menu`, `recording-game-window`, `saved` and `offline`.
 
 Integration tests live in `crates/laqtah-cli/tests/`. The `app` suite checks that the CLI can
 render the editor without starting the controller. Run the `lifecycle` private-bus fixtures,
