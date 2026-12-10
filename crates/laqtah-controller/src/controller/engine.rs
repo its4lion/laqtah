@@ -211,6 +211,7 @@ pub fn run(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_loop(
     rx: Receiver<Request>,
     state: Arc<Mutex<CaptureState>>,
@@ -1291,8 +1292,8 @@ mod tests {
         harness.gate.release();
         let first = first_replies.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
         assert!(matches!(first, Reply::Saved { result } if result.request_id == "first"));
-        assert!(!matches!(first_replies.try_recv(), Ok(_)));
-        assert!(!matches!(second_replies.try_recv(), Ok(_)));
+        assert!(first_replies.try_recv().is_err());
+        assert!(second_replies.try_recv().is_err());
     }
 
     #[test]
@@ -1463,7 +1464,7 @@ mod tests {
         assert!(!harness.save_active.load(Ordering::SeqCst));
         assert!(harness.state.lock().unwrap().last_saved.is_some());
         // One reply only: the timeout. The late success only updates the state/library.
-        assert!(!matches!(saved.try_recv(), Ok(_)));
+        assert!(saved.try_recv().is_err());
         harness.wait_for_status(CaptureStatus::Filling);
     }
 
