@@ -19,8 +19,10 @@ The launcher is written to `$PREFIX/share/applications/laqtah.desktop` and the i
 `$PREFIX/share/icons/hicolor/256x256/apps/laqtah.png`. Add `$PREFIX/bin` to your `PATH` if it is
 not there already, then start **Laqtah**.
 
-Open Settings → Environment to see the update status. Updates are notify-only: when a feed is
-configured, Laqtah reports a newer release and opens nothing automatically.
+Open Settings → Environment to set an HTTPS update feed, choose the **Stable** or **Dev**
+channel, and turn automatic checks on or off. Updates are notify-only: a newer release appears
+beside **Check for updates**, with its notes, and nothing is downloaded or installed
+automatically. **What's new** shows the notes bundled with this build.
 
 ## Verify
 
@@ -29,7 +31,7 @@ sha256sum -c SHA256SUMS
 ```
 
 `SHA256SUMS` covers every packaged file except the checksum list itself. The package contains
-the release binary, the desktop entry, the icon, the installer and this README.
+the release binary, the desktop entry, the icon, the installer, this README and the changelog.
 
 ## Uninstall
 

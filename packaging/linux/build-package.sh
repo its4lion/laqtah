@@ -6,8 +6,8 @@
 # Output: target/packaging/linux/laqtah-<version>-linux-<arch>.tar.gz
 #         target/packaging/linux/laqtah-<version>-linux-<arch>.tar.gz.sha256
 #
-# The tarball contains the release binary, desktop entry, icon, install.sh, README and
-# SHA256SUMS. Set SKIP_BUILD=1 to reuse target/release/laqtah, or VERSION to override the
+# The tarball contains the release binary, desktop entry, icon, install.sh, README, changelog
+# and SHA256SUMS. Set SKIP_BUILD=1 to reuse target/release/laqtah, or VERSION to override the
 # version taken from the laqtah-cli package.
 set -euo pipefail
 
@@ -55,10 +55,11 @@ install -m 644 "$root/packaging/linux/laqtah.desktop" "$stage/laqtah.desktop"
 install -m 644 "$root/packaging/linux/laqtah.png" "$stage/laqtah.png"
 install -m 755 "$root/packaging/linux/install.sh" "$stage/install.sh"
 install -m 644 "$root/packaging/linux/README.md" "$stage/README.md"
+install -m 644 "$root/CHANGELOG.md" "$stage/CHANGELOG.md"
 
 (
   cd "$stage"
-  LC_ALL=C sha256sum laqtah laqtah.desktop laqtah.png install.sh README.md > SHA256SUMS
+  LC_ALL=C sha256sum laqtah laqtah.desktop laqtah.png install.sh README.md CHANGELOG.md > SHA256SUMS
 )
 
 mkdir -p "$out_dir"

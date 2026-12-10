@@ -47,6 +47,9 @@ circular dependencies or a second binary target for test convenience.
   `current_exe controller run`, so do not add a second application binary.
 - Use “Laqtah” in new user-facing text and documentation. Legacy “Clip” labels remain only in
   historical plan text; migrate them rather than adding more.
+- Add user-facing changes to `CHANGELOG.md`. Stable builds read their own version's section in
+  **What's New**; dev builds read `Unreleased`. Do not describe releases as internal or
+  “Hex-style”; use the product's own Stable/Dev channel names.
 
 ## Working practice
 

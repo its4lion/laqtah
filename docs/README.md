@@ -43,21 +43,31 @@ from the research shortlist are not installed.
 
 ## Packaging and release commands
 
-Linux is the active packaging target. The release script builds the binary and writes a
-reproducible, versioned tarball with the desktop entry, icon, installer, README and
-`SHA256SUMS`:
+Linux is the active packaging target. The release scripts build the binary and write a
+reproducible versioned tarball, a Debian package and an RPM package. AUR and Nix inputs live
+under `packaging/aur/` and `packaging/nix/`.
 
 ```sh
 packaging/linux/build-package.sh
+packaging/linux/build-deb.sh
+packaging/linux/build-rpm.sh
+packaging/linux/verify-package.sh target/packaging/linux/laqtah-0.1.0-linux-x86_64.tar.gz
 ```
 
 Output goes to `target/packaging/linux/`. `SKIP_BUILD=1` reuses the existing release binary,
-`VERSION` overrides the package version and `SOURCE_DATE_EPOCH` controls the archive timestamp.
+`VERSION` overrides the package version and `SOURCE_DATE_EPOCH` controls archive timestamps.
 
-Tag pushes matching `v*` run `.github/workflows/release.yml`: Linux format/build/library/UI
-tests, integration-test compilation, tarball build and GitHub release upload. The Windows job is
-a source-check scaffold only; it stages nothing unless the pinned FFmpeg sidecars are supplied,
-and it is not Windows runtime validation. See [packaging/README.md](../packaging/README.md).
+Tag pushes matching `v*` run `.github/workflows/release.yml`. The workflow separates build,
+verification, signing and publishing: build jobs have no secrets, verification inspects every
+artifact, signing reads the `release` environment, and only the publish job can write to the
+repository. A manual dispatch builds first and creates the tag during publish. The Windows job
+is a source-check scaffold only; it stages nothing unless the pinned FFmpeg sidecars are
+supplied, and it is not Windows runtime validation.
+
+User-facing changes belong in [CHANGELOG.md](../CHANGELOG.md). Stable builds show their own
+version's section in **What's New**; dev builds show `Unreleased`. See
+[packaging/README.md](../packaging/README.md) and [releases](releases/README.md) for the
+manifest format, channels and release-notes rules.
 
 ## Product goal
 

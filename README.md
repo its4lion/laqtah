@@ -50,7 +50,7 @@ laqtah/
 ├── crates/
 │   ├── laqtah-contract/     typed commands, replies, clip and edit data
 │   ├── laqtah-storage/      config, settings, atomic storage helpers, ids
-│   ├── laqtah-update/       notify-only release manifest checks and version gating
+│   ├── laqtah-update/       release channels, manifest checks, version gating and notes
 │   ├── laqtah-ipc/          private controller IPC and single-window activation
 │   ├── laqtah-media/        library, probing, editor, playback and exports
 │   ├── laqtah-session/      the managed GSR process
@@ -61,7 +61,7 @@ laqtah/
 │   ├── laqtah-controller/   controller, tray/notifications, diagnostics, selftest
 │   ├── laqtah-cli/          the laqtah binary and integration tests
 │   └── laqtah-ui/           the Rune interface (library)
-├── packaging/               Linux release tarball, install assets and the Windows installer
+├── packaging/               Linux tarball, deb/rpm, AUR/Nix inputs and the Windows installer
 └── docs/                    requirements, architecture, delivery and validation
 ```
 
@@ -73,7 +73,7 @@ Dependencies point downward; no lower crate imports the controller, CLI or UI.
 | --- | --- |
 | `laqtah-contract` | Versioned typed protocol shared by the controller, CLI and UI |
 | `laqtah-storage` | Paths, settings transactions, atomic writes and clip ids |
-| `laqtah-update` | Notify-only release feeds, manifest parsing, version comparison and idle gating |
+| `laqtah-update` | Release channels, notify-only feed checks, version gating and bundled notes |
 | `laqtah-ipc` | Private `0600` controller socket and single-window activation |
 | `laqtah-media` | Clip library, FFmpeg/FFprobe probing, audio peaks, playback, edit model and mixed exports |
 | `laqtah-session` | GSR subprocess supervision and save/stop requests over its private IPC |
