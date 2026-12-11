@@ -19,10 +19,11 @@ The launcher is written to `$PREFIX/share/applications/laqtah.desktop` and the i
 `$PREFIX/share/icons/hicolor/256x256/apps/laqtah.png`. Add `$PREFIX/bin` to your `PATH` if it is
 not there already, then start **Laqtah**.
 
-Open Settings → Environment to set an HTTPS update feed, choose the **Stable** or **Dev**
-channel, and turn automatic checks on or off. Updates are notify-only: a newer release appears
-beside **Check for updates**, with its notes, and nothing is downloaded or installed
-automatically. **What's new** shows the notes bundled with this build.
+Open Settings → Environment to choose the **Stable** or **Dev** channel and turn automatic
+checks on or off. The public GitHub feed is already filled in; replace it with another HTTPS
+manifest if needed. Updates are notify-only: a newer release appears beside **Check for
+updates**, with its notes, and nothing is downloaded or installed automatically. **What's new**
+shows the notes bundled with this build.
 
 ## Verify
 

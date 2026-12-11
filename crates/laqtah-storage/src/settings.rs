@@ -30,12 +30,18 @@ use windows::Win32::System::IO::OVERLAPPED;
 /// The file the interface's defaults are stored in.
 const FILE: &str = "settings.json";
 
-/// Notify-only update preferences. A private build ships disabled with no feed.
+/// The public update feed. It lives on the `feed` branch and carries both release channels;
+/// automatic checks stay off until the person enables them.
+pub const DEFAULT_FEED_URL: &str =
+    "https://raw.githubusercontent.com/its4lion/laqtah/feed/release.json";
+
+/// Notify-only update preferences. A new install starts with automatic checks off and the
+/// public feed prefilled.
 ///
 /// The check interval is enforced by the updater, not stored here: `last_check_unix` records the
 /// last attempt so an automatic check runs at most once per day. A skipped version is remembered
 /// until a newer release appears.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct UpdaterSettings {
     /// Release manifest location. Empty means no feed.
@@ -48,6 +54,18 @@ pub struct UpdaterSettings {
     pub last_check_unix: Option<u64>,
     /// The last version the person chose to skip.
     pub skipped_version: Option<String>,
+}
+
+impl Default for UpdaterSettings {
+    fn default() -> Self {
+        Self {
+            feed_url: DEFAULT_FEED_URL.to_owned(),
+            channel: UpdateChannel::Stable,
+            enabled: false,
+            last_check_unix: None,
+            skipped_version: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -576,7 +594,7 @@ mod tests {
     fn updater_defaults_are_disabled_and_old_settings_keep_them_off() {
         let default = StoredSettings::default();
         assert!(!default.updater.enabled);
-        assert!(default.updater.feed_url.is_empty());
+        assert_eq!(default.updater.feed_url, DEFAULT_FEED_URL);
         assert_eq!(default.updater.channel, UpdateChannel::Stable);
         assert_eq!(default.updater.last_check_unix, None);
         assert_eq!(default.updater.skipped_version, None);

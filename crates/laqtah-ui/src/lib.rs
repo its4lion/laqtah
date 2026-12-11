@@ -382,13 +382,14 @@ fn sample_settings() -> State {
             .into(),
         channel: laqtah_contract::UpdateChannel::Stable,
         enabled: true,
-        feed_url: "https://example.com/laqtah/release.json".into(),
+        feed_url: "https://raw.githubusercontent.com/its4lion/laqtah/feed/release.json".into(),
         last_check_unix: Some(state::unix_now().saturating_sub(3_600)),
         skipped_version: None,
         available: None,
         error: None,
     });
-    state.update_feed = rune::TextEdit::new("https://example.com/laqtah/release.json");
+    state.update_feed =
+        rune::TextEdit::new("https://raw.githubusercontent.com/its4lion/laqtah/feed/release.json");
     state
 }
 
@@ -1404,6 +1405,7 @@ mod tests {
         assert!(rt.find("settings-update-channel").is_some());
         assert!(rt.find("settings-update-feed").is_some());
         assert!(rt.find("settings-update-automatic").is_some());
+        assert!(rt.find("settings-update-open").is_some());
 
         click(&mut rt, "settings-update-skip");
         assert_eq!(actions.try_recv(), Ok(Action::SkipUpdate("0.2.0".into())));

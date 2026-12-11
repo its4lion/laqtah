@@ -73,10 +73,21 @@ icon and changelog. It is built in `check-linux.yml` with `nix flake check --no-
 
 ## Update feed
 
-A private build ships with update checks disabled and no feed, so it makes no update network
-request. Settings → Environment accepts an HTTPS manifest URL and a **Stable** or **Dev**
-channel. Automatic checks run at most once a day and only while the recorder is idle. Manual
-checks work with automatic checks off. Nothing downloads, installs or restarts automatically.
+The default feed is hosted on the public GitHub `feed` branch:
+
+```text
+https://raw.githubusercontent.com/its4lion/laqtah/feed/release.json
+```
+
+It carries both channels in one `releases` document. The release workflow writes the channel's
+entry after publishing the GitHub release, then commits `release.json`, `stable.json` and
+`dev.json` to the `feed` branch. The repository has to be public for those raw URLs to work.
+
+New installs start with automatic checks off and the public feed prefilled, so no update network
+request happens until the person enables checks. Settings → Environment can still replace the
+feed URL and choose **Stable** or **Dev**. Automatic checks run at most once a day and only while
+the recorder is idle. Manual checks work with automatic checks off. Nothing downloads, installs or
+restarts automatically.
 
 A single-release manifest describes one channel:
 
@@ -84,28 +95,28 @@ A single-release manifest describes one channel:
 {
   "channel": "stable",
   "version": "0.2.0",
-  "url": "https://example.com/laqtah/laqtah-0.2.0-linux-x86_64.tar.gz",
+  "url": "https://github.com/its4lion/laqtah/releases/download/v0.2.0/laqtah-0.2.0-linux-x86_64.tar.gz",
   "notes": "Plain-text release notes",
   "published_at": "2026-12-10T00:00:00Z",
   "sha256": "artifact SHA-256"
 }
 ```
 
-A feed may instead publish both channels in one document:
+The combined feed uses the same entries under a channel map:
 
 ```json
 {
   "releases": {
-    "stable": { "version": "0.2.0", "url": "https://example.com/stable", "notes": "…" },
-    "dev": { "version": "0.3.0-dev.4", "url": "https://example.com/dev", "notes": "…" }
+    "stable": { "version": "0.2.0", "url": "https://github.com/…/laqtah-0.2.0-linux-x86_64.tar.gz", "notes": "…" },
+    "dev": { "version": "0.3.0-dev.4", "url": "https://github.com/…/laqtah-0.3.0-dev.4-linux-x86_64.tar.gz", "notes": "…" }
   }
 }
 ```
 
 Same or older versions and a skipped version are ignored. `sha256` is checked by the release
-scripts and published for people who verify downloads; the application itself never downloads
-or applies it. `packaging/linux/build-manifest.sh` writes the single-release form from
-`CHANGELOG.md`, the tarball checksum and the final release URL.
+scripts and published for people who verify downloads; the application itself never downloads or
+applies it. `packaging/linux/build-manifest.sh` writes the single-release form from `CHANGELOG.md`,
+the tarball checksum and the final release URL; `publish-feed.sh` merges it into the branch feed.
 
 ## Release notes and channels
 
@@ -136,9 +147,12 @@ for `check` and `stable` release candidates. There is no tag-push or main-push r
 5. **sign** — runs in the `release` environment and signs the checksums and manifest with
    `MINISIGN_SECRET_KEY` (an unencrypted minisign key). A stable release fails without a key;
    non-stable builds may be unsigned and say so in the job summary.
-6. **publish** — the only job with `contents: write`. It downloads verified artifacts, checks the
+6. **publish** — writes the verified GitHub release. It downloads the artifacts, checks the
    digest and sidecars again, writes the notes from the manifest, creates the tag during publish
    and uploads the assets. `check` never publishes or tags.
+7. **feed** — after a successful dev/stable publish, merges the release entry into the `feed`
+   branch's `release.json` and commits `stable.json` / `dev.json`. The feed has no secrets and
+   only writes that branch.
 
 The Windows workflow is a source check only. It builds, runs library tests, compiles integration
 tests and runs clippy; it never runs the packaged application, so it is not runtime validation.
