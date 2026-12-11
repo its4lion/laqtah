@@ -77,9 +77,9 @@ and interface tests run through `cargo nextest` with the `ci` profile.
 Local release builds use `scripts/set-version.sh` to stamp one version across the workspace.
 
 User-facing changes belong in [CHANGELOG.md](../CHANGELOG.md). Stable builds show their own
-version's section in **What's New**; dev builds show `Unreleased`. See
-[packaging/README.md](../packaging/README.md) and [releases](releases/README.md) for the
-manifest format, channels and release-notes rules.
+version's section in **What's New**; dev builds show the generated changes since the running
+build, falling back to `Unreleased`. See [packaging/README.md](../packaging/README.md) and
+[releases](releases/README.md) for the manifest format, channels and release-notes rules.
 
 ## Product goal
 

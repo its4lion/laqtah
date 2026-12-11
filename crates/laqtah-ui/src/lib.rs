@@ -669,6 +669,8 @@ mod tests {
                 version: "0.2.0".into(),
                 url: "https://example.com/laqtah-0.2.0".into(),
                 notes: "A newer build".into(),
+                notes_url: "https://example.com/laqtah/notes".into(),
+                changes: Vec::new(),
             }),
             error: None,
         }
@@ -1479,6 +1481,26 @@ mod tests {
         assert!(rt.state.update_notes_open);
         assert!(rt.find("settings-whats-new").is_some());
         assert!(rt.find("settings-whats-new-toggle").is_some());
+    }
+
+    #[test]
+    fn the_environment_page_lists_dev_changes() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Environment;
+        let mut status = update_status("https://example.com/laqtah/release.json");
+        if let Some(update) = status.available.as_mut() {
+            update.changes = vec![laqtah_contract::UpdateChange {
+                title: "Fix the save race".into(),
+                url: "https://github.com/its4lion/laqtah/pull/42".into(),
+            }];
+        }
+        state.update_status = Some(status);
+        state.update_feed = rune::TextEdit::new("https://example.com/laqtah/release.json");
+        let mut rt = Runtime::new(state, view::view, (1180.0, 1200.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("settings-update-change-0").is_some());
+        assert!(rt.find("settings-whats-new").is_some());
     }
 
     #[test]

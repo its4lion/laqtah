@@ -63,6 +63,12 @@ entry["sha256"] = digest
 entry["url"] = (
     f"https://github.com/{repository}/releases/download/{tag}/{tarball.name}"
 )
+if channel == "dev":
+    entry["notes_url"] = (
+        f"https://raw.githubusercontent.com/{repository}/feed/dev-notes.json"
+    )
+else:
+    entry["notes_url"] = f"https://github.com/{repository}/releases/tag/{tag}"
 
 feed = json.loads(feed_path.read_text())
 feed.setdefault("releases", {})[channel] = entry

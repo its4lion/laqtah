@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+mod dev_notes;
 mod notes;
 
+pub use dev_notes::{DevNotes, changes_since, load_dev_notes, parse_dev_notes};
 pub use notes::{bundled_notes, release_notes};
 
 /// A check runs at most once per day unless the person asks for one manually.
@@ -37,6 +39,9 @@ pub struct Manifest {
     pub url: String,
     #[serde(default)]
     pub notes: String,
+    /// Optional page with the full release or dev notes.
+    #[serde(default)]
+    pub notes_url: String,
     #[serde(default)]
     pub published_at: Option<String>,
     /// Optional integrity hash of the downloadable artifact.
@@ -64,6 +69,8 @@ pub struct AvailableUpdate {
     pub version: String,
     pub url: String,
     pub notes: String,
+    /// Optional page with the full release or dev notes.
+    pub notes_url: String,
 }
 
 /// Why a check was requested. Manual checks ignore the daily interval but never run while busy.
@@ -152,28 +159,33 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
 ///
 /// Local paths exist for tests and offline fixtures; a real release feed must be HTTPS.
 pub fn load_manifest(source: &str) -> Result<ManifestDocument> {
+    let body = load_text(source, "update manifest")?;
+    parse_manifest_document(&body)
+}
+
+/// Reads text from HTTPS or a local file. Local paths are for tests and fixtures.
+fn load_text(source: &str, what: &str) -> Result<String> {
     let source = source.trim();
     if source.is_empty() {
-        bail!("No update feed is configured");
+        bail!("No {what} is configured");
     }
     if let Some(url) = source.strip_prefix("http://") {
-        bail!("Update feeds must use HTTPS, not {url}");
+        bail!("{what} must use HTTPS, not {url}");
     }
-    let body = if source.starts_with("https://") {
+    if source.starts_with("https://") {
         let response = ureq::get(source)
             .config()
             .timeout_global(Some(REQUEST_TIMEOUT))
             .https_only(true)
             .build()
             .call()
-            .with_context(|| format!("Could not fetch the update manifest from {source}"))?;
-        response.into_body().read_to_string().context("Could not read the update manifest")?
+            .with_context(|| format!("Could not fetch the {what} from {source}"))?;
+        response.into_body().read_to_string().with_context(|| format!("Could not read the {what}"))
     } else {
         let path = source.strip_prefix("file://").unwrap_or(source);
         std::fs::read_to_string(path)
-            .with_context(|| format!("Could not read the update manifest at {path}"))?
-    };
-    parse_manifest_document(&body)
+            .with_context(|| format!("Could not read the {what} at {path}"))
+    }
 }
 
 /// Fetches the configured feed and returns a newer release for the selected channel, if any.
@@ -235,6 +247,7 @@ pub fn evaluate_manifest(
         version: remote.to_string(),
         url: url.to_string(),
         notes: manifest.notes,
+        notes_url: manifest.notes_url,
     }))
 }
 
@@ -276,6 +289,7 @@ mod tests {
             version: version.into(),
             url: "https://example.com/laqtah".into(),
             notes: "Release notes".into(),
+            notes_url: String::new(),
             published_at: Some("2026-12-10T00:00:00Z".into()),
             sha256: None,
         }

@@ -3521,6 +3521,24 @@ fn settings_environment(t: &tok::Theme, kit: &Kit, s: &State) -> El {
             if !update.notes.trim().is_empty() {
                 update_rows.push(settings_message(update.notes.trim(), t.text_secondary));
             }
+            if !update.changes.is_empty() {
+                update_rows.push(settings_message("Changes since your build:", t.text_secondary));
+                for (index, change) in update.changes.iter().enumerate() {
+                    let url = change.url.clone();
+                    update_rows.push(settings_row(
+                        t,
+                        "",
+                        Button::new(change.title.clone())
+                            .variant(ButtonVariant::GhostFaint)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |_s: &mut State, tx| {
+                                let _ = tx.open_url(&url);
+                            })
+                            .build(kit)
+                            .key(format!("settings-update-change-{index}")),
+                    ));
+                }
+            }
             let url = update.url.clone();
             update_rows.push(settings_row(
                 t,

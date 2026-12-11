@@ -109,6 +109,21 @@ impl Controller {
             self.update.lock().map_err(|_| anyhow::anyhow!("Update status unavailable"))?;
         match result {
             Ok(Some(update)) => {
+                let changes = if settings.channel == UpdateChannel::Dev
+                    && !update.notes_url.trim().is_empty()
+                {
+                    laqtah_update::load_dev_notes(&update.notes_url)
+                        .map(|notes| {
+                            laqtah_update::changes_since(
+                                &notes,
+                                env!("CARGO_PKG_VERSION"),
+                                &update.version,
+                            )
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 let notice = crate::desktop::Notice::UpdateAvailable {
                     version: update.version.clone(),
                     url: update.url.clone(),
@@ -118,6 +133,8 @@ impl Controller {
                     version: update.version,
                     url: update.url,
                     notes: update.notes,
+                    notes_url: update.notes_url,
+                    changes,
                 });
                 cache.error = None;
                 drop(cache);
