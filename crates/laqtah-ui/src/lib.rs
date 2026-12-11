@@ -1405,6 +1405,7 @@ mod tests {
         assert!(rt.find("settings-update-channel").is_some());
         assert!(rt.find("settings-update-feed").is_some());
         assert!(rt.find("settings-update-automatic").is_some());
+        assert!(rt.find("settings-update-open").is_some());
 
         click(&mut rt, "settings-update-skip");
         assert_eq!(actions.try_recv(), Ok(Action::SkipUpdate("0.2.0".into())));

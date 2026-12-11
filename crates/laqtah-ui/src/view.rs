@@ -3521,6 +3521,18 @@ fn settings_environment(t: &tok::Theme, kit: &Kit, s: &State) -> El {
             if !update.notes.trim().is_empty() {
                 update_rows.push(settings_message(update.notes.trim(), t.text_secondary));
             }
+            let url = update.url.clone();
+            update_rows.push(settings_row(
+                t,
+                "Update",
+                Button::new("Update")
+                    .disabled(!online || url.trim().is_empty())
+                    .on_press_tx(move |_s: &mut State, tx| {
+                        let _ = tx.open_url(&url);
+                    })
+                    .build(kit)
+                    .key("settings-update-open"),
+            ));
             let version = update.version.clone();
             update_rows.push(settings_row(
                 t,
