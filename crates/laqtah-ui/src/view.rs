@@ -6,8 +6,8 @@
 
 use crate::preview::TIMELINE_FRAMES;
 use crate::state::{
-    Connection, GameFilter, HOVER_PREVIEW_DELAY, LibrarySort, NO_GAME_LABEL, Pending,
-    SettingsSection, State, View, bytes_label, clip_title, duration_label, relative_time,
+    Connection, GameFilter, HOVER_PREVIEW_DELAY, LibrarySort, NO_GAME_LABEL, OnboardingStep,
+    Pending, SettingsSection, State, View, bytes_label, clip_title, duration_label, relative_time,
 };
 use laqtah_contract::{
     CaptureMode, CaptureStatus, ClipSummary, EditModel, MemoryInfo, PreparedClip, PreparedTrack,
@@ -18,7 +18,7 @@ use rune::tok::{self, type_};
 use rune::{Color, Cursor, Cx, El, Phase, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, DescriptionList,
-    DescriptionListLayout, IconButton, IconButtonVariant, Keybind, Kit, ProgressCircle,
+    DescriptionListLayout, IconButton, IconButtonVariant, Keybind, Kit, Progress, ProgressCircle,
     RangeSlider, SegmentedControl, Select, SelectAppearance, SelectOption, Sidebar, SidebarRow,
     Skeleton, Slider, Switch, TextInput, Toast, ToastRegion, WindowTitlebar,
 };
@@ -45,10 +45,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
         .unwrap_or(3);
     let mut overlays = Vec::new();
-    let body = match s.view {
-        View::Library | View::Viewer => library(&t, &kit, s, columns, &mut overlays),
-        View::Editor => editor(&t, &kit, s),
-        View::Settings => settings(&t, &kit, s, &mut overlays),
+    let body = if let Some(step) = s.onboarding {
+        onboarding(&t, &kit, s, step, cx, &mut overlays)
+    } else {
+        match s.view {
+            View::Library | View::Viewer => library(&t, &kit, s, columns, &mut overlays),
+            View::Editor => editor(&t, &kit, s),
+            View::Settings => settings(&t, &kit, s, &mut overlays),
+        }
     };
     let mut workspace = el().key("workspace").grow(1.0).min_w(0.0).h_full().child(body);
     if s.view == View::Viewer && !s.viewer_fullscreen && s.selected().is_some() {
@@ -80,7 +84,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .build(&kit);
         overlays.push(ToastRegion::new().toast(toast).build(&kit));
     }
-    let main = row().grow(1.0).min_w(0.0).min_h(0.0).child(sidebar(&t, &kit, s)).child(workspace);
+    let main = row().grow(1.0).min_w(0.0).min_h(0.0);
+    let main = if s.onboarding.is_some() {
+        main.child(workspace)
+    } else {
+        main.child(sidebar(&t, &kit, s)).child(workspace)
+    };
     let mut root = col().w_full().h_full().fill(t.bg).child(title).child(main).children(overlays);
     if cfg!(target_os = "linux") {
         for handle in resize_handles(s) {
@@ -2112,7 +2121,436 @@ fn waveform(t: &tok::Theme, track: &PreparedTrack) -> El {
     lane
 }
 
-// ------------------------------------------------------------------ settings
+// ------------------------------------------------------------------ first-run setup
+
+fn onboarding(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    step: OnboardingStep,
+    _cx: &Cx<State>,
+    overlays: &mut Vec<El>,
+) -> El {
+    let body = match step {
+        OnboardingStep::Welcome => onboarding_welcome(t),
+        OnboardingStep::Setup => onboarding_setup(t, kit, s, overlays),
+        OnboardingStep::Try => onboarding_try(t, kit, s),
+        OnboardingStep::Done => onboarding_done(t, s),
+    };
+    let indicator = row().w_full().gap(6.0).children(OnboardingStep::ALL.into_iter().map(|item| {
+        let active = item == step;
+        let passed = item.index() < step.index();
+        let fill = if active {
+            tok::accent(0, true)
+        } else if passed {
+            tok::accent(0, true).alpha(0.45)
+        } else {
+            t.separator
+        };
+        col()
+            .grow(1.0)
+            .gap(5.0)
+            .child(el().h(3.0).w_full().radius(2.0).fill(fill).a11y_hidden())
+            .child(
+                text(item.label())
+                    .font(CAPTION)
+                    .color(if active { t.text } else { t.text_secondary }),
+            )
+    }));
+    let skip = Button::new("Skip setup")
+        .variant(ButtonVariant::Ghost)
+        .on_press(State::skip_onboarding)
+        .build(kit)
+        .key("onboarding-skip");
+    let header = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .child(text("First-run setup").font(CAPTION).color(t.text_secondary))
+        .child(skip);
+    let card = col()
+        .key("onboarding-card")
+        .w_full()
+        .padding(26.0)
+        .gap(16.0)
+        .fill(t.card)
+        .radius(kit.radius.lg)
+        .border(1.0, t.card_border)
+        .child(text(step.title()).font(DISPLAY).color(t.text).wrap())
+        .child(
+            text(onboarding_subtitle(step))
+                .font(SUBTITLE)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(body)
+        .child(el().h(1.0).w_full().fill(t.separator).a11y_hidden())
+        .child(onboarding_footer(kit, step));
+    let content = col().w_full().gap(12.0).child(header).child(indicator).child(card);
+    col()
+        .key("onboarding")
+        .w_full()
+        .h_full()
+        .padding(28.0)
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .justify_center()
+                .child(
+                    col()
+                        .w_full()
+                        .max_w(880.0)
+                        .h_full()
+                        .min_h(0.0)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .scroll_edge_fade(14.0)
+                        .child(content),
+                ),
+        )
+}
+
+fn onboarding_subtitle(step: OnboardingStep) -> &'static str {
+    match step {
+        OnboardingStep::Welcome => {
+            "A quiet replay buffer for the moments worth keeping, without an account or a cloud."
+        }
+        OnboardingStep::Setup => {
+            "Pick where the picture and sound come from. You can change all of it later in Settings."
+        }
+        OnboardingStep::Try => {
+            "This step only explains the save; it does not start a recording or play any audio."
+        }
+        OnboardingStep::Done => {
+            "Your settings are ready. Laqtah stays available from the tray after the window closes."
+        }
+    }
+}
+
+fn onboarding_welcome(t: &tok::Theme) -> El {
+    let mut body = col().key("onboarding-welcome").w_full().gap(12.0).child(
+        text(
+            "Laqtah keeps the last few minutes of your game in memory. When something happens, \
+             save it once and keep editing afterwards.",
+        )
+        .font(type_::BODY)
+        .color(t.text_secondary)
+        .wrap(),
+    );
+    for (title, detail) in [
+        (
+            "Saves quietly",
+            "No file is written until you press the save key; the replay stays in memory.",
+        ),
+        (
+            "Local by default",
+            "Clips land in your own library. There is no account, upload or telemetry.",
+        ),
+        (
+            "Ready to change",
+            "Capture, audio and every save key stay editable in Settings.",
+        ),
+    ] {
+        body = body.child(
+            row()
+                .w_full()
+                .items_start()
+                .gap(10.0)
+                .child(
+                    el().size(7.0, 7.0)
+                        .mt(6.0)
+                        .radius(3.5)
+                        .fill(tok::accent(0, true))
+                        .a11y_hidden(),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text(title).font(type_::LABEL).color(t.text))
+                        .child(text(detail).font(type_::BODY).color(t.text_secondary).wrap()),
+                ),
+        );
+    }
+    body
+}
+
+fn onboarding_setup(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+    let mut body = col().key("onboarding-setup").w_full().gap(12.0);
+    let (Some(defaults), Some(caps)) = (&s.defaults, &s.capabilities) else {
+        let message = if s.connection == Connection::Offline {
+            "Connect to the recorder to choose capture and audio sources."
+        } else {
+            s.defaults_error.as_deref().unwrap_or("Loading capture options…")
+        };
+        return body.child(settings_message(message, t.text_secondary));
+    };
+    let capture = &defaults.capture;
+    let targets = caps
+        .capture_targets
+        .iter()
+        .map(|target| {
+            let duplicate = caps
+                .capture_targets
+                .iter()
+                .any(|other| other.id != target.id && other.label == target.label);
+            let label = if duplicate {
+                format!("{} ({})", target.label, target.id)
+            } else {
+                target.label.clone()
+            };
+            (label, RecordingChange::Target(target.id.clone()))
+        })
+        .collect();
+    body = body.child(settings_group(
+        t,
+        "Capture",
+        [
+            settings_row(
+                t,
+                "Capture target",
+                recording_select(
+                    kit,
+                    s,
+                    ("onboarding-target", "Capture target", SelectAppearance::Field),
+                    targets,
+                    RecordingChange::Target(capture.target_id.clone()),
+                    if capture.target_id.is_empty() {
+                        "Choose a target".into()
+                    } else {
+                        capture.target_id.clone()
+                    },
+                    overlays,
+                ),
+            ),
+            settings_message(
+                "Choose a display for your whole screen, or the desktop picker to select a game \
+                 window when recording starts.",
+                t.text_secondary,
+            ),
+        ],
+    ));
+    body = body.child(audio_settings(t, kit, s, caps, capture, overlays));
+    body = body.child(settings_group(
+        t,
+        "Save key",
+        [
+            settings_row(t, "Global save key", primary_save_key_button(kit, s)),
+            settings_message(
+                "The primary key saves the full replay buffer. Click the field and press the \
+                 combination you want; the desktop registers it.",
+                t.text_secondary,
+            ),
+        ],
+    ));
+    body
+}
+
+fn onboarding_try(t: &tok::Theme, kit: &Kit, s: &State) -> El {
+    let ready = s.onboarding_buffer_ready();
+    let running = s.running();
+    let session = s.capture_mode().is_session();
+    let available = s.available_seconds();
+    let total = s.buffer_seconds();
+    let mut body = col().key("onboarding-try").w_full().gap(12.0).child(
+        text(
+            "Press your save key while you play, or use Save in the Recording menu above. The \
+             clip appears in the library as soon as the recorder confirms it.",
+        )
+        .font(type_::BODY)
+        .color(t.text_secondary)
+        .wrap(),
+    );
+    let primary = s.displayed_shortcuts().into_iter().find(|shortcut| shortcut.is_primary());
+    if let Some(primary) = primary {
+        let keys = primary
+            .trigger
+            .parse::<rune::Shortcut>()
+            .map_or_else(|_| vec![primary.trigger.clone()], |shortcut| shortcut.keycaps());
+        if !keys.is_empty() {
+            body = body.child(
+                row()
+                    .gap(10.0)
+                    .center_y()
+                    .child(text("Your save key").font(type_::LABEL).color(t.text))
+                    .child(Keybind::new(&keys).build(kit).key("onboarding-save-key")),
+            );
+        }
+    }
+
+    let (badge, variant, message) = if ready {
+        (
+            "Ready",
+            BadgeVariant::Success,
+            format!(
+                "The buffer holds {} of {} of history. Save a test clip now, or continue and \
+                 save from inside a game.",
+                duration_label(f64::from(available)),
+                duration_label(f64::from(total))
+            ),
+        )
+    } else if session {
+        (
+            "No replay buffer",
+            BadgeVariant::Warning,
+            "Full session mode writes one file continuously and has no replay to save. Switch to \
+             Replay buffer in Settings → Recording to use the save key."
+                .to_owned(),
+        )
+    } else if s.status() == CaptureStatus::Failed {
+        (
+            "Failed",
+            BadgeVariant::Danger,
+            "The recorder stopped with an error. Fix it from the Recording menu above, then come \
+             back to this step."
+                .to_owned(),
+        )
+    } else if s.status() == CaptureStatus::Saving {
+        (
+            "Saving",
+            BadgeVariant::Subtle,
+            "The recorder is finishing the test clip. The library updates as soon as it confirms \
+             the save."
+                .to_owned(),
+        )
+    } else if running {
+        (
+            "Filling",
+            BadgeVariant::Subtle,
+            "The replay buffer is warming up. Waiting for the first seconds of history; this \
+             screen updates by itself."
+                .to_owned(),
+        )
+    } else {
+        (
+            "Not running",
+            BadgeVariant::Warning,
+            "The replay buffer is not running yet. Start it from the Recording menu above; this \
+             screen updates as soon as it holds a few seconds."
+                .to_owned(),
+        )
+    };
+    let mut buffer = col()
+        .key(if ready { "onboarding-buffer-ready" } else { "onboarding-buffer-wait" })
+        .w_full()
+        .padding(16.0)
+        .gap(10.0)
+        .fill(t.bg)
+        .radius(kit.radius.md)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(text("Replay buffer").font(type_::LABEL).color(t.text))
+                .child(Badge::new(badge).variant(variant).build(kit)),
+        )
+        .child(
+            Progress::new(Some(s.buffer_fraction()))
+                .build(kit)
+                .key("onboarding-buffer-progress"),
+        )
+        .child(text(message).font(type_::BODY).color(t.text_secondary).wrap());
+    if ready {
+        let label = if s.pending == Some(Pending::Save) { "Saving…" } else { "Save a test clip" };
+        buffer = buffer.child(
+            row().w_full().justify_end().child(
+                Button::new(label)
+                    .variant(ButtonVariant::Submit)
+                    .disabled(!s.can_save())
+                    .on_press(State::onboarding_test_save)
+                    .build(kit)
+                    .key("onboarding-test-save"),
+            ),
+        );
+    }
+    body = body.child(buffer);
+    if let Some(notice) = &s.notice {
+        body = body.child(notice_bar(kit, notice));
+    }
+    body
+}
+
+fn onboarding_done(t: &tok::Theme, s: &State) -> El {
+    let mut rows = Vec::new();
+    if let Some(defaults) = &s.defaults {
+        let target = s.capabilities.as_ref().and_then(|caps| {
+            caps.capture_targets
+                .iter()
+                .find(|target| target.id == defaults.capture.target_id)
+                .map(|target| target.label.clone())
+        });
+        rows.push(settings_value(
+            t,
+            "Capture target",
+            target.unwrap_or_else(|| {
+                if defaults.capture.target_id.is_empty() {
+                    "Not selected".into()
+                } else {
+                    defaults.capture.target_id.clone()
+                }
+            }),
+        ));
+        rows.push(settings_value(
+            t,
+            "Audio sources",
+            match defaults.capture.audio_source_ids.len() {
+                0 => "None selected".into(),
+                1 => "1 source".into(),
+                count => format!("{count} sources"),
+            },
+        ));
+    }
+    let key = s
+        .displayed_shortcuts()
+        .into_iter()
+        .find(|shortcut| shortcut.is_primary())
+        .map(|shortcut| shortcut.trigger)
+        .unwrap_or_else(|| "Not registered".into());
+    rows.push(settings_value(t, "Save key", key));
+    col()
+        .key("onboarding-done")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text(
+                "You can start the replay buffer from the Recording menu above. Everything here, \
+                 including this walkthrough, stays available in Settings.",
+            )
+            .font(type_::BODY)
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(settings_group(t, "Your setup", rows))
+}
+
+fn onboarding_footer(kit: &Kit, step: OnboardingStep) -> El {
+    let mut actions = row().w_full().justify_end().gap(8.0).center_y();
+    if step.previous().is_some() {
+        actions = actions.child(
+            Button::new("Back")
+                .variant(ButtonVariant::Ghost)
+                .on_press(State::back_onboarding)
+                .build(kit)
+                .key("onboarding-back"),
+        );
+    }
+    let label = match step {
+        OnboardingStep::Welcome => "Get started",
+        OnboardingStep::Done => "Open the library",
+        OnboardingStep::Setup | OnboardingStep::Try => "Continue",
+    };
+    actions.child(
+        Button::new(label)
+            .variant(ButtonVariant::Submit)
+            .on_press(State::advance_onboarding)
+            .build(kit)
+            .key("onboarding-next"),
+    )
+}
 
 fn settings_group(t: &tok::Theme, title: &str, rows: impl IntoIterator<Item = El>) -> El {
     let mut card =
@@ -3011,6 +3449,7 @@ fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El 
             &[
                 ("Refresh devices", ""),
                 ("Engine", "version"),
+                ("First-run setup", "onboarding walkthrough setup again welcome"),
                 (
                     "Updates",
                     "update release feed version check notify skip channel stable dev automatic",
@@ -3211,12 +3650,13 @@ fn shortcut_seconds_select(
         .build(kit, overlays)
 }
 
-fn settings_desktop(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+/// The primary full-buffer save key. Shared by Settings → Desktop and the first-run setup so
+/// both record the same shortcut through the same capture state.
+fn primary_save_key_button(kit: &Kit, s: &State) -> El {
     let desktop = s.desktop.as_ref();
     let pending = desktop.is_some_and(|status| status.shortcut_pending);
     let online = s.connection == Connection::Ready;
-    let displayed = s.displayed_shortcuts();
-    let primary = displayed.iter().find(|shortcut| shortcut.is_primary()).cloned();
+    let primary = s.displayed_shortcuts().into_iter().find(|shortcut| shortcut.is_primary());
     let primary_trigger = primary.as_ref().map(|shortcut| shortcut.trigger.as_str());
     let primary_keys = primary_trigger.map_or_else(Vec::new, |trigger| {
         trigger
@@ -3231,7 +3671,7 @@ fn settings_desktop(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>
     };
     let field_label = if capturing_primary { "Press shortcut" } else { "Not registered" };
     let field_keycaps = (!field_keys.is_empty()).then(|| Keybind::new(&field_keys).build(kit));
-    let recorder = Button::new(format!(
+    Button::new(format!(
         "Save replay shortcut, {}",
         if field_keys.is_empty() { field_label.to_owned() } else { field_keys.join(" ") }
     ))
@@ -3247,11 +3687,17 @@ fn settings_desktop(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>
     .key("configure-save-key")
     .w(218.0)
     .h(32.0)
-    .justify_start();
+    .justify_start()
+}
 
+fn settings_desktop(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+    let desktop = s.desktop.as_ref();
+    let pending = desktop.is_some_and(|status| status.shortcut_pending);
+    let online = s.connection == Connection::Ready;
+    let displayed = s.displayed_shortcuts();
     let any_saved = desktop.is_some_and(|status| !status.shortcuts.is_empty());
     let mut shortcuts = vec![
-        settings_row(t, "Global save key", recorder),
+        settings_row(t, "Global save key", primary_save_key_button(kit, s)),
         settings_message(
             "The primary key saves the full replay buffer. Clip keys save only their chosen length.",
             t.text_secondary,
@@ -3456,6 +3902,22 @@ fn settings_environment(t: &tok::Theme, kit: &Kit, s: &State) -> El {
         environment_rows.push(settings_message(error, tok::accent(2, true)));
     }
 
+    let setup_rows = vec![
+        settings_row(
+            t,
+            "First-run setup",
+            Button::new("Run setup again")
+                .on_press(State::run_setup_again)
+                .build(kit)
+                .key("settings-run-onboarding"),
+        ),
+        settings_message(
+            "Walk through capture, audio and the save key again. Saved clips and existing \
+             settings are left as they are.",
+            t.text_secondary,
+        ),
+    ];
+
     let mut update_rows = Vec::new();
     if let Some(status) = &s.update_status {
         let channel_labels: Vec<&str> =
@@ -3602,6 +4064,7 @@ fn settings_environment(t: &tok::Theme, kit: &Kit, s: &State) -> El {
         .w_full()
         .gap(12.0)
         .child(settings_group(t, "Environment", environment_rows))
+        .child(settings_group(t, "Setup", setup_rows).key("settings-setup"))
         .child(settings_group(t, "Updates", update_rows).key("settings-updates"));
     if let Some(status) = &s.update_status {
         page = page.child(release_notes_group(t, kit, s, status).key("settings-whats-new"));

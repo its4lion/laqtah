@@ -19,7 +19,7 @@ use laqtah_contract::{
 };
 use laqtah_ipc::ui_instance::{Instance, Request, Target};
 use rune::AppSpec;
-use state::{Connection, Startup, State};
+use state::{Connection, OnboardingStep, Startup, State};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -95,9 +95,14 @@ pub fn run(startup: Startup, argv: Vec<String>) -> Result<()> {
 
     let handle = app.handle();
     let init_handle = handle.clone();
+    let show_onboarding =
+        !headless && !laqtah_storage::onboarding::OnboardingRecord::load().completed;
     let app = app.init(move || {
         let mut state = State::new(state_bridge, state_startup, Some(init_handle));
         state.persist_edits = !headless;
+        if show_onboarding {
+            state.begin_onboarding();
+        }
         state
     });
     if !headless {
@@ -275,6 +280,10 @@ const SCENES: &[Scene] = &[
         *s = sample_settings();
         s.settings_section = state::SettingsSection::Desktop;
     }),
+    ("onboarding-welcome", |s| *s = sample_onboarding(OnboardingStep::Welcome)),
+    ("onboarding-setup", |s| *s = sample_onboarding(OnboardingStep::Setup)),
+    ("onboarding-try", |s| *s = sample_onboarding(OnboardingStep::Try)),
+    ("onboarding-done", |s| *s = sample_onboarding(OnboardingStep::Done)),
     ("recording-game-window", |s| {
         *s = sample_settings();
         s.view = state::View::Library;
@@ -306,6 +315,19 @@ fn sample_empty_library() -> State {
 fn sample_library() -> State {
     let mut state = sample_empty_library();
     state.clips = sample_clips();
+    state
+}
+
+fn sample_onboarding(step: OnboardingStep) -> State {
+    let mut state = sample_empty_library();
+    let sample = sample_settings();
+    state.capabilities = sample.capabilities;
+    state.defaults = sample.defaults;
+    state.onboarding = Some(step);
+    state.view = state::View::Library;
+    if step == OnboardingStep::Try {
+        state.capture = Some(capture(CaptureStatus::Ready));
+    }
     state
 }
 
@@ -688,6 +710,104 @@ mod tests {
         assert!(is_headless(&["--script".into(), "run.json".into()]));
         assert!(!is_headless(&["--script".into(), "run.json".into(), "--native".into()]));
         assert!(!is_headless(&[]));
+    }
+
+    #[test]
+    fn first_launch_opens_onboarding_and_skip_persists_once() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.begin_onboarding();
+        assert_eq!(state.onboarding, Some(OnboardingStep::Welcome));
+
+        let mut calls = 0;
+        let mut skipped = None;
+        state.finish_onboarding_with(true, |skip| {
+            calls += 1;
+            skipped = Some(skip);
+            Ok(())
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(skipped, Some(true));
+        assert_eq!(state.onboarding, None);
+        assert_eq!(state.view, state::View::Library);
+    }
+
+    #[test]
+    fn finishing_the_last_step_persists_completion_and_returns_to_the_library() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.begin_onboarding();
+        state.advance_onboarding();
+        assert_eq!(state.onboarding, Some(OnboardingStep::Setup));
+        state.advance_onboarding();
+        assert_eq!(state.onboarding, Some(OnboardingStep::Try));
+        state.advance_onboarding();
+        assert_eq!(state.onboarding, Some(OnboardingStep::Done));
+        state.back_onboarding();
+        assert_eq!(state.onboarding, Some(OnboardingStep::Try));
+
+        let mut completed = None;
+        state.finish_onboarding_with(false, |skip| {
+            completed = Some(skip);
+            Ok(())
+        });
+        assert_eq!(completed, Some(false));
+        assert_eq!(state.onboarding, None);
+        assert_eq!(state.view, state::View::Library);
+    }
+
+    #[test]
+    fn settings_can_reopen_the_onboarding_flow() {
+        let mut state = sample_settings();
+        state.settings_section = state::SettingsSection::Environment;
+        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("settings-run-onboarding").is_some());
+        click(&mut rt, "settings-run-onboarding");
+        assert_eq!(rt.state.onboarding, Some(OnboardingStep::Welcome));
+        assert!(rt.find("onboarding-welcome").is_some());
+        assert!(rt.find("settings-run-onboarding").is_none());
+    }
+
+    #[test]
+    fn every_onboarding_step_renders_with_its_own_controls() {
+        for (step, key) in [
+            (OnboardingStep::Welcome, "onboarding-welcome"),
+            (OnboardingStep::Setup, "onboarding-setup"),
+            (OnboardingStep::Try, "onboarding-try"),
+            (OnboardingStep::Done, "onboarding-done"),
+        ] {
+            let mut rt = Runtime::new(
+                sample_onboarding(step),
+                view::view,
+                (1180.0, 760.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            assert!(rt.find(key).is_some(), "{step:?} renders its body");
+            assert!(rt.find("onboarding-skip").is_some(), "{step:?} can be skipped");
+            assert!(rt.find("onboarding-next").is_some(), "{step:?} can continue");
+        }
+    }
+
+    #[test]
+    fn try_step_offers_a_save_only_when_the_buffer_has_history() {
+        let (mut state, actions) = connected(CaptureStatus::Ready);
+        state.defaults = sample_settings().defaults;
+        state.begin_onboarding();
+        state.onboarding = Some(OnboardingStep::Try);
+        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("onboarding-buffer-ready").is_some());
+        assert!(rt.find("onboarding-buffer-wait").is_none());
+        click(&mut rt, "onboarding-test-save");
+        assert_eq!(actions.try_recv(), Ok(Action::Save(Some(30))));
+
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.begin_onboarding();
+        state.onboarding = Some(OnboardingStep::Try);
+        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("onboarding-buffer-wait").is_some());
+        assert!(rt.find("onboarding-test-save").is_none(), "no empty test save is offered");
     }
 
     fn click(rt: &mut Runtime<State>, key: &str) {

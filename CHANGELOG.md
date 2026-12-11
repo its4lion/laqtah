@@ -6,6 +6,15 @@ release.
 
 ## [Unreleased]
 
+### First-run setup
+
+- A four-step introduction on first launch: Welcome, Setup, Try and Done.
+- Setup reuses the existing capture target, audio source and save key controls.
+- Try explains saving and offers a test save once the replay buffer holds history; it never
+  starts a recording or plays audio.
+- Skip is available at every step. The choice is remembered in the app config directory, and
+  Settings → Environment can run the setup again.
+
 ### Updates
 
 - The update feed now defaults to the public GitHub feed and carries both Stable and Dev
