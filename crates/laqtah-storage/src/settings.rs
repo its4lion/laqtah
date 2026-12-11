@@ -121,6 +121,10 @@ pub struct StoredSettings {
     /// field and start with the sound enabled.
     #[serde(default = "save_sound_default")]
     pub save_sound: bool,
+    /// Start the background recorder and tray at desktop login. Old settings have no field and
+    /// stay off.
+    #[serde(default)]
+    pub autostart: bool,
     /// The library may grow to this many gigabytes before the oldest clips are removed.
     /// Zero disables automatic cleanup; favorites are never removed.
     #[serde(default)]
@@ -155,6 +159,7 @@ impl Default for StoredSettings {
             auto_record: false,
             save_seconds: None,
             save_sound: true,
+            autostart: false,
             keep_gb: 0,
             updater: UpdaterSettings::default(),
         }
@@ -239,6 +244,7 @@ impl StoredSettings {
             auto_record,
             save_seconds,
             save_sound,
+            autostart,
             keep_gb,
             updater
         );
@@ -538,6 +544,39 @@ mod tests {
         desired.merge_into(&before, &mut latest);
         assert!(latest.auto_record);
         assert!(!latest.save_sound);
+    }
+
+    #[test]
+    fn autostart_survives_the_settings_round_trip_and_old_files_stay_off() {
+        let stored = StoredSettings { autostart: true, ..Default::default() };
+        let restored: StoredSettings =
+            serde_json::from_str(&serde_json::to_string(&stored).unwrap()).unwrap();
+        assert!(restored.autostart);
+
+        let mut value = serde_json::to_value(StoredSettings::default()).unwrap();
+        value.as_object_mut().unwrap().remove("autostart");
+        let old: StoredSettings = serde_json::from_value(value).unwrap();
+        assert!(!old.autostart);
+
+        let root = std::env::temp_dir().join(crate::storage::new_clip_id());
+        let saved = StoredSettings::update_in(&root, &StoredSettings::default(), |stored| {
+            stored.autostart = true
+        })
+        .unwrap();
+        assert!(saved.autostart);
+        let reloaded: StoredSettings = storage::read_json(&root.join(FILE)).unwrap();
+        assert!(reloaded.autostart);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_stale_window_does_not_undo_an_autostart_change() {
+        let before = StoredSettings::default();
+        let desired = StoredSettings { autostart: true, ..before.clone() };
+        let mut latest = StoredSettings { auto_record: true, ..before.clone() };
+        desired.merge_into(&before, &mut latest);
+        assert!(latest.auto_record);
+        assert!(latest.autostart);
     }
 
     #[test]

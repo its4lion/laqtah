@@ -207,11 +207,31 @@ impl Controller {
         }
         let stored_shortcuts =
             laqtah_storage::shortcuts::StoredShortcuts::load().unwrap_or_default();
-        let save_sound = laqtah_storage::settings::StoredSettings::load()
-            .is_none_or(|settings| settings.save_sound);
+        let stored_settings = laqtah_storage::settings::StoredSettings::load();
+        let save_sound = stored_settings.as_ref().is_none_or(|settings| settings.save_sound);
+        // An enabled preference is applied again on every start. A failed write is reported in
+        // the desktop status and never keeps the recorder from running.
+        let autostart_preference =
+            stored_settings.as_ref().is_some_and(|settings| settings.autostart);
+        let mut autostart = false;
+        let mut autostart_error = None;
+        if autostart_preference && std::env::var_os("CLIP_TEST_MODE").is_none() {
+            match crate::desktop::set_autostart(true) {
+                Ok(()) => autostart = true,
+                Err(error) => {
+                    let message = format!(
+                        "Start at login is on, but the autostart entry could not be written: {error:#}. Turn Start at login off and on to retry."
+                    );
+                    eprintln!("{message}");
+                    autostart_error = Some(message);
+                }
+            }
+        }
         let mut desktop = DesktopStatus {
             shortcut_disabled: stored_shortcuts.disabled,
             save_sound,
+            autostart,
+            autostart_error,
             ..Default::default()
         };
         desktop.set_shortcuts(stored_shortcuts.active());
@@ -1007,6 +1027,27 @@ impl Controller {
                 status.save_sound = enabled;
                 Ok(Reply::Desktop { status: status.clone() })
             }
+            Command::SetAutostart { enabled } => {
+                // Apply the platform entry first; a refused write must not be persisted as an
+                // enabled preference. The status keeps the specific reason for Settings.
+                crate::desktop::set_autostart(enabled).map_err(|error| {
+                    if let Ok(mut status) = self.desktop.lock() {
+                        status.autostart_error =
+                            Some(format!("Start at login could not be changed: {error:#}"));
+                    }
+                    anyhow::anyhow!("Start at login could not be changed: {error:#}")
+                })?;
+                {
+                    let mut status =
+                        self.desktop.lock().map_err(|_| anyhow::anyhow!("Desktop unavailable"))?;
+                    status.autostart = enabled;
+                    status.autostart_error = None;
+                }
+                self.change_defaults(|stored| stored.autostart = enabled)?;
+                let status =
+                    self.desktop.lock().map_err(|_| anyhow::anyhow!("Desktop unavailable"))?;
+                Ok(Reply::Desktop { status: status.clone() })
+            }
             Command::Shutdown => self.shutdown(),
         })();
         let reply = result.unwrap_or_else(|e| Reply::Error { message: format!("{e:#}") });
@@ -1108,6 +1149,7 @@ impl Controller {
         options_before.keep_gb = desired.keep_gb;
         options_before.save_seconds = desired.save_seconds;
         options_before.save_sound = desired.save_sound;
+        options_before.autostart = desired.autostart;
         options_before.updater = desired.updater.clone();
         options_before.audio_volumes = desired.audio_volumes.clone();
         let active = self.state.lock().map_err(|_| anyhow::anyhow!("State unavailable"))?.status;

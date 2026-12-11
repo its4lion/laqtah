@@ -6,11 +6,20 @@ release.
 
 ## [Unreleased]
 
+### Desktop
+
+- Settings now offers **Start at login**, which starts the recorder and tray quietly after login
+  instead of opening another window.
+- Settings → Environment has an **About** section with the running Laqtah and contract versions,
+  the capture engine and the library root.
+
 ### Updates
 
 - The update feed now defaults to the public GitHub feed and carries both Stable and Dev
   releases.
 - Dev builds show the changes since the running build, with links to the merged pull requests.
+- A release with a human-readable notes page offers **Open full notes**; a JSON dev-notes feed is
+  not opened as a page.
 
 ## [0.1.0] - 2026-12-10
 

@@ -626,9 +626,11 @@ fn apps_empty_state(t: &tok::Theme, kit: &Kit, disabled: bool, locked: bool) -> 
         )
 }
 
-// TODO: resolve real desktop-entry icons for applications once the capture contract carries an
-// icon id or path. Today `AudioSource` exposes only id/label/kind, so every app uses this generic
-// window glyph. No per-app artwork is invented.
+// Deferred on purpose: real desktop-entry icons need a validated icon id or path in the capture
+// contract. Today an application source is an audio-server label (`app:Firefox`), not a
+// desktop-entry basename, and `AudioSource` exposes only id/label/kind. Guessing an icon from the
+// label would show the wrong artwork for some applications, so every app keeps this generic
+// window glyph until discovery can provide a validated icon identity.
 fn app_icon(kit: &Kit, source: &Source) -> El {
     el().key(format!("settings-audio-app-icon-{}", source.id))
         .size(30.0, 30.0)

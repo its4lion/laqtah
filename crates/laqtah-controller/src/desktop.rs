@@ -8,9 +8,11 @@ use std::sync::{
     Arc, Mutex, Weak,
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
+mod autostart;
 mod kde;
 mod notifications;
 mod tray;
+pub use autostart::set_autostart;
 pub(crate) use notifications::{Feedback, Notice};
 pub use tray::tray;
 

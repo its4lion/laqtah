@@ -920,23 +920,23 @@ fn copy_wide(target: &mut [u16], value: &str) {
 }
 
 /// Adds or removes the per-user autostart value under the Windows Run key.
+///
+/// The entry starts `controller run`, which keeps the recorder and tray alive without opening a
+/// visible window at login.
 pub fn set_autostart(enabled: bool) -> Result<()> {
     let exe = std::env::current_exe().context("Could not find the Laqtah executable")?;
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    let status = if enabled {
-        std::process::Command::new("reg")
-            .args(["add", key, "/v", "Laqtah", "/t", "REG_SZ", "/d"])
-            .arg(exe)
-            .args(["/f"])
-            .creation_flags(0x0800_0000)
-            .status()
+    let mut command = std::process::Command::new("reg");
+    if enabled {
+        let value = format!("\"{}\" controller run", exe.display());
+        command.args(["add", key, "/v", "Laqtah", "/t", "REG_SZ", "/d", value.as_str(), "/f"]);
     } else {
-        std::process::Command::new("reg")
-            .args(["delete", key, "/v", "Laqtah", "/f"])
-            .creation_flags(0x0800_0000)
-            .status()
+        command.args(["delete", key, "/v", "Laqtah", "/f"]);
     }
-    .context("Could not update the per-user autostart entry")?;
+    let status = command
+        .creation_flags(0x0800_0000)
+        .status()
+        .context("Could not update the per-user autostart entry")?;
     if status.success() { Ok(()) } else { bail!("Windows refused the per-user autostart update") }
 }
 
