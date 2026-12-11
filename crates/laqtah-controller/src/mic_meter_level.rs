@@ -8,6 +8,7 @@
 pub(crate) const LEVEL_FLOOR_DB: f32 = -60.0;
 
 /// Parses little-endian signed 16-bit PCM, ignoring an incomplete trailing byte.
+#[cfg(unix)]
 pub(crate) fn samples_from_le<'samples>(
     raw: &[u8],
     samples: &'samples mut [i16],
@@ -64,6 +65,7 @@ impl SmoothLevel {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn little_endian_pcm_is_parsed_and_an_odd_tail_is_ignored() {
         let mut samples = [0i16; 8];

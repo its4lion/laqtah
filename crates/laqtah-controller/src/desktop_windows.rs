@@ -41,7 +41,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
     IShellLinkW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+    NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
     SetCurrentProcessExplicitAppUserModelID, Shell_NotifyIconW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -1020,10 +1020,7 @@ mod tests {
 
     #[test]
     fn toast_text_is_xml_escaped() {
-        assert_eq!(
-            xml_escape("A & B <tag> \"quote\""),
-            "A &amp; B &lt;tag&gt; &quot;quote&quot;"
-        );
+        assert_eq!(xml_escape("A & B <tag> \"quote\""), "A &amp; B &lt;tag&gt; &quot;quote&quot;");
     }
 
     #[test]

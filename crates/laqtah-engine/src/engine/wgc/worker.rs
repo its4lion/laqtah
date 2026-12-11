@@ -216,9 +216,7 @@ fn start(
     };
     let output = match &session {
         Some(session) => Output::Session { path: session.path.clone() },
-        None => Output::Replay {
-            ring: ring.clone().context("The replay ring was not created")?,
-        },
+        None => Output::Replay { ring: ring.clone().context("The replay ring was not created")? },
     };
 
     let mut parts = Parts::default();
@@ -456,10 +454,8 @@ fn save(session: &Session, seconds: Option<u64>) -> Result<PathBuf> {
     if session.shared.stop_requested() {
         bail!("The capture is no longer running; start it again before saving");
     }
-    let ring = session
-        .ring
-        .as_ref()
-        .context("The replay buffer is not available for this capture")?;
+    let ring =
+        session.ring.as_ref().context("The replay buffer is not available for this capture")?;
     let (ffmpeg, ffprobe) = encoder::ensure_sidecars()?;
     let expected = session.sources.len() + usize::from(session.mix_first);
     let ring = ring.lock().map_err(|_| anyhow!("The replay buffer lock was poisoned"))?;

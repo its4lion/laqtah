@@ -90,8 +90,7 @@ struct LiveSavePipeline;
 impl SavePipeline for LiveSavePipeline {
     fn finish(&self, context: SaveContext, saved: Result<SaveOutcome>) -> Result<SaveCompletion> {
         let save = saved.map_err(|error| anyhow::anyhow!(save_failure_message(&error)))?;
-        let info =
-            laqtah_media::media::probe(&laqtah_media::tools::ffprobe(), &save.path)?;
+        let info = laqtah_media::media::probe(&laqtah_media::tools::ffprobe(), &save.path)?;
         if !context.mixed
             && !context.captures_audio_gain
             && let Some(settings) = context.settings.as_ref()

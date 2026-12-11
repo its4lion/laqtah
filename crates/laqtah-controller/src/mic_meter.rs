@@ -408,7 +408,11 @@ fn resolved_device(id: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// A fake child proves idle stop, restart and device-change replacement without audio.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fake child proves idle stop, restart and device-change replacement without audio.
     #[test]
     fn the_worker_kills_the_child_after_idle_and_restarts_it_on_a_new_device() {
         use std::process::Stdio;

@@ -195,10 +195,8 @@ fn load_text(source: &str, what: &str) -> Result<String> {
 fn local_path(source: &str) -> std::path::PathBuf {
     let raw = source.strip_prefix("file://").unwrap_or(source);
     #[cfg(windows)]
-    let raw = raw
-        .strip_prefix('/')
-        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
-        .unwrap_or(raw);
+    let raw =
+        raw.strip_prefix('/').filter(|rest| rest.as_bytes().get(1) == Some(&b':')).unwrap_or(raw);
     std::path::PathBuf::from(raw)
 }
 
@@ -509,10 +507,7 @@ mod tests {
                 local_path("file:///tmp/release.json"),
                 std::path::Path::new("/tmp/release.json")
             );
-            assert_eq!(
-                local_path("/tmp/release.json"),
-                std::path::Path::new("/tmp/release.json")
-            );
+            assert_eq!(local_path("/tmp/release.json"), std::path::Path::new("/tmp/release.json"));
         }
         #[cfg(windows)]
         {

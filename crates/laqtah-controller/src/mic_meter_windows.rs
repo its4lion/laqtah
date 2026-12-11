@@ -272,10 +272,10 @@ impl MeterDevice {
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
                 .context("WASAPI device enumeration is unavailable")?;
         let device = match &spec {
-            SourceSpec::DefaultInput => unsafe {
-                enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)
+            SourceSpec::DefaultInput => {
+                unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
+                    .context("No default microphone is available")?
             }
-            .context("No default microphone is available")?,
             SourceSpec::Endpoint(endpoint) => {
                 let wide_id = wide(endpoint);
                 unsafe { enumerator.GetDevice(pcwstr(&wide_id)) }.with_context(|| {
@@ -452,7 +452,9 @@ fn parse_format(owned: &[u8]) -> Result<PcmFormat> {
         bail!("The selected microphone uses an unsupported sample format");
     }
     if !matches!((is_float, bits), (true, 32) | (false, 16) | (false, 32)) {
-        bail!("The selected microphone uses {bits}-bit samples; 16-bit PCM and 32-bit float are supported");
+        bail!(
+            "The selected microphone uses {bits}-bit samples; 16-bit PCM and 32-bit float are supported"
+        );
     }
     Ok(PcmFormat {
         channels: base.nChannels.max(1),
@@ -477,10 +479,7 @@ mod tests {
     #[test]
     fn only_the_selected_default_or_named_microphone_is_accepted() {
         assert!(matches!(SourceSpec::parse("default_input"), Ok(SourceSpec::DefaultInput)));
-        assert!(matches!(
-            SourceSpec::parse("wasapi:default-input"),
-            Ok(SourceSpec::DefaultInput)
-        ));
+        assert!(matches!(SourceSpec::parse("wasapi:default-input"), Ok(SourceSpec::DefaultInput)));
         match SourceSpec::parse("wasapi:input:{0.0.1.00000000}.{mic}") {
             Ok(SourceSpec::Endpoint(id)) => {
                 assert_eq!(id, "{0.0.1.00000000}.{mic}");
@@ -503,11 +502,7 @@ mod tests {
         let mut converted = [0i16; 8];
         let shared = Shared {
             gate: Mutex::new(()),
-            requested: Mutex::new(Requested {
-                id: String::new(),
-                generation: 0,
-                last_poll: None,
-            }),
+            requested: Mutex::new(Requested { id: String::new(), generation: 0, last_poll: None }),
             level: AtomicU8::new(0),
             reason: Mutex::new(None),
             smoothing: Mutex::new(SmoothLevel::default()),

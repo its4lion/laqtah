@@ -900,7 +900,8 @@ impl Controller {
                             if let Ok(mut job) = self.job.lock() {
                                 job.progress = p;
                             }
-                        })?;
+                        },
+                    )?;
                     Ok((dest, seconds))
                 })();
                 let mut job = self.job.lock().map_err(|_| anyhow::anyhow!("Job unavailable"))?;

@@ -147,9 +147,7 @@ impl Recorder for WgcRecorder {
         self.mix_first = false;
         self.mode = CaptureMode::Replay;
         self.session_path = None;
-        result.map(|path| {
-            path.map(|path| SaveOutcome { path, reply_latency: started.elapsed() })
-        })
+        result.map(|path| path.map(|path| SaveOutcome { path, reply_latency: started.elapsed() }))
     }
 
     fn is_running(&mut self) -> bool {

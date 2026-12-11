@@ -85,13 +85,9 @@ impl Encoder {
         );
         let output_file = match &session_path {
             Some(path) => Some(
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)
-                    .with_context(|| {
-                        format!("Could not create the full-session file at {}", path.display())
-                    })?,
+                std::fs::OpenOptions::new().write(true).create_new(true).open(path).with_context(
+                    || format!("Could not create the full-session file at {}", path.display()),
+                )?,
             ),
             None => None,
         };
@@ -202,10 +198,8 @@ impl Encoder {
     /// Finalizes a full session: closes its inputs, waits for FFmpeg to write the trailer, and
     /// returns the intermediate Matroska file. A timeout or nonzero exit keeps the file.
     pub(super) fn finish_session(mut self) -> Result<PathBuf> {
-        let path = self
-            .session_path
-            .take()
-            .context("This capture is not a full-session recorder")?;
+        let path =
+            self.session_path.take().context("This capture is not a full-session recorder")?;
         self.stopping.store(true, Ordering::Release);
         drop(self.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(30);
