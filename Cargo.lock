@@ -1867,6 +1867,7 @@ dependencies = [
  "laqtah-contract",
  "laqtah-ipc",
  "laqtah-media",
+ "laqtah-storage",
  "rune",
  "rune-kit",
  "rune-theme-opencode",
