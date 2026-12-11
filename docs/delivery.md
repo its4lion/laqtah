@@ -63,7 +63,7 @@ Goal: save correctly from the tray/shortcut without requiring the editor.
 | Package | Ownership boundary | Dependencies |
 | --- | --- | --- |
 | R2.1 — Linux GSR adapter | GSR supervision, private socket, discovery, source mapping, completion/error translation. **Done on Linux**, now behind the `Recorder` contract in `crates/laqtah-engine/src/engine/` | M0 Linux gate + M1 contracts |
-| R2.2 — Windows WGC adapter | WGC/WASAPI lifetime, FFmpeg supervision, encoded-fragment replay ring, save/remux, completion/error translation. Implemented in source behind the same contract (`crates/laqtah-engine/src/engine/wgc/`, `#[cfg(windows)]`); see [windows.md](windows.md) — type-checked only, not validated, no support claimed | M0 Windows gate + M1 contracts |
+| R2.2 — Windows WGC adapter | WGC/WASAPI lifetime, FFmpeg supervision, encoded-fragment RAM/disk replay ring, full-session Matroska writer, save/remux, Settings microphone meter, bundled-sidecar resolution and completion/error translation. Implemented in source behind the same contract (`crates/laqtah-engine/src/engine/wgc/`, `#[cfg(windows)]`); see [windows.md](windows.md) — type-checked only, not validated, no support claimed | M0 Windows gate + M1 contracts |
 | R2.3 — Controller integration | Shared state machine, shortcut ownership, buffer/config transitions, settings, notifications, single instance | R2.1/R2.2 events; shared contract owned centrally |
 | R2.4 — Clip finalization | IDs, track metadata, safe file organization, best-effort game tags, rebuildable index | Save results and approved data contract |
 

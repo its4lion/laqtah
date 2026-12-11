@@ -25,7 +25,7 @@ impl Video {
             ((clip.height as f64 * width as f64 / clip.width.max(1) as f64).round() as u32).max(2)
                 / 2
                 * 2;
-        let mut child = Command::new("ffmpeg")
+        let mut child = Command::new(crate::tools::ffmpeg())
             .args(["-v", "error", "-nostdin", "-threads", "2", "-ss", &at.to_string(), "-i"])
             .arg(&clip.path)
             .args([

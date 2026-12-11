@@ -2195,12 +2195,10 @@ fn recording_settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<E
         ),
     ));
     if !session_supported {
-        let note = if cfg!(windows) {
-            "Full session recording is not available on Windows yet; the replay buffer is used."
-        } else {
-            "Full session recording is not available with this capture engine yet."
-        };
-        rows.push(settings_message(note, t.text_secondary));
+        rows.push(settings_message(
+            "Full session recording is not available with this capture engine yet.",
+            t.text_secondary,
+        ));
     }
 
     let targets = caps
@@ -2324,12 +2322,10 @@ fn recording_settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<E
             ),
         ));
         if !disk_supported {
-            let note = if cfg!(windows) {
-                "The Windows replay ring is RAM-only; Disk storage is not available yet."
-            } else {
-                "This capture engine has no Disk replay support; the ring stays in RAM."
-            };
-            rows.push(settings_message(note, t.text_secondary));
+            rows.push(settings_message(
+                "This capture engine has no Disk replay support; the ring stays in RAM.",
+                t.text_secondary,
+            ));
         }
         rows.push(buffer_budget(t, capture, caps.memory.as_ref()));
     }

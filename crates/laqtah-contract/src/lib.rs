@@ -211,8 +211,8 @@ pub struct Capabilities {
     pub replay_seconds_options: Vec<u32>,
     /// Whether the engine can keep a replay buffer in memory.
     pub supports_replay: bool,
-    /// Whether the engine can record one continuous full-session file. Windows is `false`
-    /// until its session path exists; old capability reports load as unsupported.
+    /// Whether the engine can record one continuous full-session file. The Windows WGC adapter
+    /// now has a source implementation; old capability reports load as unsupported.
     #[serde(default)]
     pub supports_session_recording: bool,
     /// Machine RAM and library disk resources. Discovery leaves it empty; the controller fills

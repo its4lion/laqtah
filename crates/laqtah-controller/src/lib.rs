@@ -1,3 +1,6 @@
+/// Platform-independent meter DSP shared by the Linux and Windows pollers.
+mod mic_meter_level;
+
 #[cfg(unix)]
 #[path = "audio_volume.rs"]
 pub mod audio_volume;

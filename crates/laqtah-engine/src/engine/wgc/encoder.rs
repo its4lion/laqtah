@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -29,6 +29,14 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::core::PCWSTR;
 
+/// Where FFmpeg's encoded output goes.
+pub(super) enum Output {
+    /// A fragmented/Matroska stream parsed into the replay ring.
+    Replay { ring: Arc<Mutex<Ring>> },
+    /// One continuous Matroska file for a full session. The file is finalized on stop.
+    Session { path: PathBuf },
+}
+
 /// The bundled FFmpeg child and its encoded-output reader.
 pub(super) struct Encoder {
     child: Child,
@@ -37,7 +45,10 @@ pub(super) struct Encoder {
     stdout_thread: Option<std::thread::JoinHandle<()>>,
     stderr_thread: Option<std::thread::JoinHandle<()>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
-    ring: Arc<Mutex<Ring>>,
+    /// Present for replay captures; `None` for a full session.
+    ring: Option<Arc<Mutex<Ring>>>,
+    /// Present for a full session; the intermediate file FFmpeg writes.
+    session_path: Option<PathBuf>,
     stopping: Arc<AtomicBool>,
 }
 
@@ -49,26 +60,64 @@ impl Encoder {
         input_width: u32,
         input_height: u32,
         audio_inputs: &[AudioInput],
-        ring: Arc<Mutex<Ring>>,
+        output: Output,
         shared: Arc<Shared>,
     ) -> Result<Self> {
-        let encoder = choose_encoder(ffmpeg, settings)?;
+        let (ring, session_path) = match output {
+            Output::Replay { ring } => (Some(ring), None),
+            Output::Session { path } => (None, Some(path)),
+        };
+        // A session always uses Matroska so a forced stop leaves readable clusters. Replay uses
+        // fragmented MP4 except for VP8/VP9, which MP4 cannot carry.
+        let container = if session_path.is_some()
+            || matches!(settings.codec, VideoCodec::Vp8 | VideoCodec::Vp9)
+        {
+            Container::Matroska
+        } else {
+            Container::Fmp4
+        };
+        let encoder = choose_encoder(ffmpeg, settings, container)?;
         let args = ffmpeg_args(settings, input_width, input_height, audio_inputs, encoder);
         // The chosen path is visible to the controller log; a failed start also names it.
         eprintln!(
             "Laqtah Windows video: codec={:?} encoder={} placement={:?} container={:?}",
             settings.codec, encoder.name, settings.encoder, encoder.container
         );
+        let output_file = match &session_path {
+            Some(path) => Some(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .with_context(|| {
+                        format!("Could not create the full-session file at {}", path.display())
+                    })?,
+            ),
+            None => None,
+        };
         let mut command = Command::new(ffmpeg);
         command
             .args(&args)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW.0);
-        let mut child = command.spawn().with_context(|| {
-            format!("Could not start the bundled FFmpeg at {}", ffmpeg.display())
-        })?;
+        match output_file {
+            Some(file) => {
+                command.stdout(Stdio::from(file));
+            }
+            None => {
+                command.stdout(Stdio::piped());
+            }
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                remove_quietly(session_path.as_deref());
+                return Err(error).with_context(|| {
+                    format!("Could not start the bundled FFmpeg at {}", ffmpeg.display())
+                });
+            }
+        };
 
         let job = match Job::new().and_then(|job| {
             let process = HANDLE(child.as_raw_handle());
@@ -79,26 +128,34 @@ impl Encoder {
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                remove_quietly(session_path.as_deref());
                 return Err(error.context("Could not put FFmpeg in its shutdown job object"));
             }
         };
 
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take().context("FFmpeg stdout was not piped")?;
+        let stdout = child.stdout.take();
         let stderr = child.stderr.take().context("FFmpeg stderr was not piped")?;
         let stopping = Arc::new(AtomicBool::new(false));
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
 
-        let stdout_thread = {
-            let ring = ring.clone();
-            let shared = shared.clone();
-            let stopping = stopping.clone();
-            let tail = stderr_tail.clone();
-            let container = encoder.container;
-            std::thread::Builder::new()
-                .name("laqtah-wgc-replay-reader".into())
-                .spawn(move || read_fragments(stdout, ring, shared, stopping, tail, container))
-                .context("Could not start the replay reader")?
+        let stdout_thread = match (stdout, ring.as_ref()) {
+            (Some(stdout), Some(ring)) => {
+                let ring = ring.clone();
+                let shared = shared.clone();
+                let stopping = stopping.clone();
+                let tail = stderr_tail.clone();
+                let container = encoder.container;
+                Some(
+                    std::thread::Builder::new()
+                        .name("laqtah-wgc-replay-reader".into())
+                        .spawn(move || {
+                            read_fragments(stdout, ring, shared, stopping, tail, container)
+                        })
+                        .context("Could not start the replay reader")?,
+                )
+            }
+            _ => None,
         };
         let stderr_thread = {
             let tail = stderr_tail.clone();
@@ -112,12 +169,15 @@ impl Encoder {
         std::thread::sleep(Duration::from_millis(100));
         if let Some(status) = child.try_wait().context("Could not inspect FFmpeg")? {
             stopping.store(true, Ordering::Release);
-            let _ = stdout_thread.join();
+            if let Some(thread) = stdout_thread {
+                let _ = thread.join();
+            }
             let _ = stderr_thread.join();
             let tail = stderr_tail
                 .lock()
                 .map(|tail| tail.iter().cloned().collect::<Vec<_>>().join("\n"))
                 .unwrap_or_default();
+            remove_quietly(session_path.as_deref());
             bail!(
                 "FFmpeg {} ({:?}, {:?}) stopped during startup ({status}): {tail}",
                 encoder.name,
@@ -130,19 +190,75 @@ impl Encoder {
             child,
             stdin,
             job,
-            stdout_thread: Some(stdout_thread),
+            stdout_thread,
             stderr_thread: Some(stderr_thread),
             stderr_tail,
             ring,
+            session_path,
             stopping,
         })
+    }
+
+    /// Finalizes a full session: closes its inputs, waits for FFmpeg to write the trailer, and
+    /// returns the intermediate Matroska file. A timeout or nonzero exit keeps the file.
+    pub(super) fn finish_session(mut self) -> Result<PathBuf> {
+        let path = self
+            .session_path
+            .take()
+            .context("This capture is not a full-session recorder")?;
+        self.stopping.store(true, Ordering::Release);
+        drop(self.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    bail!(
+                        "FFmpeg did not finish writing the full session in time. The unfinished \
+                         file was preserved at {}.",
+                        path.display()
+                    );
+                }
+                Err(error) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return Err(error).with_context(|| {
+                        format!(
+                            "Could not wait for FFmpeg to finish the full session. The unfinished \
+                             file was preserved at {}",
+                            path.display()
+                        )
+                    });
+                }
+            }
+        };
+        if let Some(thread) = self.stdout_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.stderr_thread.take() {
+            let _ = thread.join();
+        }
+        if !status.success() {
+            bail!(
+                "FFmpeg stopped while writing the full session ({status}): {}. The unfinished \
+                 file was preserved at {}.",
+                self.stderr_tail(),
+                path.display()
+            );
+        }
+        Ok(path)
     }
 
     pub(super) fn take_stdin(&mut self) -> Option<ChildStdin> {
         self.stdin.take()
     }
 
-    pub(super) fn ring(&self) -> Arc<Mutex<Ring>> {
+    pub(super) fn ring(&self) -> Option<Arc<Mutex<Ring>>> {
         self.ring.clone()
     }
 
@@ -274,11 +390,11 @@ struct EncoderChoice {
 /// Chooses an encoder that the bundled build lists. `Auto` prefers hardware but may use the
 /// software encoder; `Gpu` never falls back to CPU, and `Cpu` uses only the software encoder.
 /// Availability is confirmed by FFmpeg initialization; startup failures name the choice.
-fn choose_encoder(ffmpeg: &Path, settings: &CaptureSettings) -> Result<EncoderChoice> {
-    let container = match settings.codec {
-        VideoCodec::Vp8 | VideoCodec::Vp9 => Container::Matroska,
-        _ => Container::Fmp4,
-    };
+fn choose_encoder(
+    ffmpeg: &Path,
+    settings: &CaptureSettings,
+    container: Container,
+) -> Result<EncoderChoice> {
     let candidates = encoder_candidates(settings.codec, settings.encoder)?;
     let output = Command::new(ffmpeg)
         .args(["-hide_banner", "-encoders"])
@@ -504,6 +620,13 @@ pub(super) fn remux_and_probe(
     )
 }
 
+/// Removes an intermediate session file after a failed start. Missing is not an error.
+fn remove_quietly(path: Option<&Path>) {
+    if let Some(path) = path {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// A unique save id shared by the snapshot file and the final recording name.
 pub(super) fn save_id() -> String {
     format!(
@@ -517,6 +640,20 @@ pub(super) fn save_id() -> String {
 /// before the existing remux/probe/rename path runs.
 pub(super) fn snapshot_path(inbox: &Path, id: &str, matroska_input: bool) -> PathBuf {
     inbox.join(format!(".laqtah-{id}.{}", if matroska_input { "mkv.part" } else { "fmp4.part" }))
+}
+
+/// Finalizes the continuous Matroska file a full session wrote. The file is probed, remuxed for
+/// a seekable index, and renamed to its product name. A failed remux keeps the valid Matroska.
+pub(super) fn finalize_session(
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    snapshot: &Path,
+    expected_audio_tracks: usize,
+    inbox: &Path,
+    id: &str,
+) -> Result<PathBuf> {
+    validate_snapshot_file(snapshot)?;
+    finalize_candidate(ffmpeg, ffprobe, snapshot, true, expected_audio_tracks, inbox, id)
 }
 
 /// Checks that a disk snapshot reached the intermediate file. The full validation is the
@@ -543,8 +680,9 @@ pub(super) fn finalize_candidate(
     id: &str,
 ) -> Result<PathBuf> {
     let (candidate_path, container) = if matroska_input {
-        // VP8/VP9 are Matroska-only here, and AAC is valid in Matroska but not in WebM.
-        let matroska = inbox.join(format!(".laqtah-{id}.mkv.part"));
+        // VP8/VP9 are Matroska-only here, and AAC is valid in Matroska but not in WebM. The
+        // remux target must differ from the snapshot: FFmpeg cannot read and write one file.
+        let matroska = inbox.join(format!(".laqtah-{id}.remux.mkv.part"));
         if remux_to(ffmpeg, snapshot, &matroska, "matroska") {
             (matroska, "mkv")
         } else {

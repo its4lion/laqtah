@@ -102,7 +102,7 @@ The main workflow is:
 | Platforms | Windows and Linux; Windows 10 and 11 are available for testing |
 | Initial Linux test setup | CachyOS, KDE Plasma, NVIDIA |
 | Linux capture/replay | `gpu-screen-recorder` (GSR) only |
-| Windows capture/replay | WGC video, WASAPI audio and a bundled FFmpeg encoder with our own replay ring |
+| Windows capture/replay | WGC video, WASAPI audio and a bundled FFmpeg encoder with our own RAM/disk replay ring, a continuous Matroska full-session writer and a WASAPI microphone meter; source-only until the Windows gate runs |
 | Media processing | Bundled FFmpeg and ffprobe |
 | Default replay duration | **5 minutes**, configurable; the default save also requests the last 5 minutes |
 | Default recording quality | **1080p30**, with user-selectable supported resolutions and frame rates |

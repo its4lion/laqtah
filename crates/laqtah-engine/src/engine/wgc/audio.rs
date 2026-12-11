@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use std::ffi::c_void;
 use std::io::Write;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Duration;
@@ -41,7 +42,10 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, WaitForSingleObject,
+};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::core::{ComObject, GUID, Interface, Ref, w};
@@ -285,6 +289,9 @@ fn prepare_source(source_id: &str, pipe_path: &str, gain: f32) -> Result<Prepare
             )
         }
         SourceSpec::Process { pid, exe } => {
+            // Process ids are reusable. Revalidate the executable captured at discovery time
+            // instead of recording whatever now owns the same pid.
+            verify_process(pid, &exe)?;
             let label = format!("Application audio: {exe} ({pid})");
             (process_loopback_client(pid)?, label)
         }
@@ -429,6 +436,41 @@ fn read_mix_format(client: &IAudioClient) -> Result<(PcmFormat, Vec<u8>)> {
         },
         owned,
     ))
+}
+
+/// Confirms that the selected process id still belongs to the executable discovered earlier.
+/// A reused pid must fail the source instead of capturing a different application's audio.
+fn verify_process(pid: u32, expected: &str) -> Result<()> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .with_context(|| {
+            format!("The selected application {expected} is no longer running (process {pid})")
+        })?;
+    let mut buffer = vec![0u16; 32_768];
+    let mut length = buffer.len() as u32;
+    let query = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    };
+    let _ = unsafe { CloseHandle(process) };
+    query.with_context(|| {
+        format!("Could not read the executable of the selected application {expected} ({pid})")
+    })?;
+    let path = String::from_utf16_lossy(&buffer[..length as usize]);
+    let actual = Path::new(&path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.clone());
+    if !actual.eq_ignore_ascii_case(expected) {
+        bail!(
+            "Process {pid} is now {actual}, not the selected application {expected}. Choose the \
+             application again; Laqtah will not record a different process in its place."
+        );
+    }
+    Ok(())
 }
 
 fn process_loopback_client(pid: u32) -> Result<IAudioClient> {
@@ -726,4 +768,37 @@ fn convert(input: &[u8], format: &PcmFormat, frames: u32, gain_from: f32, gain_t
 
 fn to_i16(value: f32) -> i16 {
     (value.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contract_audio_ids_parse_without_touching_a_device() {
+        assert!(matches!(SourceSpec::parse("default_output"), Ok(SourceSpec::DefaultOutput)));
+        assert!(matches!(SourceSpec::parse("wasapi:default-input"), Ok(SourceSpec::DefaultInput)));
+        match SourceSpec::parse("wasapi:output:{0.0.0.00000000}.{speaker}") {
+            Ok(SourceSpec::Endpoint { id, input }) => {
+                assert!(!input);
+                assert_eq!(id, "{0.0.0.00000000}.{speaker}");
+            }
+            _ => panic!("an output endpoint must parse as a non-input endpoint"),
+        }
+        match SourceSpec::parse("wasapi:input:{0.0.1.00000000}.{mic}") {
+            Ok(SourceSpec::Endpoint { id, input }) => {
+                assert!(input);
+                assert_eq!(id, "{0.0.1.00000000}.{mic}");
+            }
+            _ => panic!("an input endpoint must parse as an input endpoint"),
+        }
+        match SourceSpec::parse("wasapi:app:game.exe:4242") {
+            Ok(SourceSpec::Process { pid, exe }) => {
+                assert_eq!(pid, 4242);
+                assert_eq!(exe, "game.exe");
+            }
+            _ => panic!("an application source must carry its executable and pid"),
+        }
+        assert!(matches!(SourceSpec::parse("default-speaker"), Ok(SourceSpec::Unknown)));
+    }
 }

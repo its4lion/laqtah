@@ -61,12 +61,18 @@ impl DiagnosticReport {
 pub fn collect() -> DiagnosticReport {
     let mut checks = Vec::new();
     #[cfg(unix)]
-    let tools =
-        [("gpu-screen-recorder", "--version"), ("ffmpeg", "-version"), ("ffprobe", "-version")];
+    let tools: Vec<(String, &str)> = vec![
+        ("gpu-screen-recorder".into(), "--version"),
+        (laqtah_media::tools::ffmpeg(), "-version"),
+        (laqtah_media::tools::ffprobe(), "-version"),
+    ];
     #[cfg(windows)]
-    let tools = [("ffmpeg", "-version"), ("ffprobe", "-version")];
+    let tools: Vec<(String, &str)> = vec![
+        (laqtah_media::tools::ffmpeg(), "-version"),
+        (laqtah_media::tools::ffprobe(), "-version"),
+    ];
     for (bin, flag) in tools {
-        let check = match Process::new(bin).arg(flag).output() {
+        let check = match Process::new(&bin).arg(flag).output() {
             Ok(output) if output.status.success() => Check {
                 name: bin,
                 state: CheckState::Pass,

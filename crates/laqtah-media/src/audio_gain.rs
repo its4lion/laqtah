@@ -32,7 +32,7 @@ pub fn apply_audio_gains(
     let temp = temporary_path(path, "gain")?;
     let args = gain_arguments(path, &temp, info, &gains, audio_bitrate_kbps);
     let output = crate::process::output(
-        Command::new("ffmpeg").args(&args),
+        Command::new(crate::tools::ffmpeg()).args(&args),
         &AtomicBool::new(false),
         Duration::from_secs(600),
     )
@@ -76,7 +76,7 @@ pub fn apply_audio_mono(
     let temp = temporary_path(path, "mono")?;
     let args = mono_arguments(path, &temp, info, &tracks, audio_bitrate_kbps);
     let output = crate::process::output(
-        Command::new("ffmpeg").args(&args),
+        Command::new(crate::tools::ffmpeg()).args(&args),
         &AtomicBool::new(false),
         Duration::from_secs(600),
     )

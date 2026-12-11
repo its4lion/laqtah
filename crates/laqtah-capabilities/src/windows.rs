@@ -195,8 +195,9 @@ pub fn capabilities() -> Result<Capabilities> {
         video_bitrate_options: VIDEO_BITRATE_PRESETS_KBPS.to_vec(),
         replay_seconds_options: REPLAY_OPTIONS.to_vec(),
         supports_replay: true,
-        // The Windows engine has no continuous session writer yet.
-        supports_session_recording: false,
+        // The WGC worker writes one continuous Matroska session file and finalizes it on stop.
+        // This is implemented in source only; the real-Windows validation gate still applies.
+        supports_session_recording: true,
         // The controller fills RAM/disk figures for the library root.
         memory: None,
     })

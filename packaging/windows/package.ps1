@@ -64,6 +64,14 @@ if ($LASTEXITCODE -ne 0) {
     throw "The staged laqtah.exe did not start"
 }
 
+Write-Host "== sidecar check"
+foreach ($tool in @("ffmpeg.exe", "ffprobe.exe")) {
+    & (Join-Path $stage $tool) -version *> $null
+    if ($LASTEXITCODE -ne 0) {
+        throw "The staged $tool did not start"
+    }
+}
+
 $lines = Get-ChildItem $stage -Recurse -File |
     Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
     ForEach-Object {

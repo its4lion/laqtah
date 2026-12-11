@@ -147,7 +147,7 @@ impl Drop for Player {
 }
 
 pub fn decode_frame(bin: &str, path: &std::path::Path, position: f64) -> Result<Picture> {
-    let info = crate::media::probe("ffprobe", path)?;
+    let info = crate::media::probe(&crate::tools::ffprobe(), path)?;
     let stream = info.video_streams().first().copied().context("No video")?;
     let width = stream.width.unwrap_or(0);
     let height = stream.height.unwrap_or(0);
@@ -176,7 +176,7 @@ pub fn decode_timeline_frame(
          pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
     );
     let output = crate::process::output(
-        std::process::Command::new("ffmpeg")
+        std::process::Command::new(crate::tools::ffmpeg())
             .args(["-v", "error", "-threads", "1", "-filter_threads", "1", "-ss"])
             .arg(position.to_string())
             .arg("-i")

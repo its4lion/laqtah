@@ -90,7 +90,8 @@ struct LiveSavePipeline;
 impl SavePipeline for LiveSavePipeline {
     fn finish(&self, context: SaveContext, saved: Result<SaveOutcome>) -> Result<SaveCompletion> {
         let save = saved.map_err(|error| anyhow::anyhow!(save_failure_message(&error)))?;
-        let info = laqtah_media::media::probe("ffprobe", &save.path)?;
+        let info =
+            laqtah_media::media::probe(&laqtah_media::tools::ffprobe(), &save.path)?;
         if !context.mixed
             && !context.captures_audio_gain
             && let Some(settings) = context.settings.as_ref()
@@ -105,11 +106,9 @@ impl SavePipeline for LiveSavePipeline {
                 )?;
             }
         }
-        // The mono-input setting is a save-time transform on Linux. A compatibility mix stays
-        // stereo; only the separately recorded microphone tracks are downmixed. Windows
-        // persists the setting but skips this until its WGC save path can apply it.
-        if cfg!(unix)
-            && let Some(settings) = context.settings.as_ref()
+        // The mono-input setting is a save-time transform on both engines. A compatibility mix
+        // stays stereo; only the separately recorded microphone tracks are downmixed.
+        if let Some(settings) = context.settings.as_ref()
             && settings.mic_mono
             && !context.microphone_tracks.is_empty()
         {

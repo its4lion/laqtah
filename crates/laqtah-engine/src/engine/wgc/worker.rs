@@ -7,14 +7,16 @@
 
 use super::audio::{self, AudioInfo, SourceHandle};
 use super::capture;
-use super::encoder::{self, Encoder};
+use super::encoder::{self, Encoder, Output};
 use super::picker;
 use super::{Command, Shared, StartInfo};
 use crate::engine::replay::Ring;
 use crate::engine::replay_disk;
 use anyhow::{Context, Result, anyhow, bail};
-use laqtah_contract::{CaptureSettings, ReplayStorage, VideoCodec};
-use std::path::PathBuf;
+use laqtah_contract::{
+    CaptureMode, CaptureSettings, ReplayStorage, SESSION_SAVE_MESSAGE, VideoCodec,
+};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,7 +31,7 @@ pub(super) fn run(
     match start(&settings, &inbox, &shared) {
         Ok(mut session) => {
             if !shared.mark_running() {
-                session.shutdown();
+                let _ = session.shutdown();
                 let _ = ready.send(Err(anyhow!("The capture stopped during startup")));
                 return;
             }
@@ -37,10 +39,11 @@ pub(super) fn run(
                 .send(Ok(StartInfo {
                     sources: session.sources.clone(),
                     mix_first: session.mix_first,
+                    session_path: session.session.as_ref().map(|output| output.path.clone()),
                 }))
                 .is_err()
             {
-                session.shutdown();
+                let _ = session.shutdown();
                 return;
             }
             command_loop(&mut session, commands, &shared);
@@ -56,19 +59,29 @@ pub(super) fn run(
 
 struct Session {
     encoder: Option<Encoder>,
-    ring: Arc<Mutex<Ring>>,
+    ring: Option<Arc<Mutex<Ring>>>,
     capture: Option<std::thread::JoinHandle<()>>,
     audio: Vec<std::thread::JoinHandle<()>>,
     sources: Vec<(String, String)>,
     mix_first: bool,
     inbox: PathBuf,
     shared: Arc<Shared>,
+    mode: CaptureMode,
+    /// The intermediate Matroska file a full session writes until `stop` finalizes it.
+    session: Option<SessionOutput>,
+}
+
+/// One full-session output file and the save id shared with its final name.
+struct SessionOutput {
+    id: String,
+    path: PathBuf,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         // A panic in the command loop must not leave the encoder job or capture threads alive.
-        // The normal shutdown path has already cleared these options.
+        // The normal shutdown path has already cleared these options. An unfinished session
+        // file is deliberately preserved because it is still readable Matroska.
         self.shared.request_stop();
         if let Some(encoder) = self.encoder.take() {
             encoder.stop();
@@ -78,30 +91,82 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn shutdown(&mut self) {
+    /// Stops the capture and returns the finalized full-session file, if this was a session.
+    ///
+    /// Replay mode keeps the previous shutdown order: kill FFmpeg first so a capture or audio
+    /// thread blocked in a pipe write is released before it is joined. Session mode does the
+    /// opposite: signal every producer, join them so stdin and the audio pipes close, then let
+    /// FFmpeg finalize the file before remuxing, probing and renaming it.
+    fn shutdown(&mut self) -> Result<Option<PathBuf>> {
         self.shared.request_stop();
-        // Stop FFmpeg first so a capture/audio thread blocked in a pipe write is released
-        // before the worker joins it.
+        if self.mode.is_session() {
+            self.join_producers();
+            let Some(encoder) = self.encoder.take() else {
+                self.cleanup_ring();
+                return Ok(None);
+            };
+            let Some(session) = self.session.take() else {
+                encoder.stop();
+                self.cleanup_ring();
+                return Ok(None);
+            };
+            let written = encoder.finish_session().map_err(|error| {
+                session_failure(&session.path, error, "finalizing the full session")
+            })?;
+            let (ffmpeg, ffprobe) = encoder::ensure_sidecars().map_err(|error| {
+                session_failure(&session.path, error, "reading the bundled media tools")
+            })?;
+            let expected = self.sources.len() + usize::from(self.mix_first);
+            let final_path = encoder::finalize_session(
+                &ffmpeg,
+                &ffprobe,
+                &written,
+                expected,
+                &self.inbox,
+                &session.id,
+            )
+            .map_err(|error| {
+                session_failure(&session.path, error, "validating the full session")
+            })?;
+            self.cleanup_ring();
+            return Ok(Some(final_path));
+        }
+
         if let Some(encoder) = self.encoder.take() {
             encoder.stop();
         }
-        let capture = self.capture.take();
-        if let Some(capture) = capture {
+        self.join_producers();
+        self.cleanup_ring();
+        Ok(None)
+    }
+
+    fn join_producers(&mut self) {
+        if let Some(capture) = self.capture.take() {
             let _ = capture.join();
         }
         for audio in self.audio.drain(..) {
             let _ = audio.join();
         }
-        self.cleanup_ring();
     }
 
     /// Removes a disk replay's temporary file after the encoder reader has released its handle.
     /// If the lock is poisoned, the next start's stale sweep removes it instead.
     fn cleanup_ring(&self) {
-        if let Ok(mut ring) = self.ring.lock() {
+        if let Some(ring) = &self.ring
+            && let Ok(mut ring) = ring.lock()
+        {
             ring.cleanup();
         }
     }
+}
+
+/// Names the preserved intermediate file when a session cannot be finalized.
+fn session_failure(path: &Path, error: anyhow::Error, stage: &str) -> anyhow::Error {
+    anyhow!(
+        "{error:#}. The unfinished full-session file was preserved at {} after {stage} failed; \
+         it was not added to the library.",
+        path.display()
+    )
 }
 
 fn start(
@@ -120,11 +185,23 @@ fn start(
     let output_width = even(settings.quality.width.max(2));
     let output_height = even(settings.quality.height.max(2));
 
+    // A full session is one continuous Matroska file. Matroska is deliberately used for every
+    // codec: a crash or forced stop leaves readable clusters, while an unfinalized MP4 can lose
+    // the index needed to open it. The replay ring is not created for session mode.
+    let session = if settings.is_session() {
+        let id = encoder::save_id();
+        let path = encoder::snapshot_path(inbox, &id, true);
+        Some(SessionOutput { id, path })
+    } else {
+        None
+    };
     let max_bytes = (settings.estimated_payload_megabytes() * 1.35 * 1024.0 * 1024.0)
         .clamp(64.0 * 1024.0 * 1024.0, 8.0 * 1024.0 * 1024.0 * 1024.0) as usize;
     // The controller resolves Auto before starting the engine. Treat an unresolved Auto as RAM
     // rather than opening a disk ring the user did not explicitly select.
-    let ring = if settings.replay_storage == ReplayStorage::Disk {
+    let ring = if session.is_some() {
+        None
+    } else if settings.replay_storage == ReplayStorage::Disk {
         if matches!(settings.codec, VideoCodec::Vp8 | VideoCodec::Vp9) {
             bail!(
                 "Disk replay is not implemented for VP8/VP9 yet. Choose RAM storage or an \
@@ -133,12 +210,19 @@ fn start(
             );
         }
         let path = replay_disk::new_path(inbox);
-        Arc::new(Mutex::new(Ring::new_disk(path, settings.replay_seconds, max_bytes)?))
+        Some(Arc::new(Mutex::new(Ring::new_disk(path, settings.replay_seconds, max_bytes)?)))
     } else {
-        Arc::new(Mutex::new(Ring::new(settings.replay_seconds, max_bytes)))
+        Some(Arc::new(Mutex::new(Ring::new(settings.replay_seconds, max_bytes))))
+    };
+    let output = match &session {
+        Some(session) => Output::Session { path: session.path.clone() },
+        None => Output::Replay {
+            ring: ring.clone().context("The replay ring was not created")?,
+        },
     };
 
     let mut parts = Parts::default();
+    parts.session_path = session.as_ref().map(|session| session.path.clone());
     let mut sources = Vec::new();
     for id in &settings.audio_source_ids {
         shared.set_gain(id, settings.audio_volume(id));
@@ -221,7 +305,7 @@ fn start(
         output_width,
         output_height,
         &audio_inputs,
-        ring.clone(),
+        output,
         shared.clone(),
     ) {
         Ok(encoder) => encoder,
@@ -277,6 +361,7 @@ fn start(
     let audio_threads = parts.audio.drain(..).map(|audio| audio.join).collect();
     let capture = parts.capture.take();
     let encoder = parts.encoder.take();
+    parts.session_path = None;
     Ok(Session {
         encoder,
         ring,
@@ -286,6 +371,8 @@ fn start(
         mix_first: settings.has_compatibility_mix(),
         inbox: inbox.to_path_buf(),
         shared: shared.clone(),
+        mode: settings.mode,
+        session,
     })
 }
 
@@ -295,6 +382,8 @@ struct Parts {
     stdin_tx: Option<SyncSender<std::process::ChildStdin>>,
     audio: Vec<PendingAudio>,
     encoder: Option<Encoder>,
+    /// The session file to remove if startup fails before it becomes a live session.
+    session_path: Option<PathBuf>,
 }
 
 struct PendingAudio {
@@ -322,13 +411,22 @@ impl Parts {
         if let Some(capture) = self.capture.take() {
             let _ = capture.join();
         }
+        if let Some(path) = self.session_path.take()
+            && let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "Laqtah could not remove the failed full-session file {}: {error}",
+                path.display()
+            );
+        }
     }
 }
 
 fn command_loop(session: &mut Session, commands: Receiver<Command>, shared: &Shared) {
     loop {
         if shared.stop_requested() {
-            session.shutdown();
+            let _ = session.shutdown();
             return;
         }
         match commands.recv_timeout(Duration::from_millis(100)) {
@@ -337,14 +435,14 @@ fn command_loop(session: &mut Session, commands: Receiver<Command>, shared: &Sha
                 let _ = reply.send(result);
             }
             Ok(Command::Stop { reply }) => {
-                session.shutdown();
-                let _ = reply.send(Ok(()));
+                let result = session.shutdown();
+                let _ = reply.send(result);
                 return;
             }
             Ok(Command::SetVolume { id, percent }) => shared.set_gain(&id, percent),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                session.shutdown();
+                let _ = session.shutdown();
                 return;
             }
         }
@@ -352,12 +450,19 @@ fn command_loop(session: &mut Session, commands: Receiver<Command>, shared: &Sha
 }
 
 fn save(session: &Session, seconds: Option<u64>) -> Result<PathBuf> {
+    if session.mode.is_session() {
+        bail!("{SESSION_SAVE_MESSAGE}");
+    }
     if session.shared.stop_requested() {
         bail!("The capture is no longer running; start it again before saving");
     }
+    let ring = session
+        .ring
+        .as_ref()
+        .context("The replay buffer is not available for this capture")?;
     let (ffmpeg, ffprobe) = encoder::ensure_sidecars()?;
     let expected = session.sources.len() + usize::from(session.mix_first);
-    let ring = session.ring.lock().map_err(|_| anyhow!("The replay buffer lock was poisoned"))?;
+    let ring = ring.lock().map_err(|_| anyhow!("The replay buffer lock was poisoned"))?;
     if ring.is_disk() {
         let id = encoder::save_id();
         let snapshot = encoder::snapshot_path(&session.inbox, &id, false);

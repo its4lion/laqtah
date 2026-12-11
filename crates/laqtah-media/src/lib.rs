@@ -7,3 +7,4 @@ pub mod media;
 pub mod pcm;
 pub mod playback;
 pub mod process;
+pub mod tools;

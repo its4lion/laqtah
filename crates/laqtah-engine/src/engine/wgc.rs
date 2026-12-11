@@ -30,7 +30,7 @@ mod worker;
 
 use super::{Recorder, SaveOutcome};
 use anyhow::{Context, Result, anyhow};
-use laqtah_contract::{AudioVolume, CaptureMode, CaptureSettings};
+use laqtah_contract::{AudioVolume, CaptureMode, CaptureSettings, SESSION_SAVE_MESSAGE};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +48,10 @@ pub(crate) struct WgcRecorder {
     worker: Option<Worker>,
     sources: Vec<(String, String)>,
     mix_first: bool,
+    mode: CaptureMode,
+    /// The intermediate full-session file. Kept for the controller's crash message; only a
+    /// finalized, probed file is returned from `stop`.
+    session_path: Option<std::path::PathBuf>,
 }
 
 impl Recorder for WgcRecorder {
@@ -60,6 +64,7 @@ impl Recorder for WgcRecorder {
         let (commands_tx, commands_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(4);
         let shared = Arc::new(Shared::default());
+        let mode = settings.mode;
         let settings = settings.clone();
         let inbox = inbox.to_path_buf();
         let worker_shared = shared.clone();
@@ -80,6 +85,8 @@ impl Recorder for WgcRecorder {
             Ok(Ok(info)) => {
                 self.sources = info.sources;
                 self.mix_first = info.mix_first;
+                self.mode = mode;
+                self.session_path = info.session_path;
                 self.worker = Some(Worker { commands: commands_tx, shared, thread: Some(thread) });
                 Ok(())
             }
@@ -99,11 +106,20 @@ impl Recorder for WgcRecorder {
         &self.sources
     }
 
+    fn mode(&self) -> CaptureMode {
+        self.mode
+    }
+
+    fn recording_path(&self) -> Option<std::path::PathBuf> {
+        self.session_path.clone()
+    }
+
     fn has_compatibility_mix(&self) -> bool {
         self.mix_first
     }
 
     fn save(&mut self, seconds: Option<u64>) -> Result<SaveOutcome> {
+        anyhow::ensure!(!self.mode.is_session(), "{SESSION_SAVE_MESSAGE}");
         let worker = self.worker.as_ref().context("Start recording before saving a replay")?;
         anyhow::ensure!(
             !worker.shared.stop_requested(),
@@ -122,13 +138,18 @@ impl Recorder for WgcRecorder {
     }
 
     fn stop(&mut self) -> Result<Option<SaveOutcome>> {
+        let started = std::time::Instant::now();
         let result = match self.worker.take() {
             Some(worker) => worker.stop(),
-            None => Ok(()),
+            None => Ok(None),
         };
         self.sources.clear();
         self.mix_first = false;
-        result.map(|()| None)
+        self.mode = CaptureMode::Replay;
+        self.session_path = None;
+        result.map(|path| {
+            path.map(|path| SaveOutcome { path, reply_latency: started.elapsed() })
+        })
     }
 
     fn is_running(&mut self) -> bool {
@@ -166,10 +187,12 @@ struct Worker {
 }
 
 impl Worker {
-    fn stop(mut self) -> Result<()> {
+    fn stop(mut self) -> Result<Option<std::path::PathBuf>> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let sent = self.commands.send(Command::Stop { reply: reply_tx }).is_ok();
-        let reply = if sent { reply_rx.recv_timeout(Duration::from_secs(20)).ok() } else { None };
+        // A full session stop closes FFmpeg's inputs, waits for it to finalize, remuxes and
+        // probes the file. Keep this below the controller's 300 s command wait.
+        let reply = if sent { reply_rx.recv_timeout(SAVE_TIMEOUT).ok() } else { None };
         if let Some(thread) = self.thread.take() {
             let joined = thread.join();
             if joined.is_err() {
@@ -177,9 +200,9 @@ impl Worker {
             }
         }
         match reply {
-            Some(Ok(())) => Ok(()),
+            Some(Ok(path)) => Ok(path),
             Some(Err(error)) => Err(anyhow!(error)),
-            None => Ok(()),
+            None => Ok(None),
         }
     }
 }
@@ -187,7 +210,7 @@ impl Worker {
 /// Commands accepted by the capture worker.
 pub(super) enum Command {
     Save { seconds: Option<u64>, reply: SyncSender<Result<std::path::PathBuf>> },
-    Stop { reply: SyncSender<Result<()>> },
+    Stop { reply: SyncSender<Result<Option<std::path::PathBuf>>> },
     SetVolume { id: String, percent: u8 },
 }
 
@@ -255,14 +278,11 @@ impl Shared {
 pub(super) struct StartInfo {
     pub(super) sources: Vec<(String, String)>,
     pub(super) mix_first: bool,
+    pub(super) session_path: Option<std::path::PathBuf>,
 }
 
 /// Rejects settings that cannot be applied before any hardware is opened.
 fn validate_settings(settings: &CaptureSettings) -> Result<()> {
-    anyhow::ensure!(
-        settings.mode == CaptureMode::Replay,
-        "Full session recording is not available on Windows yet"
-    );
     anyhow::ensure!(!settings.target_id.trim().is_empty(), "Choose a window or display to capture");
     anyhow::ensure!(
         settings.quality.width > 0 && settings.quality.height > 0 && settings.quality.fps > 0,
@@ -274,4 +294,35 @@ fn validate_settings(settings: &CaptureSettings) -> Result<()> {
         "An audio source is missing its id"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laqtah_contract::Quality;
+
+    fn settings(mode: CaptureMode) -> CaptureSettings {
+        CaptureSettings {
+            target_id: "window:game.exe:GameWindow:Game".into(),
+            mode,
+            quality: Quality { width: 1920, height: 1080, fps: 30 },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn full_session_settings_are_accepted_before_hardware_opens() {
+        assert!(validate_settings(&settings(CaptureMode::Session)).is_ok());
+        assert!(validate_settings(&settings(CaptureMode::Replay)).is_ok());
+    }
+
+    #[test]
+    fn missing_targets_and_quality_are_still_refused() {
+        let mut invalid = settings(CaptureMode::Session);
+        invalid.target_id.clear();
+        assert!(validate_settings(&invalid).is_err());
+        let mut invalid = settings(CaptureMode::Session);
+        invalid.quality.fps = 0;
+        assert!(validate_settings(&invalid).is_err());
+    }
 }
