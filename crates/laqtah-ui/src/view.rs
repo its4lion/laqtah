@@ -14,6 +14,7 @@ use laqtah_contract::{
     Quality, RecordingChange, ReplayStorage, VideoCodec, VideoEncoder,
 };
 use laqtah_media::edits::MIN_TRIM_SECONDS;
+use laqtah_storage::appearance::{AppearanceMode, MotionChoice, PalettePreset, ThemeChoice};
 use rune::tok::{self, type_};
 use rune::{Color, Cursor, Cx, El, Phase, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text};
 use rune_kit::{
@@ -34,8 +35,14 @@ const MONO: TextStyle = TextStyle::new(12.0, 550.0);
 pub const TITLEBAR_HEIGHT: f32 = 46.0;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let t = tok::theme(cx.system_dark());
-    let kit = Kit::neutral(cx.system_dark());
+    let dark = s.effective_dark(cx.system_dark());
+    // Apply the user's motion choice before any control or memo is built, so kit springs and
+    // the app's own hover preview use it in this same frame.
+    cx.reduced_motion(s.effective_reduced_motion(cx.system_reduced_motion()));
+    let reduced_motion = cx.is_reduced_motion();
+    let assets = crate::theme::assets(&s.appearance, dark);
+    let t = *assets.page;
+    let kit = assets.kit;
     let compact = cx.window_layout_with("workspace", |rect| rect[2] < 860.0).unwrap_or(false);
     let columns = cx
         .window_layout_with("workspace", |rect| match rect[2] {
@@ -46,12 +53,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .unwrap_or(3);
     let mut overlays = Vec::new();
     let body = if let Some(step) = s.onboarding {
-        onboarding(&t, &kit, s, step, cx, &mut overlays)
+        onboarding(&t, kit, s, step, cx, &mut overlays)
     } else {
         match s.view {
-            View::Library | View::Viewer => library(&t, &kit, s, columns, &mut overlays),
-            View::Editor => editor(&t, &kit, s),
-            View::Settings => settings(&t, &kit, s, &mut overlays),
+            View::Library | View::Viewer => {
+                library(&t, kit, s, columns, &mut overlays, reduced_motion)
+            }
+            View::Editor => editor(&t, kit, s),
+            View::Settings => settings(&t, kit, s, &mut overlays),
         }
     };
     let mut workspace = el().key("workspace").grow(1.0).min_w(0.0).h_full().child(body);
@@ -61,15 +70,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .child(viewer(&t, &kit, s, cx, compact)),
+                .child(viewer(&t, kit, s, cx, compact)),
         );
     }
     if s.recording_menu_open {
-        let panel = recording_menu(&t, &kit, s, &mut overlays);
+        let panel = recording_menu(&t, kit, s, &mut overlays);
         overlays.insert(
             0,
             rune_kit::popover::anchored(
-                &kit,
+                kit,
                 panel,
                 "bar-recording-tab",
                 rune_kit::Placement::BottomStart,
@@ -77,27 +86,34 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             ),
         );
     }
-    let title = title_bar(&t, &kit, s, cx, &mut overlays);
+    let title = title_bar(&t, kit, s, cx, &mut overlays);
     if s.settings_saved_until.is_some() {
         let toast = Toast::new("settings-saved-toast", "Settings saved")
-            .icon(&kit, &rune_theme_opencode::icons::CIRCLE_CHECK)
-            .build(&kit);
-        overlays.push(ToastRegion::new().toast(toast).build(&kit));
+            .icon(kit, &rune_theme_opencode::icons::CIRCLE_CHECK)
+            .build(kit);
+        overlays.push(ToastRegion::new().toast(toast).build(kit));
     }
     let main = row().grow(1.0).min_w(0.0).min_h(0.0);
     let main = if s.onboarding.is_some() {
         main.child(workspace)
     } else {
-        main.child(sidebar(&t, &kit, s)).child(workspace)
+        main.child(sidebar(&t, kit, s)).child(workspace)
     };
-    let mut root = col().w_full().h_full().fill(t.bg).child(title).child(main).children(overlays);
+    let mut root = col()
+        .key("app-root")
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .child(title)
+        .child(main)
+        .children(overlays);
     if cfg!(target_os = "linux") {
         for handle in resize_handles(s) {
             root = root.child(handle);
         }
     }
     if s.view == View::Viewer && s.viewer_fullscreen {
-        root = root.child(fullscreen_player(&tok::theme(true), &Kit::neutral(true), s, cx));
+        root = root.child(fullscreen_player(&t, kit, s, cx));
     }
     root.on_layout(|s: &mut State, rect| s.window = (rect[2], rect[3]))
 }
@@ -180,7 +196,7 @@ fn fullscreen_player(t: &tok::Theme, kit: &Kit, s: &State, cx: &Cx<State>) -> El
         .h_full()
         .min_h(0.0)
         .padding(12.0)
-        .fill(Color::BLACK);
+        .fill(t.bg);
     if let Some(clip) = s.selected() {
         player.child(viewer_player(t, kit, s, cx, clip))
     } else {
@@ -333,7 +349,7 @@ fn viewer_player(t: &tok::Theme, kit: &Kit, s: &State, cx: &Cx<State>, clip: &Cl
     let mut footer = col()
         .key("viewer-player-footer")
         .child(viewer_controls(t, kit, s, clip, position, ready))
-        .child(col().padding(8.0).child(viewer_timeline(t, s, position, duration, ready)));
+        .child(col().padding(8.0).child(viewer_timeline(t, kit, s, position, duration, ready)));
     if let (Some(edits), Some(prepared)) = (&s.edits, &s.prepared) {
         footer = footer.child(viewer_trim(t, kit, s, edits, prepared.duration_seconds));
     }
@@ -1257,7 +1273,14 @@ fn select_sidebar(s: &mut State, tx: &mut rune::Tx, target: View) {
 
 // ------------------------------------------------------------------ library
 
-fn library(t: &tok::Theme, kit: &Kit, s: &State, columns: usize, overlays: &mut Vec<El>) -> El {
+fn library(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    columns: usize,
+    overlays: &mut Vec<El>,
+    reduced_motion: bool,
+) -> El {
     let offline = s.connection == Connection::Offline;
     let sections = s.date_sections();
     let visible = sections.iter().map(|(_, clips)| clips.len()).sum::<usize>();
@@ -1371,7 +1394,7 @@ fn library(t: &tok::Theme, kit: &Kit, s: &State, columns: usize, overlays: &mut 
                 ),
         );
     } else {
-        body = body.child(date_grouped_clip_grid(t, kit, s, &sections, columns));
+        body = body.child(date_grouped_clip_grid(t, kit, s, &sections, columns, reduced_motion));
     }
     body
 }
@@ -1461,12 +1484,19 @@ fn clip_rows(
     s: &State,
     clips: &[&ClipSummary],
     columns: usize,
+    reduced_motion: bool,
 ) -> Vec<El> {
     let mut rows = Vec::new();
     for row_of_clips in clips.chunks(columns) {
         let mut row = row().w_full().gap(16.0);
         for clip in row_of_clips {
-            row = row.child(col().grow(1.0).min_w(0.0).child(clip_card(t, kit, s, clip)));
+            row = row.child(col().grow(1.0).min_w(0.0).child(clip_card(
+                t,
+                kit,
+                s,
+                clip,
+                reduced_motion,
+            )));
         }
         for _ in row_of_clips.len()..columns {
             row = row.child(el().grow(1.0).min_w(0.0));
@@ -1483,6 +1513,7 @@ fn date_grouped_clip_grid(
     s: &State,
     sections: &[(String, Vec<&ClipSummary>)],
     columns: usize,
+    reduced_motion: bool,
 ) -> El {
     let mut grid = grid_scroll(s);
     for (index, (label, clips)) in sections.iter().enumerate() {
@@ -1508,7 +1539,14 @@ fn date_grouped_clip_grid(
                         t.text_secondary,
                     )),
             )
-            .child(col().w_full().gap(16.0).children(clip_rows(t, kit, s, clips, columns)));
+            .child(col().w_full().gap(16.0).children(clip_rows(
+                t,
+                kit,
+                s,
+                clips,
+                columns,
+                reduced_motion,
+            )));
         group = group.min_w(0.0);
         grid = grid.child(group);
     }
@@ -1516,7 +1554,7 @@ fn date_grouped_clip_grid(
 }
 
 /// One clip in the library's grid: its still, its name and what is in it.
-fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary) -> El {
+fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary, reduced_motion: bool) -> El {
     let id = clip.clip_id.clone();
     let hover_id = clip.clip_id.clone();
     let title = clip_title(clip);
@@ -1535,8 +1573,10 @@ fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary) -> El {
         .clip_rounded(tok::radius::MD)
         .fill(t.bg);
     // A ready hover preview replaces the still for the one card under the pointer. A slow or
-    // failed decode simply leaves the still in place, with no notice.
-    if let Some(pixels) = s.hover_pixels(&clip.clip_id) {
+    // failed decode simply leaves the still in place, with no notice. Reduced motion keeps the
+    // still and does not start the moving preview at all.
+    let hover_pixels = if reduced_motion { None } else { s.hover_pixels(&clip.clip_id) };
+    if let Some(pixels) = hover_pixels {
         picture = picture.child(
             el().key(format!("clip-hover-preview-{id}"))
                 .absolute(0.0, 0.0)
@@ -1583,7 +1623,7 @@ fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary) -> El {
             .child(badge),
     );
 
-    col()
+    let mut card = col()
         .key(format!("clip-card-{id}"))
         .role("button")
         .label(format!("Open {title}"))
@@ -1594,12 +1634,13 @@ fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary) -> El {
         .fill(t.card)
         .border(1.0, t.card_border)
         .hover(t.hover)
-        .on_press(move |s: &mut State| s.open_viewer(id.clone()))
-        .hover_delays(HOVER_PREVIEW_DELAY, std::time::Duration::ZERO)
-        .on_hover_change(move |s: &mut State, inside, _| {
-            s.hover_card(inside.then(|| hover_id.clone()))
-        })
-        .child(picture)
+        .on_press(move |s: &mut State| s.open_viewer(id.clone()));
+    if !reduced_motion {
+        card = card.hover_delays(HOVER_PREVIEW_DELAY, std::time::Duration::ZERO).on_hover_change(
+            move |s: &mut State, inside, _| s.hover_card(inside.then(|| hover_id.clone())),
+        );
+    }
+    card.child(picture)
         .child(text(title).font(type_::TITLE).color(t.text).truncate())
         .child(text(details).font(CAPTION).color(t.text_secondary).truncate())
 }
@@ -1746,7 +1787,14 @@ fn picture_area(
     surface
 }
 
-fn viewer_timeline(t: &tok::Theme, s: &State, position: f64, duration: f64, ready: bool) -> El {
+fn viewer_timeline(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    position: f64,
+    duration: f64,
+    ready: bool,
+) -> El {
     let divisions = (duration as usize).clamp(1, 4);
     let ruler = row().justify_between().children((0..=divisions).map(|index| {
         let seconds = duration * index as f64 / divisions as f64;
@@ -1772,7 +1820,7 @@ fn viewer_timeline(t: &tok::Theme, s: &State, position: f64, duration: f64, read
         .w_full()
         .h_full()
         .child(el().grow(fraction))
-        .child(el().key("timeline-playhead").w(2.0).h_full().fill(tok::accent(0, true)))
+        .child(el().key("timeline-playhead").w(2.0).h_full().fill(kit.c.text_accent))
         .child(el().grow(1.0 - fraction));
     let strip = el()
         .w_full()
@@ -1822,14 +1870,14 @@ fn preview_ready(s: &State) -> bool {
     s.preview.as_ref().is_some_and(|preview| preview.pixels().size().0 > 0)
 }
 
-fn progress_track(t: &tok::Theme, position: f64, duration: f64, height: f32) -> El {
+fn progress_track(t: &tok::Theme, kit: &Kit, position: f64, duration: f64, height: f32) -> El {
     let fraction = (position / duration.max(0.1)).clamp(0.0, 1.0) as f32;
     row()
         .w_full()
         .h(height)
         .radius(height / 2.0)
         .fill(t.control_track)
-        .child(el().h_full().grow(fraction).radius(height / 2.0).fill(tok::accent(0, true)))
+        .child(el().h_full().grow(fraction).radius(height / 2.0).fill(kit.c.text_accent))
         .child(el().h_full().grow(1.0 - fraction))
 }
 
@@ -1849,7 +1897,7 @@ fn viewer_controls(
             .w_full()
             .h(14.0)
             .center_y()
-            .child(progress_track(t, position, duration, 4.0)),
+            .child(progress_track(t, kit, position, duration, 4.0)),
         "Playback position",
         position,
         duration,
@@ -1902,7 +1950,7 @@ fn editor_transport(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary) ->
     let ready = preview_ready(s);
     let audio = s.prepared.as_ref().is_some_and(|clip| !clip.tracks.is_empty());
     let mut timeline =
-        row().w_full().h(22.0).center_y().child(progress_track(t, position, duration, 8.0));
+        row().w_full().h(22.0).center_y().child(progress_track(t, kit, position, duration, 8.0));
     if ready {
         timeline = timeline.on_drag(move |s: &mut State, drag, _| {
             if drag.phase == Phase::Up && !drag.cancelled() && drag.w > 0.0 {
@@ -3423,6 +3471,18 @@ fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El 
             ],
         ),
         (
+            Appearance,
+            "Appearance",
+            &icons::SLIDERS,
+            "settings-appearance",
+            &[
+                ("Appearance", "system light dark mode colour scheme color scheme"),
+                ("Theme", "opencode neutral palette colours colors"),
+                ("Palette", "ember ocean forest colour color preset"),
+                ("Motion", "system full reduced animation accessibility"),
+            ],
+        ),
+        (
             Environment,
             "Environment",
             &icons::MONITOR,
@@ -3486,6 +3546,7 @@ fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El 
             Audio => settings_audio_section(t, kit, s, overlays),
             Library => settings_library(t, kit, s, overlays),
             Desktop => settings_desktop(t, kit, s, overlays),
+            Appearance => settings_appearance(t, kit, s),
             Environment => settings_environment(t, kit, s),
         }
     };
@@ -3882,6 +3943,88 @@ fn settings_desktop(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>
         .child(save_sound_group)
         .child(startup_group)
         .child(settings_group(t, "Desktop", desktop_rows))
+}
+
+fn settings_appearance(t: &tok::Theme, kit: &Kit, s: &State) -> El {
+    let appearance = s.appearance.appearance;
+    let theme = s.appearance.theme;
+    let motion = s.appearance.motion;
+    let mut rows = vec![
+        settings_row(
+            t,
+            "Appearance",
+            appearance_picker(
+                kit,
+                "settings-appearance-mode",
+                "Appearance",
+                &AppearanceMode::LABELS,
+                appearance as usize,
+                |s, index| s.set_appearance(AppearanceMode::ALL[index]),
+            ),
+        ),
+        settings_row(
+            t,
+            "Theme",
+            appearance_picker(
+                kit,
+                "settings-theme-choice",
+                "Theme",
+                &ThemeChoice::LABELS,
+                theme as usize,
+                |s, index| s.set_theme(ThemeChoice::ALL[index]),
+            ),
+        ),
+    ];
+    // Keep the page compact: the preset row only exists while it has an effect.
+    if theme == ThemeChoice::Palette {
+        rows.push(settings_row(
+            t,
+            "Palette",
+            appearance_picker(
+                kit,
+                "settings-palette-preset",
+                "Palette",
+                &PalettePreset::LABELS,
+                s.appearance.palette as usize,
+                |s, index| s.set_palette_preset(PalettePreset::ALL[index]),
+            ),
+        ));
+    }
+    rows.push(settings_row(
+        t,
+        "Motion",
+        appearance_picker(
+            kit,
+            "settings-motion-choice",
+            "Motion",
+            &MotionChoice::LABELS,
+            motion as usize,
+            |s, index| s.set_motion(MotionChoice::ALL[index]),
+        ),
+    ));
+    rows.push(settings_message(
+        "System follows your desktop. Light and Dark also set the native window colours. Reduced motion keeps controls instant and turns off the library's moving hover preview.",
+        t.text_secondary,
+    ));
+    settings_group(t, "Appearance", rows).key("settings-appearance-group")
+}
+
+/// A fitted segmented choice for the Appearance page. The control carries the settings key so
+/// headless tests can press the same control a person sees.
+fn appearance_picker(
+    kit: &Kit,
+    key: &'static str,
+    label: &'static str,
+    labels: &[&'static str],
+    selected: usize,
+    on_pick: impl Fn(&mut State, usize) + Clone + 'static,
+) -> El {
+    SegmentedControl::new(labels, Some(selected))
+        .label(label)
+        .fit()
+        .on_pick(move |s: &mut State, index, _| on_pick(s, index))
+        .build(kit)
+        .key(key)
 }
 
 fn settings_environment(t: &tok::Theme, kit: &Kit, s: &State) -> El {

@@ -15,6 +15,15 @@ release.
 - Skip is available at every step. The choice is remembered in the app config directory, and
   Settings → Environment can run the setup again.
 
+### Appearance
+
+- A new Settings → Appearance section chooses System, Light or Dark, with Light and Dark also
+  setting the native window colours.
+- OpenCode, Neutral and Palette themes, with Ember, Ocean and Forest palette presets. The
+  chosen appearance is remembered across launches.
+- System, Full and Reduced motion choices. Reduced motion keeps controls instant and turns off
+  the library's moving hover preview.
+
 ### Desktop
 
 - Settings now offers **Start at login**, which starts the recorder and tray quietly after login

@@ -15,6 +15,9 @@ use laqtah_contract::{
 use laqtah_ipc::ui_instance::Target;
 use laqtah_media::edits as edit_helpers;
 use laqtah_media::hover::{HoverCache, HoverFrames};
+use laqtah_storage::appearance::{
+    AppearanceMode, AppearancePreferences, MotionChoice, PalettePreset, ThemeChoice,
+};
 use laqtah_storage::onboarding::OnboardingRecord;
 use rune::{Image, ImageCache, Pixels};
 use std::{
@@ -306,6 +309,7 @@ pub enum SettingsSection {
     Audio,
     Library,
     Desktop,
+    Appearance,
     Environment,
 }
 
@@ -531,6 +535,11 @@ pub struct State {
     pub settings_section: SettingsSection,
     pub settings_search: rune::TextEdit,
     pub settings_menu: Option<String>,
+    /// The window's persisted look: appearance, theme, palette and motion.
+    pub appearance: AppearancePreferences,
+    /// Whether appearance changes should be written to `appearance.json` (the real window) or
+    /// kept in memory (tests and scripted headless renders).
+    pub(crate) persist_appearance: bool,
     pub recording_menu_open: bool,
     pub quality_menu_open: bool,
     pub replay_menu_open: bool,
@@ -656,6 +665,8 @@ impl Default for State {
             settings_section: SettingsSection::default(),
             settings_search: rune::TextEdit::new(""),
             settings_menu: None,
+            appearance: AppearancePreferences::default(),
+            persist_appearance: false,
             recording_menu_open: false,
             quality_menu_open: false,
             replay_menu_open: false,
@@ -1694,6 +1705,75 @@ impl State {
         }
         if section == SettingsSection::Environment {
             self.refresh_update_status();
+        }
+    }
+
+    /// Loads the saved look for a real window and applies its native colour scheme. Headless
+    /// renders and tests keep the deterministic defaults unless a scene sets them.
+    pub(crate) fn load_appearance(&mut self) {
+        self.appearance = AppearancePreferences::load();
+        self.persist_appearance = true;
+        self.apply_color_scheme();
+    }
+
+    /// Whether the window should draw dark, following the OS only when Appearance is System.
+    pub fn effective_dark(&self, system_dark: bool) -> bool {
+        self.appearance.appearance.dark(system_dark)
+    }
+
+    /// Whether this commit reduces motion, following the OS only when Motion is System.
+    pub fn effective_reduced_motion(&self, system_reduced: bool) -> bool {
+        self.appearance.motion.reduced(system_reduced)
+    }
+
+    /// Select System, Light or Dark. Light and Dark also set the native window scheme so
+    /// title bars, menus and dialogs agree with the page.
+    pub fn set_appearance(&mut self, mode: AppearanceMode) {
+        if self.appearance.appearance == mode {
+            return;
+        }
+        self.appearance.appearance = mode;
+        self.apply_color_scheme();
+        self.save_appearance();
+    }
+
+    /// Select OpenCode, Neutral or Palette.
+    pub fn set_theme(&mut self, theme: ThemeChoice) {
+        if self.appearance.theme == theme {
+            return;
+        }
+        self.appearance.theme = theme;
+        self.save_appearance();
+    }
+
+    /// Select the seed colours shown while Palette is active.
+    pub fn set_palette_preset(&mut self, preset: PalettePreset) {
+        if self.appearance.palette == preset {
+            return;
+        }
+        self.appearance.palette = preset;
+        self.save_appearance();
+    }
+
+    /// Select System, Full or Reduced motion. The view applies this before building, so the
+    /// controls and the app's own hover preview use it in the same frame.
+    pub fn set_motion(&mut self, motion: MotionChoice) {
+        if self.appearance.motion == motion {
+            return;
+        }
+        self.appearance.motion = motion;
+        self.save_appearance();
+    }
+
+    fn apply_color_scheme(&self) {
+        if let Some(handle) = &self.handle {
+            handle.set_color_scheme(crate::theme::color_scheme(self.appearance.appearance));
+        }
+    }
+
+    fn save_appearance(&self) {
+        if self.persist_appearance {
+            self.appearance.save();
         }
     }
 

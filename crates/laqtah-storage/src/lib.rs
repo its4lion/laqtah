@@ -1,3 +1,4 @@
+pub mod appearance;
 pub mod args;
 pub mod config;
 pub mod onboarding;

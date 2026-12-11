@@ -9,6 +9,7 @@ mod audio_design;
 pub mod bridge;
 pub mod preview;
 pub mod state;
+pub mod theme;
 pub mod view;
 
 use anyhow::{Context, Result};
@@ -18,6 +19,9 @@ use laqtah_contract::{
     PreparedTrack,
 };
 use laqtah_ipc::ui_instance::{Instance, Request, Target};
+use laqtah_storage::appearance::{
+    AppearanceMode, AppearancePreferences, MotionChoice, PalettePreset, ThemeChoice,
+};
 use rune::AppSpec;
 use state::{Connection, OnboardingStep, Startup, State};
 use std::sync::{
@@ -100,8 +104,11 @@ pub fn run(startup: Startup, argv: Vec<String>) -> Result<()> {
     let app = app.init(move || {
         let mut state = State::new(state_bridge, state_startup, Some(init_handle));
         state.persist_edits = !headless;
-        if show_onboarding {
-            state.begin_onboarding();
+        if !headless {
+            state.load_appearance();
+            if show_onboarding {
+                state.begin_onboarding();
+            }
         }
         state
     });
@@ -284,6 +291,118 @@ const SCENES: &[Scene] = &[
     ("onboarding-setup", |s| *s = sample_onboarding(OnboardingStep::Setup)),
     ("onboarding-try", |s| *s = sample_onboarding(OnboardingStep::Try)),
     ("onboarding-done", |s| *s = sample_onboarding(OnboardingStep::Done)),
+    ("settings-appearance-system", |s| {
+        *s = sample_appearance(
+            state::View::Settings,
+            AppearanceMode::System,
+            ThemeChoice::OpenCode,
+            PalettePreset::Ember,
+        );
+    }),
+    ("settings-appearance-light", |s| {
+        *s = sample_appearance(
+            state::View::Settings,
+            AppearanceMode::Light,
+            ThemeChoice::OpenCode,
+            PalettePreset::Ember,
+        );
+    }),
+    ("settings-appearance-dark", |s| {
+        *s = sample_appearance(
+            state::View::Settings,
+            AppearanceMode::Dark,
+            ThemeChoice::OpenCode,
+            PalettePreset::Ember,
+        );
+    }),
+    ("settings-theme-neutral", |s| {
+        *s = sample_appearance(
+            state::View::Settings,
+            AppearanceMode::Dark,
+            ThemeChoice::Neutral,
+            PalettePreset::Ember,
+        );
+    }),
+    ("settings-theme-neutral-light", |s| {
+        *s = sample_appearance(
+            state::View::Settings,
+            AppearanceMode::Light,
+            ThemeChoice::Neutral,
+            PalettePreset::Ember,
+        );
+    }),
+    ("settings-theme-palette", |s| {
+        *s = sample_appearance(
+            state::View::Settings,
+            AppearanceMode::Dark,
+            ThemeChoice::Palette,
+            PalettePreset::Ocean,
+        );
+    }),
+    ("settings-theme-palette-light", |s| {
+        *s = sample_appearance(
+            state::View::Settings,
+            AppearanceMode::Light,
+            ThemeChoice::Palette,
+            PalettePreset::Ocean,
+        );
+    }),
+    ("library-appearance-system", |s| {
+        *s = sample_appearance(
+            state::View::Library,
+            AppearanceMode::System,
+            ThemeChoice::OpenCode,
+            PalettePreset::Ember,
+        );
+    }),
+    ("library-appearance-light", |s| {
+        *s = sample_appearance(
+            state::View::Library,
+            AppearanceMode::Light,
+            ThemeChoice::OpenCode,
+            PalettePreset::Ember,
+        );
+    }),
+    ("library-appearance-dark", |s| {
+        *s = sample_appearance(
+            state::View::Library,
+            AppearanceMode::Dark,
+            ThemeChoice::OpenCode,
+            PalettePreset::Ember,
+        );
+    }),
+    ("library-theme-neutral", |s| {
+        *s = sample_appearance(
+            state::View::Library,
+            AppearanceMode::Dark,
+            ThemeChoice::Neutral,
+            PalettePreset::Ember,
+        );
+    }),
+    ("library-theme-neutral-light", |s| {
+        *s = sample_appearance(
+            state::View::Library,
+            AppearanceMode::Light,
+            ThemeChoice::Neutral,
+            PalettePreset::Ember,
+        );
+    }),
+    ("library-theme-palette", |s| {
+        *s = sample_appearance(
+            state::View::Library,
+            AppearanceMode::Dark,
+            ThemeChoice::Palette,
+            PalettePreset::Ocean,
+        );
+    }),
+    ("library-theme-palette-light", |s| {
+        *s = sample_appearance(
+            state::View::Library,
+            AppearanceMode::Light,
+            ThemeChoice::Palette,
+            PalettePreset::Ocean,
+        );
+    }),
     ("recording-game-window", |s| {
         *s = sample_settings();
         s.view = state::View::Library;
@@ -412,6 +531,24 @@ fn sample_settings() -> State {
     });
     state.update_feed =
         rune::TextEdit::new("https://raw.githubusercontent.com/its4lion/laqtah/feed/release.json");
+    state
+}
+
+fn sample_appearance(
+    view: state::View,
+    appearance: AppearanceMode,
+    theme: ThemeChoice,
+    palette: PalettePreset,
+) -> State {
+    let mut state = if view == state::View::Settings {
+        let mut settings = sample_settings();
+        settings.settings_section = state::SettingsSection::Appearance;
+        settings
+    } else {
+        sample_library()
+    };
+    state.appearance =
+        AppearancePreferences { appearance, theme, palette, motion: MotionChoice::System };
     state
 }
 
@@ -666,6 +803,17 @@ mod tests {
     use crate::bridge::Action;
     use rune::{Env, Runtime};
 
+    thread_local! {
+        static MOTION_SEEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Records the reduced-motion value the view sees after it has applied the user's choice.
+    fn observing_view(s: &State, cx: &mut rune::Cx<State>) -> rune::El {
+        let element = view::view(s, cx);
+        MOTION_SEEN.with(|seen| seen.set(Some(cx.is_reduced_motion())));
+        element
+    }
+
     fn connected(status: CaptureStatus) -> (State, std::sync::mpsc::Receiver<Action>) {
         // The window's app id is the installed desktop entry's name, so the compositor shows the
         // Laqtah icon in its title bar and task switcher instead of a generic fallback.
@@ -814,6 +962,19 @@ mod tests {
 
     fn click(rt: &mut Runtime<State>, key: &str) {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is not on screen"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    /// Presses one segment of a fitted `SegmentedControl` by its screen rectangle.
+    fn pick_segment(rt: &mut Runtime<State>, key: &str, index: usize, segments: usize) {
+        let ([x, y, width, height], _) =
+            rt.presented(key).unwrap_or_else(|| panic!("{key} is not on screen"));
+        let x = x + width * (index as f32 + 0.5) / segments as f32;
+        let y = y + height / 2.0;
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         for _ in 0..5 {
@@ -1022,6 +1183,125 @@ mod tests {
         assert_eq!(rt.state.settings_section, state::SettingsSection::Desktop);
         assert!(rt.state.settings_search.text.is_empty());
         assert!(rt.find("configure-save-key").is_some());
+    }
+
+    #[test]
+    fn settings_search_finds_the_appearance_controls() {
+        let mut rt =
+            Runtime::new(sample_settings(), view::view, view::MIN_WINDOW, Env::new(true, 1.0));
+        rt.frame(0.0);
+        click(&mut rt, "settings-search");
+        rt.paste("reduced motion");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-appearance-result").is_some());
+        click(&mut rt, "settings-appearance-result");
+        assert_eq!(rt.state.settings_section, state::SettingsSection::Appearance);
+        assert!(rt.find("settings-motion-choice").is_some());
+    }
+
+    #[test]
+    fn appearance_settings_apply_mode_theme_palette_and_motion() {
+        let mut state = sample_settings();
+        state.settings_section = state::SettingsSection::Appearance;
+        state.persist_appearance = false;
+        let mut rt = Runtime::new(state, view::view, (1180.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        pick_segment(&mut rt, "settings-appearance-mode", 1, 3);
+        assert_eq!(rt.state.appearance.appearance, AppearanceMode::Light);
+        assert!(!rt.state.effective_dark(true), "Light ignores the system's dark mode");
+        assert!(rt.find("settings-theme-choice").is_some());
+        assert!(rt.find("settings-palette-preset").is_none(), "presets stay hidden");
+
+        pick_segment(&mut rt, "settings-theme-choice", 2, 3);
+        assert_eq!(rt.state.appearance.theme, ThemeChoice::Palette);
+        assert!(rt.find("settings-palette-preset").is_some(), "Palette shows its presets");
+
+        pick_segment(&mut rt, "settings-palette-preset", 1, 3);
+        assert_eq!(rt.state.appearance.palette, PalettePreset::Ocean);
+
+        pick_segment(&mut rt, "settings-motion-choice", 2, 3);
+        assert_eq!(rt.state.appearance.motion, MotionChoice::Reduced);
+        assert!(rt.state.effective_reduced_motion(false));
+
+        pick_segment(&mut rt, "settings-theme-choice", 1, 3);
+        assert_eq!(rt.state.appearance.theme, ThemeChoice::Neutral);
+        assert!(rt.find("settings-palette-preset").is_none(), "presets hide again");
+    }
+
+    #[test]
+    fn appearance_setters_keep_light_and_dark_in_step() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.set_appearance(AppearanceMode::Dark);
+        assert!(state.effective_dark(false));
+        state.set_appearance(AppearanceMode::Light);
+        assert!(!state.effective_dark(true));
+        state.set_appearance(AppearanceMode::System);
+        assert!(state.effective_dark(true));
+        assert!(!state.effective_dark(false));
+        state.set_motion(MotionChoice::Reduced);
+        assert!(state.effective_reduced_motion(false));
+        state.set_motion(MotionChoice::Full);
+        assert!(!state.effective_reduced_motion(true));
+    }
+
+    #[test]
+    fn the_page_and_fullscreen_player_use_the_chosen_scheme() {
+        for (mode, system_dark) in [
+            (AppearanceMode::System, true),
+            (AppearanceMode::System, false),
+            (AppearanceMode::Light, true),
+            (AppearanceMode::Dark, false),
+        ] {
+            let mut state = sample_viewer();
+            state.viewer_fullscreen = true;
+            state.appearance.appearance = mode;
+            let dark = mode.dark(system_dark);
+            let assets = crate::theme::assets(&state.appearance, dark);
+            let mut rt =
+                Runtime::new(state, view::view, (1180.0, 760.0), Env::new(system_dark, 1.0));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let root = elements.iter().find(|element| element.key.as_deref() == Some("app-root"));
+            assert_eq!(root.unwrap().fill, assets.page.bg, "{mode:?} page");
+            let player =
+                elements.iter().find(|element| element.key.as_deref() == Some("fullscreen-player"));
+            assert_eq!(player.unwrap().fill, assets.page.bg, "{mode:?} fullscreen");
+        }
+    }
+
+    #[test]
+    fn motion_choice_is_applied_before_the_view_builds() {
+        for (choice, system_reduced, expected) in [
+            (MotionChoice::System, true, true),
+            (MotionChoice::System, false, false),
+            (MotionChoice::Full, true, false),
+            (MotionChoice::Reduced, false, true),
+        ] {
+            let mut state = sample_settings();
+            state.appearance.motion = choice;
+            let mut rt = Runtime::new(state, observing_view, view::MIN_WINDOW, Env::new(true, 1.0));
+            rt.set_system_reduced_motion(system_reduced);
+            rt.frame(0.0);
+            assert_eq!(
+                MOTION_SEEN.with(|seen| seen.get()),
+                Some(expected),
+                "{choice:?} with system {system_reduced}"
+            );
+        }
+    }
+
+    #[test]
+    fn reduced_motion_disables_the_library_hover_preview() {
+        let mut state = sample_library();
+        state.appearance.motion = MotionChoice::Reduced;
+        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("clip-card-sample-0").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(1.0);
+        assert!(rt.state.hover_clip.is_none(), "no moving preview starts under Reduced");
+        assert!(rt.find("clip-picture-sample-0").is_some(), "the still stays");
     }
 
     #[test]
