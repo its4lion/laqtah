@@ -2,7 +2,13 @@
 
 The installer is an Inno Setup 6 script. It installs per user (no admin), copies the pinned
 FFmpeg sidecars next to `laqtah.exe`, and creates the Start Menu shortcut that carries the
-`Laqtah` AppUserModelID. Toasts and the tray use the same identity.
+`Laqtah` AppUserModelID. Toasts and the tray use the same identity. Uninstall removes the
+shortcut and the optional `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Laqtah` value; it
+never touches the user's library.
+
+Media commands (probe, thumbnails, playback, editor export, selftest and the recorder) resolve
+`ffmpeg.exe`/`ffprobe.exe` next to `laqtah.exe` first. Keep both sidecars in the staged directory;
+the package does not modify the user's `PATH`.
 
 ## Stage and build
 

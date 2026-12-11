@@ -21,7 +21,7 @@ pub const TRACK_SAMPLE_RATE: u32 = RATE;
 pub const PEAKS_PER_SECOND: f32 = 100.0;
 
 pub fn probe_summary(path: &Path) -> Result<ProbeSummary> {
-    let info = media::probe("ffprobe", path)?;
+    let info = media::probe(&crate::tools::ffprobe(), path)?;
     let video = info.streams.iter().find(|s| s.codec_type == "video").context("No video stream")?;
     let fps = video
         .avg_frame_rate
@@ -95,7 +95,7 @@ fn extract_track_cancellable(
     dest: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let info = media::probe_cancellable("ffprobe", video, cancel)?;
+    let info = media::probe_cancellable(&crate::tools::ffprobe(), video, cancel)?;
     let out = super::process::output(
         Command::new(bin)
             .args(["-v", "error", "-nostdin", "-y", "-i"])
@@ -183,7 +183,7 @@ fn prepare_media(
     waveforms: bool,
     cancel: &AtomicBool,
 ) -> Result<PreparedClip> {
-    let info = media::probe_cancellable("ffprobe", path, cancel)?;
+    let info = media::probe_cancellable(&crate::tools::ffprobe(), path, cancel)?;
     let video = info.streams.iter().find(|s| s.codec_type == "video").context("No video stream")?;
     if !info.duration_seconds.is_finite() || info.duration_seconds <= 0.0 {
         bail!("Invalid recording duration");
@@ -212,7 +212,7 @@ fn prepare_media(
         if !wav.exists() {
             let temp = folder.join(format!("{}.tmp.wav", storage::new_clip_id()));
             if let Err(error) =
-                extract_track_cancellable("ffmpeg", path, audio.index, &temp, cancel)
+                extract_track_cancellable(&crate::tools::ffmpeg(), path, audio.index, &temp, cancel)
             {
                 let _ = std::fs::remove_file(&temp);
                 return Err(error);
@@ -263,7 +263,7 @@ fn prepare_media(
     }
     let thumb = folder.join("thumbnail.png");
     if waveforms && !thumb.exists() {
-        let _ = frame_cancellable("ffmpeg", path, 0.0, &thumb, 320, cancel);
+        let _ = frame_cancellable(&crate::tools::ffmpeg(), path, 0.0, &thumb, 320, cancel);
     }
     Ok(PreparedClip {
         clip_id: id.into(),
@@ -286,7 +286,7 @@ pub fn export_cancellable(
     cancel: Arc<AtomicBool>,
     progress: impl Fn(f64),
 ) -> Result<f64> {
-    let info = media::probe_cancellable("ffprobe", input, &cancel)?;
+    let info = media::probe_cancellable(&crate::tools::ffprobe(), input, &cancel)?;
     edits::validate(
         model,
         info.duration_seconds,
@@ -441,7 +441,7 @@ pub fn export_cancellable(
         let _ = std::fs::remove_file(&temp);
         bail!("Export failed: {error}");
     }
-    let result = match media::probe_cancellable("ffprobe", &temp, &cancel) {
+    let result = match media::probe_cancellable(&crate::tools::ffprobe(), &temp, &cancel) {
         Ok(result) => result,
         Err(error) => {
             let _ = std::fs::remove_file(&temp);
@@ -477,7 +477,7 @@ pub fn montage(
 ) -> Result<f64> {
     let pros: Vec<media::MediaInfo> = clips
         .iter()
-        .map(|path| media::probe_cancellable("ffprobe", path, &cancel))
+        .map(|path| media::probe_cancellable(&crate::tools::ffprobe(), path, &cancel))
         .collect::<Result<Vec<_>>>()?;
     if clips.len() < 2 {
         bail!("A montage needs at least two clips");
@@ -598,7 +598,7 @@ pub fn montage(
         let _ = std::fs::remove_file(&temp);
         bail!("Montage failed: {error}");
     }
-    let result = match media::probe_cancellable("ffprobe", &temp, &cancel) {
+    let result = match media::probe_cancellable(&crate::tools::ffprobe(), &temp, &cancel) {
         Ok(result) => result,
         Err(error) => {
             let _ = std::fs::remove_file(&temp);

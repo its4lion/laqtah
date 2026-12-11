@@ -7,7 +7,9 @@
 
 use crate::controller::Controller;
 use anyhow::{Context, Result, bail};
-use laqtah_contract::{CaptureStatus, Command, DesktopStatus, Reply, SaveRequest, SaveShortcut};
+use laqtah_contract::{
+    CaptureSettings, CaptureStatus, Command, DesktopStatus, Reply, SaveRequest, SaveShortcut,
+};
 use laqtah_ipc::ui_instance::Target;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -39,7 +41,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
     IShellLinkW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW, ShellLink,
+    NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    SetCurrentProcessExplicitAppUserModelID, Shell_NotifyIconW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -538,7 +541,11 @@ fn ensure_toast_identity() -> Result<()> {
     }
     let file: IPersistFile = link.cast().context("The shortcut cannot be saved")?;
     unsafe { file.Save(&HSTRING::from(path.to_string_lossy().as_ref()), true) }
-        .context("Could not write the Laqtah Start Menu shortcut")
+        .context("Could not write the Laqtah Start Menu shortcut")?;
+    // Give the running process the same identity as the shortcut and notifier, so the taskbar
+    // and Action Center group Laqtah under one AUMID instead of the executable path.
+    unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(TOAST_APP_ID)) }
+        .context("Could not set the Laqtah process AppUserModelID")
 }
 
 fn show_toast(title: &str, body: &str, controller: &Weak<Controller>) -> Result<()> {
@@ -683,6 +690,7 @@ pub fn tray(
             }
             return;
         }
+        set_icon_version(window);
         if let Ok(mut status) = status.lock() {
             status.tray = true;
         }
@@ -731,7 +739,9 @@ unsafe extern "system" fn tray_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if TASKBAR_CREATED.get().is_some_and(|created| *created == message) {
-        add_icon(hwnd);
+        if add_icon(hwnd) {
+            set_icon_version(hwnd);
+        }
         return LRESULT(0);
     }
     match message {
@@ -773,14 +783,18 @@ fn show_menu(hwnd: HWND) {
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
-    let label = state
+    let (label, session) = state
         .controller
         .upgrade()
         .and_then(|controller| match controller.handle(Command::Status) {
-            Reply::Status { state } => Some(status_label(&state)),
+            Reply::Status { state } => Some((
+                status_label(&state),
+                state.mode.is_session()
+                    || state.settings.as_ref().is_some_and(CaptureSettings::is_session),
+            )),
             _ => None,
         })
-        .unwrap_or_else(|| "Connecting to recorder…".into());
+        .unwrap_or_else(|| ("Connecting to recorder…".into(), false));
     let label = wide(&label);
     unsafe {
         let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(label.as_ptr()));
@@ -792,7 +806,16 @@ fn show_menu(hwnd: HWND) {
             MENU_START_STOP,
             PCWSTR(wide("Start / stop recording").as_ptr()),
         );
-        let _ = AppendMenuW(menu, MF_STRING, MENU_SAVE, PCWSTR(wide("Save replay").as_ptr()));
+        if session {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | MF_GRAYED,
+                MENU_SAVE,
+                PCWSTR(wide("Save replay · unavailable in full session").as_ptr()),
+            );
+        } else {
+            let _ = AppendMenuW(menu, MF_STRING, MENU_SAVE, PCWSTR(wide("Save replay").as_ptr()));
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, PCWSTR(wide("Quit Laqtah").as_ptr()));
         let mut point = POINT::default();
@@ -880,6 +903,16 @@ fn add_icon(hwnd: HWND) -> bool {
     data.hIcon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
     copy_wide(&mut data.szTip, "Laqtah");
     unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool()
+}
+
+/// Opts the icon into `NOTIFYICON_VERSION_4` so taskbar callbacks carry the documented
+/// coordinates and event word instead of the legacy packed `wParam`.
+fn set_icon_version(hwnd: HWND) {
+    let mut data = icon_data(hwnd);
+    data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+    }
 }
 
 fn update_tooltip(hwnd: HWND) {
@@ -971,5 +1004,52 @@ mod tests {
             .collect();
         assert_eq!(seconds.get(&hotkey_id(0)).copied().flatten(), None);
         assert_eq!(seconds.get(&hotkey_id(1)).copied().flatten(), Some(30));
+    }
+
+    #[test]
+    fn shortcut_text_maps_to_windows_modifiers_and_keys() {
+        let (modifiers, key) = parse_shortcut("ctrl+shift+F9").unwrap();
+        assert_eq!(modifiers, MOD_CONTROL | MOD_SHIFT);
+        assert_eq!(key, VK_F9.0 as u32);
+        let (modifiers, key) = parse_shortcut("Win+Alt+K").unwrap();
+        assert_eq!(modifiers, MOD_WIN | MOD_ALT);
+        assert_eq!(key, 'K' as u32);
+        assert!(parse_shortcut("CTRL+SHIFT").is_err(), "a modifier alone is not a key");
+        assert!(parse_shortcut("CTRL+Mouse4").is_err(), "unsupported keys are refused");
+    }
+
+    #[test]
+    fn toast_text_is_xml_escaped() {
+        assert_eq!(xml_escape("A & B <tag> \"quote\""), "A &amp; B &lt;tag&gt; &quot;quote&quot;");
+    }
+
+    #[test]
+    fn tray_and_notice_labels_name_the_real_capture_state() {
+        let mut state = laqtah_contract::CaptureState {
+            status: CaptureStatus::Recording,
+            mode: laqtah_contract::CaptureMode::Session,
+            settings: None,
+            buffer_seconds: 300,
+            available_seconds_estimate: 10,
+            started_at_unix: Some(1),
+            last_saved: None,
+            error: None,
+            detected_game: None,
+        };
+        assert_eq!(status_label(&state), "Recording session");
+        state.status = CaptureStatus::Saving;
+        assert_eq!(status_label(&state), "Saving replay…");
+        state.status = CaptureStatus::Failed;
+        assert_eq!(status_label(&state), "Recording stopped · error");
+
+        let saved = Notice::Saved {
+            title: "Laqtah 2026-12-11".into(),
+            seconds: 12.5,
+            clip_id: "clip".into(),
+            folder: None,
+        };
+        let (title, body) = saved.text();
+        assert!(title.starts_with("Replay saved:"), "{title}");
+        assert!(body.contains("12.5 seconds"), "{body}");
     }
 }

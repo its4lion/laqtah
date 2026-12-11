@@ -735,7 +735,7 @@ impl Controller {
                     let dest =
                         folder.join(format!("{}-export.mp4", laqtah_media::library::new_clip_id()));
                     let seconds = editor::export_cancellable(
-                        "ffmpeg",
+                        &laqtah_media::tools::ffmpeg(),
                         &path,
                         &edits,
                         &dest,
@@ -817,7 +817,14 @@ impl Controller {
                 let dest = editor::editor_cache_dir()?.join(format!("thumb-{hash:x}.png"));
                 std::fs::create_dir_all(dest.parent().context("Missing cache")?)?;
                 if !dest.exists() {
-                    editor::frame_cancellable("ffmpeg", &path, 0.0, &dest, 320, &self.cancel)?;
+                    editor::frame_cancellable(
+                        &laqtah_media::tools::ffmpeg(),
+                        &path,
+                        0.0,
+                        &dest,
+                        320,
+                        &self.cancel,
+                    )?;
                 }
                 Ok(Reply::Thumbnail { clip_id, path: dest.to_string_lossy().into() })
             }
@@ -845,7 +852,7 @@ impl Controller {
                     if !dest.exists()
                         && working
                         && let Err(error) = editor::frame_cancellable(
-                            "ffmpeg",
+                            &laqtah_media::tools::ffmpeg(),
                             &path,
                             second,
                             &dest,
@@ -870,7 +877,14 @@ impl Controller {
                 let path = self.library()?.find(&clip_id)?;
                 let previous = library::covers_of(&path, &clip_id);
                 let dest = library::next_cover_path(&path, &clip_id);
-                editor::frame_cancellable("ffmpeg", &path, seconds, &dest, 640, &self.cancel)?;
+                editor::frame_cancellable(
+                    &laqtah_media::tools::ffmpeg(),
+                    &path,
+                    seconds,
+                    &dest,
+                    640,
+                    &self.cancel,
+                )?;
                 for before in previous {
                     if before != dest {
                         let _ = std::fs::remove_file(before);
@@ -897,12 +911,17 @@ impl Controller {
                     let folder = self.library()?.folder_for(game.as_deref());
                     std::fs::create_dir_all(&folder)?;
                     let dest = folder.join(format!("montage-{}.mp4", library::new_clip_id()));
-                    let seconds =
-                        editor::montage("ffmpeg", &clips, &dest, self.cancel.clone(), |p| {
+                    let seconds = editor::montage(
+                        &laqtah_media::tools::ffmpeg(),
+                        &clips,
+                        &dest,
+                        self.cancel.clone(),
+                        |p| {
                             if let Ok(mut job) = self.job.lock() {
                                 job.progress = p;
                             }
-                        })?;
+                        },
+                    )?;
                     Ok((dest, seconds))
                 })();
                 let mut job = self.job.lock().map_err(|_| anyhow::anyhow!("Job unavailable"))?;

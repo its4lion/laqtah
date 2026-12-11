@@ -52,5 +52,10 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Name: "{autoprograms}\Laqtah"; Filename: "{app}\{#AppExe}"; AppUserModelID: "Laqtah"; Comment: "Laqtah game clipper"
 Name: "{autodesktop}\Laqtah"; Filename: "{app}\{#AppExe}"; AppUserModelID: "Laqtah"; Comment: "Laqtah game clipper"; Tasks: desktopicon
 
+; Autostart is opt-in from the app. Uninstall removes the Run value (if present) and the Start
+; Menu shortcut that carries the toast AUMID; the user's library is never touched.
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Laqtah"; Flags: uninsdeletevalue
+
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch Laqtah"; Flags: nowait postinstall skipifsilent

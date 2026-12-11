@@ -203,7 +203,7 @@ mod tests {
     fn a_saved_video_yields_three_small_muted_frames() {
         let path = std::env::temp_dir()
             .join(format!("laqtah-hover-{}.mp4", crate::library::new_clip_id()));
-        let generated = std::process::Command::new("ffmpeg")
+        let generated = std::process::Command::new(crate::tools::ffmpeg())
             .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30"])
             .args(["-t", "2", "-c:v", "mpeg4", "-an"])
             .arg(&path)

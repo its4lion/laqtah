@@ -164,8 +164,8 @@ fn run_selftest(arguments: &Arguments) -> anyhow::Result<()> {
         marker_source: None,
         marker_frequency_hz: 3000.0,
         report_path: arguments.value("report").map(std::path::PathBuf::from),
-        ffprobe_bin: "ffprobe".to_string(),
-        ffmpeg_bin: "ffmpeg".to_string(),
+        ffprobe_bin: laqtah_media::tools::ffprobe(),
+        ffmpeg_bin: laqtah_media::tools::ffmpeg(),
     };
 
     let report: SelfTestReport = laqtah_controller::selftest::run(&options)?;

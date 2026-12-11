@@ -35,27 +35,40 @@ Explicitly not part of this plan:
 
 - `crates/laqtah-engine/src/engine/wgc/` implements the `Recorder` contract behind
   `#[cfg(windows)]`: WGC capture and pacing, WASAPI loopback/microphone/process capture, FFmpeg
-  supervision, the fMP4 RAM/disk and Matroska RAM replay rings, save/remux, and the
-  window/monitor picker. Codec and encoder selection maps to NVENC/QSV/AMF/software FFmpeg
-  encoders.
+  supervision, the fMP4 RAM/disk and Matroska RAM replay rings, save/remux, full-session
+  recording, and the window/monitor picker. Codec and encoder selection maps to
+  NVENC/QSV/AMF/software FFmpeg encoders.
+- Full-session mode writes one continuous Matroska file (`.laqtah-<id>.mkv.part`) for every
+  codec. Stop closes the audio pipes and video stdin, waits for FFmpeg to finalize the file,
+  remuxes/probes it and atomically renames it to `Laqtah-<id>.mkv`. A source loss or forced stop
+  preserves the readable `.part` file and never adopts it. This path is source-only until the
+  Windows gate runs.
 - RAM replay is unchanged. Disk replay for H.264/HEVC/AV1 uses a file-backed circular fragment
   ring (`engine/replay_disk.rs`); VP8/VP9 remain Matroska/RAM-only and are refused with an
-  explicit error when Disk is selected. `laqtah-capabilities/src/windows.rs` now reports
+  explicit error when Disk is selected. `laqtah-capabilities/src/windows.rs` reports
   `disk_replay_supported() == true`, so the controller's Auto policy can choose Disk.
-- Remaining replay gaps: no Matroska/VP8/VP9 disk ring, and neither RAM nor disk replay has been
-  exercised on a real Windows machine yet. The disk/index/parser unit tests run on Linux with
-  synthetic fragments.
+- Remaining replay/session gaps: no Matroska/VP8/VP9 disk ring; neither replay nor the session
+  writer has been exercised on a real Windows machine. The disk/index/parser unit tests run on
+  Linux with synthetic fragments; Windows-gated tests type-check in the cross-build.
 - `laqtah-capabilities/src/windows.rs`, `laqtah-controller/src/desktop_windows.rs`,
   `laqtah-ipc/src/*_windows.rs`, `laqtah-session/src/windows.rs`, `laqtah-storage`'s Windows
   branches, `laqtah-detect/src/windows.rs` and `laqtah-client` lifecycle have Windows backends.
-- `cargo check`/`clippy` for the Windows target pass on this machine through a cross-build shim,
-  but nothing has been linked or executed on Windows. A full MSVC link needs `link.exe`.
-- Application audio sessions are enumerated from active WASAPI render sessions, per-source gain
-  changes live, named pipes carry an owner-only DACL, and the controller writes the Start Menu
-  shortcut that registers the toast AUMID. Clicking a toast while the controller runs opens the
-  window. Cold activation from a stopped process still needs a registered COM activator.
-- `packaging/windows/laqtah.iss` and `packaging/windows/package.ps1` define the per-user package; neither
-  has been executed, and the FFmpeg sidecars must be supplied from a pinned build.
+- The Windows target has a Linux cross-build check path, but this revision's check is deferred
+  until the single final verification run. Nothing has been linked or executed on Windows; a full
+  MSVC link needs `link.exe`.
+- Application audio sessions are enumerated from active WASAPI render sessions and revalidated
+  by executable before process-loopback start, so a recycled process id cannot record another
+  app. Per-source gain changes live, named pipes carry an owner-only DACL, and the controller
+  writes the Start Menu shortcut that registers the toast AUMID. Clicking a toast while the
+  controller runs opens the window. Cold activation from a stopped process still needs a
+  registered COM activator.
+- The Windows microphone meter uses a bounded WASAPI capture worker with the same peak/RMS
+  smoothing as Linux. It is source-only and needs a real capture endpoint to validate.
+- Media commands resolve `ffmpeg.exe`/`ffprobe.exe` next to `laqtah.exe` first, then fall back to
+  the platform name. This covers probe, thumbnails, playback, editor export and the selftest
+  without changing the user's `PATH`.
+- `packaging/windows/laqtah.iss` and `packaging/windows/package.ps1` define the per-user package;
+  neither has been executed, and the FFmpeg sidecars must be supplied from a pinned build.
 - The checklist below lists what must be verified before a Windows build is meaningful.
 
 ### Reference notes that shaped the decision
@@ -116,7 +129,7 @@ Crate ownership:
 
 | Work | Crate |
 | --- | --- |
-| Window/monitor/audio capability discovery, labels and ids | `laqtah-capabilities/src/windows.rs` (app-audio sessions still missing) |
+| Window/monitor/audio capability discovery, labels and ids, including active app sessions | `laqtah-capabilities/src/windows.rs` |
 | `Recorder` implementation, WGC, WASAPI capture, FFmpeg supervision, replay ring | `laqtah-engine`, `src/engine/wgc.rs` and `src/engine/replay*.rs` |
 | Global shortcut, tray, toast, activation, single instance | `laqtah-controller`/`laqtah-ipc` Windows backends |
 | Game/window title detection | `laqtah-detect` Windows backend |
@@ -169,11 +182,16 @@ left running and the settings are not accepted.
 `save(seconds)` never stops capture. It snapshots the encoded ring, writes and validates one
 file, and returns `SaveOutcome` with the file path and the measured request-to-confirmation
 latency. The save is only claimed after the bytes are on disk and FFprobe confirms the expected
-video and audio stream count.
+video and audio stream count. A full session refuses `save`; Stop finalizes the one continuous
+file instead.
 
-`stop()` stops the frame pool/session, stops and joins the WASAPI readers, closes FFmpeg stdin,
-waits a bounded time for FFmpeg to exit, then terminates the process job if needed. Unsaved replay
-history is discarded; no file is produced. All handles and COM objects are released.
+`stop()` in replay mode stops the frame pool/session, stops and joins the WASAPI readers, closes
+FFmpeg stdin, waits a bounded time for FFmpeg to exit, then terminates the process job if needed.
+Unsaved replay history is discarded; no file is produced. In full-session mode the order is
+reversed: signal every producer, join the frame and audio threads so stdin and the audio pipes
+close, wait for FFmpeg to write the Matroska trailer, then remux, probe and atomically rename the
+file. A timeout or nonzero FFmpeg exit preserves the readable `.mkv.part` file and returns an
+error naming it. All handles and COM objects are released in both modes.
 
 `is_running()` is true only when the WGC session, all audio readers and the FFmpeg process are
 alive. `lost_source()` returns the friendly label of the first lost target or source: a closed
@@ -279,19 +297,20 @@ Mapping to the existing contract:
 | --- | --- | --- |
 | Render endpoint, loopback capture | `wasapi:output:<endpoint id>` | `Output` |
 | Capture endpoint (microphone) | `wasapi:input:<endpoint id>` | `Input` |
-| Default render endpoint, resolved at start | `wasapi:default-output` | `DefaultOutput` |
-| Default capture endpoint, resolved at start | `wasapi:default-input` | `DefaultInput` |
-| Process loopback for one application | `wasapi:app:<percent-encoded exe path>:<pid>` | `Application` |
+| Default render endpoint, resolved at start | `default_output` (also accepts `wasapi:default-output`) | `DefaultOutput` |
+| Default capture endpoint, resolved at start | `default_input` (also accepts `wasapi:default-input`) | `DefaultInput` |
+| Process loopback for one application | `wasapi:app:<exe basename>:<pid>` | `Application` |
 
 The default endpoints are resolved when the capture starts. If the user changes the Windows
 default device, the current capture keeps the old resolved endpoint and `lost_source()` names it
 if it disappears; do not silently switch mid-recording. The next start resolves the new default.
 
-An app source is identified by executable path plus the process id observed during discovery.
-At start, resolve the executable again. If it is not running or the process loopback activation
-fails, fail the selected source; never capture all desktop audio in its place. Process loopback
-includes the target process and its child processes by default. Some applications, protected
-processes and anti-cheat services cannot be captured; report that.
+An app source is identified by executable basename plus the process id observed during
+discovery. At start, read the current image name for that pid and require the basename to match;
+a recycled pid fails the source with its stored application name. If it is not running or the
+process loopback activation fails, fail the selected source; never capture all desktop audio in
+its place. Process loopback includes the target process and its child processes by default. Some
+applications, protected processes and anti-cheat services cannot be captured; report that.
 
 ### Capture streams
 
@@ -341,6 +360,16 @@ controller's shortcut thread (or use a low-level keyboard hook only with explici
 Polling a configured key is not a keyboard logger; do not monitor any other key and do not add a
 hook by default. If the user changes the PTT binding while recording, release the old gate and
 start the new one.
+
+### Settings microphone meter
+
+Settings → Audio uses a separate short-lived WASAPI capture client, not the recorder. The worker
+opens only the selected `default_input` or `wasapi:input:<id>` endpoint, polls a bounded number
+of packets, downmixes them to mono and feeds the shared peak/RMS smoothing used by Linux. Two
+seconds without a poll stop the client; Pause stops it immediately when a capture is about to
+start. An unsupported id or activation failure is reported as an unavailable meter, never as a
+zero level and never by opening another microphone. This is source-only until validated on real
+hardware.
 
 ### Noise suppression
 
@@ -480,6 +509,20 @@ the first implementation. For an MKV variant, run FFmpeg with `-f matroska` and 
 `Cluster` elements as entries; the final file is then `.mkv`, never a mix of the two containers.
 Do not pretend a fragmented MP4 is a plain fast-start MP4: the final save step remuxes it.
 
+### Full-session output
+
+Full-session mode does not use the ring. FFmpeg writes one continuous Matroska file to stdout,
+which the worker redirects into `.laqtah-<id>.mkv.part` in the capture inbox. Matroska is used
+for every codec because a crash or forced stop leaves readable clusters; an unfinalized MP4 can
+lose the index. On Stop, the worker closes the audio pipes and video stdin, waits for FFmpeg to
+finish, probes the expected video/audio layout, remuxes for a seekable index, and atomically
+renames the result to `Laqtah-<id>.mkv`. The controller then adopts it exactly like a replay save.
+
+The session file is reported by `recording_path()` while it runs so a crash message can name it.
+No `.part` file is adopted as a completed recording, and a failed start removes its own
+intermediate file. The producer order (join capture and audio before waiting for FFmpeg) is what
+lets FFmpeg finalize instead of being killed mid-write.
+
 ### Disk storage (H.264/HEVC/AV1)
 
 When the resolved storage is Disk, `engine/replay_disk.rs` owns the encoded history instead of the
@@ -577,6 +620,10 @@ contract types, including applications with an active render session:
 - `disk_replay_supported()`: `true`. The controller fills `MemoryInfo.disk_replay_supported` from
   it, so RAM/Disk/Auto policies and the Settings storage list reflect the Windows disk ring. The
   flag is engine-wide; the VP8/VP9 restriction is enforced at start.
+- `supports_session_recording`: `true`. The WGC worker has the continuous Matroska writer above;
+  this remains a source-only claim until the real-Windows gate passes.
+- `tested_audio_tracks`: `0`. The source has no measured Windows track ceiling; do not advertise
+  a copied number.
 
 Capability discovery is read-only and must not prompt for permissions, start a capture or leave
 COM objects alive. It runs from a background thread and results are cached briefly so the tray and
@@ -599,7 +646,9 @@ store. `RegisterHotKey` is press-only; see the PTT polling rule in section 6.
 Use `Shell_NotifyIconW` with `NOTIFYICON_VERSION_4`, a `WM_APP` callback message, a native popup
 menu, left-click activation and a taskbar-recreated handler. Keep the same actions as the Linux
 tray: start, stop, save, open Laqtah, quit. Tooltip text must say "Laqtah" and show the real
-recording/replay state, not a static label.
+recording/replay state, not a static label. The source opts into version 4 after adding the icon
+and after Explorer recreates the taskbar, and disables Save replay while a full session owns the
+file.
 
 ### Toast notifications
 
@@ -645,10 +694,14 @@ other sessions.
 - Ship the optional RNNoise model only if `arnndn` is offered; record its license and hash.
 - Register the AppUserModelID and Start Menu shortcut during install. Provide a clean uninstall
   that removes the shortcut, autostart entry and tray icon; never remove the user's library.
-  `packaging/windows/laqtah.iss` (Inno Setup 6) installs per user and carries the `Laqtah` AUMID;
-  `scripts/windows/package.ps1` stages the binary, sidecars and hashes before compiling it. The
-  controller also writes the same Start Menu shortcut on first run, so toasts work without a
-  packaged install. Neither path downloads FFmpeg; the pinned sidecars are supplied explicitly.
+  `packaging/windows/laqtah.iss` (Inno Setup 6) installs per user, carries the `Laqtah` AUMID and
+  deletes the optional `HKCU\...\Run` autostart value on uninstall;
+  `packaging/windows/package.ps1` stages the binary, sidecars and hashes before compiling it. The
+  controller also writes the same
+  Start Menu shortcut on first run, so toasts work without a packaged install. Neither path
+  downloads FFmpeg; the pinned sidecars are supplied explicitly.
+- Media commands resolve FFmpeg/FFprobe from the installed application directory first. The
+  package therefore must keep both sidecars next to `laqtah.exe` and must not rely on `PATH`.
 - Review FFmpeg and model licenses before distributing binaries. The release notes must list the
   exact FFmpeg build and its GPL/LGPL status, plus source-provision obligations.
 - No OBS installation, no `PATH` modification, no admin requirement and no Windows service.
@@ -714,14 +767,20 @@ GPU/driver and the bundled FFmpeg hash.
 | Disk replay refusal | Select Disk with VP8/VP9 | Error says disk replay is not implemented for VP8/VP9 yet; no capture starts, no RAM/container fallback |
 | Disk replay preflight | Start Disk on a volume below cap + headroom | Clear refusal names required and available space; no temp file is left |
 | Disk replay full | Make the replay volume full during a Disk capture | Session stops with the append error and a free-space/RAM instruction; temp file is removed |
+| Session start | Start a full session for 60 s, then stop | One `Laqtah-*.mkv`, expected tracks, capture state says Recording, no replay save is offered |
+| Session crash | Kill the controller or FFmpeg mid-session | `.mkv.part` remains readable, is never adopted, next start is clean |
+| Session stop failure | Fill the volume during a session | Stop reports the preserved file and no library entry is claimed |
+| Mic meter | Open Settings → Audio, speak, change device, close the page | Real level follows speech, only the selected device opens, closing the page stops it |
+| Mic meter paused | Open the meter, start a capture | Meter client stops before the recorder opens the microphone |
 | Save 30 s | Save before the buffer is full | Playable file, correct short duration, capture continues |
 | Save 5 min | Save under capture load | Playable file, correct tracks, start/end timing, latency recorded |
 | Save repeated | Save twice in a row | Separate files, no ring corruption, no unbounded copy |
 | Disk full | Save with the inbox on a full volume | Save fails clearly; capture is not reported as saved; original history remains |
 | FFmpeg loss | Kill `ffmpeg.exe` mid-recording | Session fails with exit code/stderr tail; no orphan process |
 | Hotkey | Register, rebind, conflict, quit | Bind accepted/rejected clearly; no stale registration |
-| Tray | Start, stop, save, open, quit | Actions work; icon survives Explorer restart |
-| Toast | Save, click toast | Notification arrives; click activates the existing instance |
+| Tray | Start, stop, save, open, quit, restart Explorer | Actions work; version-4 icon survives Explorer restart; Save is disabled during a session |
+| Toast | Save and stop a session, click each toast | Both notifications arrive with the `Laqtah` AUMID; click activates the existing instance |
+| Installer identity | Install, open the Start Menu shortcut, uninstall | Shortcut carries the same AUMID as the toasts; uninstall removes the shortcut and autostart value but not the library |
 | Single instance | Launch twice, run `controller run` twice | One controller; second process activates or exits |
 | Crash | Kill the controller and FFmpeg | No orphan FFmpeg (job object); next start works |
 | Clean install | Uninstall/reinstall on a clean VM | No dev tools, no OBS, no admin, codecs work |

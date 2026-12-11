@@ -115,7 +115,12 @@ line, so a second engine cannot change those rules.
   serves system audio, microphones and per-application audio.
 - Encode and mux with bundled `ffmpeg`/`ffprobe` child processes, one video pipe and one named audio
   pipe per source. Keep the replay ring in our process from encoded fragments.
-- Discover monitors and windows with native enumeration; resolve app audio sessions per process.
+- Full-session mode writes one continuous Matroska file, joins the producers, then lets FFmpeg
+  finalize before remux/probe/rename. An interrupted file stays readable and is never adopted.
+- Discover monitors and windows with native enumeration; resolve app audio sessions per process
+  and revalidate the executable before process loopback so a recycled pid cannot select another
+  app. The Settings microphone meter uses its own short-lived WASAPI client.
+- Resolve bundled FFmpeg/FFprobe next to the installed executable; do not require `PATH` changes.
 - Start with tested window/monitor capture. Game-hook/anti-cheat compatibility is not a universal
   guarantee.
 - Hardware encoders require runtime capability checks. Software fallback must be visible and

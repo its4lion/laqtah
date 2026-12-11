@@ -61,18 +61,24 @@ impl DiagnosticReport {
 pub fn collect() -> DiagnosticReport {
     let mut checks = Vec::new();
     #[cfg(unix)]
-    let tools =
-        [("gpu-screen-recorder", "--version"), ("ffmpeg", "-version"), ("ffprobe", "-version")];
+    let tools = [
+        ("gpu-screen-recorder", "gpu-screen-recorder".to_string(), "--version"),
+        ("ffmpeg", laqtah_media::tools::ffmpeg(), "-version"),
+        ("ffprobe", laqtah_media::tools::ffprobe(), "-version"),
+    ];
     #[cfg(windows)]
-    let tools = [("ffmpeg", "-version"), ("ffprobe", "-version")];
-    for (bin, flag) in tools {
-        let check = match Process::new(bin).arg(flag).output() {
+    let tools = [
+        ("ffmpeg", laqtah_media::tools::ffmpeg(), "-version"),
+        ("ffprobe", laqtah_media::tools::ffprobe(), "-version"),
+    ];
+    for (name, bin, flag) in tools {
+        let check = match Process::new(&bin).arg(flag).output() {
             Ok(output) if output.status.success() => Check {
-                name: bin,
+                name,
                 state: CheckState::Pass,
                 detail: String::from_utf8_lossy(&output.stdout).lines().next().unwrap_or("Available").chars().take(160).collect(),
             },
-            _ => Check { name: bin, state: CheckState::Failed, detail: "Missing or not executable. Install the dependency using your distribution's supported package source; Laqtah does not install system packages.".into() },
+            _ => Check { name, state: CheckState::Failed, detail: "Missing or not executable. Install the dependency using your distribution's supported package source; Laqtah does not install system packages.".into() },
         };
         checks.push(check);
     }

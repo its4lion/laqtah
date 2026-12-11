@@ -39,6 +39,18 @@ release.
 - A release with a human-readable notes page offers **Open full notes**; a JSON dev-notes feed is
   not opened as a page.
 
+### Windows source parity (not a support claim)
+
+- Full-session recording now has a Windows source path that writes one continuous Matroska file,
+  finalizes it on Stop and preserves an interrupted file without adopting it.
+- The Windows microphone meter now reads the selected WASAPI endpoint instead of returning a
+  placeholder, and the microphone mono downmix is applied after a save.
+- Media commands resolve the bundled FFmpeg/FFprobe next to the installed executable, and
+  application audio rechecks the selected executable before process-loopback capture.
+- The tray uses `NOTIFYICON_VERSION_4`, disables Save during a full session, and the installer
+  removes the optional autostart value on uninstall. Windows remains unvalidated until the gate
+  in `docs/windows.md` runs on real hardware.
+
 ## [0.1.0] - 2026-12-10
 
 The first Laqtah release: local-first game capture, a replay buffer, a clip library, a focused

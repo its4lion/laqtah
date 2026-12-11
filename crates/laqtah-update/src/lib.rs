@@ -182,10 +182,22 @@ fn load_text(source: &str, what: &str) -> Result<String> {
             .with_context(|| format!("Could not fetch the {what} from {source}"))?;
         response.into_body().read_to_string().with_context(|| format!("Could not read the {what}"))
     } else {
-        let path = source.strip_prefix("file://").unwrap_or(source);
-        std::fs::read_to_string(path)
-            .with_context(|| format!("Could not read the {what} at {path}"))
+        let path = local_path(source);
+        std::fs::read_to_string(&path)
+            .with_context(|| format!("Could not read the {what} at {}", path.display()))
     }
+}
+
+/// Converts a local path or `file://` URL to a platform path.
+///
+/// A browser-style Windows URL is `file:///C:/feed/release.json`; the extra slash before the
+/// drive letter is part of the URL, not the filesystem path.
+fn local_path(source: &str) -> std::path::PathBuf {
+    let raw = source.strip_prefix("file://").unwrap_or(source);
+    #[cfg(windows)]
+    let raw =
+        raw.strip_prefix('/').filter(|rest| rest.as_bytes().get(1) == Some(&b':')).unwrap_or(raw);
+    std::path::PathBuf::from(raw)
 }
 
 /// Fetches the configured feed and returns a newer release for the selected channel, if any.
@@ -485,6 +497,29 @@ mod tests {
         };
         assert_eq!(parsed.notes, "fixture");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn browser_style_file_urls_become_local_paths() {
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                local_path("file:///tmp/release.json"),
+                std::path::Path::new("/tmp/release.json")
+            );
+            assert_eq!(local_path("/tmp/release.json"), std::path::Path::new("/tmp/release.json"));
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                local_path("file:///C:/feed/release.json"),
+                std::path::Path::new("C:/feed/release.json")
+            );
+            assert_eq!(
+                local_path(r"C:\feed\release.json"),
+                std::path::Path::new(r"C:\feed\release.json")
+            );
+        }
     }
 
     #[test]

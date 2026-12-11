@@ -42,6 +42,10 @@ jobs:
         run: cargo build --workspace --locked
       - name: Library tests
         run: cargo nextest run --workspace --lib --locked --profile ci
+      # The updater is platform-independent but its Windows file-URL and feed paths must run
+      # on the Windows target, not only on Linux.
+      - name: Updater tests
+        run: cargo nextest run -p laqtah-update --lib --locked --profile ci
       # `nextest list` compiles every test binary without running it, which is the
       # compile-only equivalent of `cargo test --no-run` for the integration tests.
       - name: Compile integration tests
