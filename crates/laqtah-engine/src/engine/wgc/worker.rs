@@ -219,8 +219,10 @@ fn start(
         None => Output::Replay { ring: ring.clone().context("The replay ring was not created")? },
     };
 
-    let mut parts = Parts::default();
-    parts.session_path = session.as_ref().map(|session| session.path.clone());
+    let mut parts = Parts {
+        session_path: session.as_ref().map(|session| session.path.clone()),
+        ..Parts::default()
+    };
     let mut sources = Vec::new();
     for id in &settings.audio_source_ids {
         shared.set_gain(id, settings.audio_volume(id));
