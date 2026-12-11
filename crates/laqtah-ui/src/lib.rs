@@ -950,6 +950,7 @@ mod tests {
         failed.autostart_error =
             Some("Start at login could not be changed: permission denied".into());
         rt.state.desktop = Some(failed);
+        rt.invalidate();
         rt.frame(0.0);
         assert!(
             rt.elements()
