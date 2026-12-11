@@ -2151,11 +2151,11 @@ fn onboarding(
             .grow(1.0)
             .gap(5.0)
             .child(el().h(3.0).w_full().radius(2.0).fill(fill).a11y_hidden())
-            .child(
-                text(item.label())
-                    .font(CAPTION)
-                    .color(if active { t.text } else { t.text_secondary }),
-            )
+            .child(text(item.label()).font(CAPTION).color(if active {
+                t.text
+            } else {
+                t.text_secondary
+            }))
     }));
     let skip = Button::new("Skip setup")
         .variant(ButtonVariant::Ghost)
@@ -2177,38 +2177,23 @@ fn onboarding(
         .radius(kit.radius.lg)
         .border(1.0, t.card_border)
         .child(text(step.title()).font(DISPLAY).color(t.text).wrap())
-        .child(
-            text(onboarding_subtitle(step))
-                .font(SUBTITLE)
-                .color(t.text_secondary)
-                .wrap(),
-        )
+        .child(text(onboarding_subtitle(step)).font(SUBTITLE).color(t.text_secondary).wrap())
         .child(body)
         .child(el().h(1.0).w_full().fill(t.separator).a11y_hidden())
         .child(onboarding_footer(kit, step));
     let content = col().w_full().gap(12.0).child(header).child(indicator).child(card);
-    col()
-        .key("onboarding")
-        .w_full()
-        .h_full()
-        .padding(28.0)
-        .child(
-            row()
+    col().key("onboarding").w_full().h_full().padding(28.0).child(
+        row().w_full().grow(1.0).min_h(0.0).justify_center().child(
+            col()
                 .w_full()
-                .grow(1.0)
+                .max_w(880.0)
+                .h_full()
                 .min_h(0.0)
-                .justify_center()
-                .child(
-                    col()
-                        .w_full()
-                        .max_w(880.0)
-                        .h_full()
-                        .min_h(0.0)
-                        .scroll(ScrollSpec { stick_bottom: false })
-                        .scroll_edge_fade(14.0)
-                        .child(content),
-                ),
-        )
+                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll_edge_fade(14.0)
+                .child(content),
+        ),
+    )
 }
 
 fn onboarding_subtitle(step: OnboardingStep) -> &'static str {
@@ -2247,10 +2232,7 @@ fn onboarding_welcome(t: &tok::Theme) -> El {
             "Local by default",
             "Clips land in your own library. There is no account, upload or telemetry.",
         ),
-        (
-            "Ready to change",
-            "Capture, audio and every save key stay editable in Settings.",
-        ),
+        ("Ready to change", "Capture, audio and every save key stay editable in Settings."),
     ] {
         body = body.child(
             row()
@@ -2449,9 +2431,7 @@ fn onboarding_try(t: &tok::Theme, kit: &Kit, s: &State) -> El {
                 .child(Badge::new(badge).variant(variant).build(kit)),
         )
         .child(
-            Progress::new(Some(s.buffer_fraction()))
-                .build(kit)
-                .key("onboarding-buffer-progress"),
+            Progress::new(Some(s.buffer_fraction())).build(kit).key("onboarding-buffer-progress"),
         )
         .child(text(message).font(type_::BODY).color(t.text_secondary).wrap());
     if ready {

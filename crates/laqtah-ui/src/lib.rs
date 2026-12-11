@@ -1583,7 +1583,7 @@ mod tests {
         state.settings_section = state::SettingsSection::Environment;
         state.update_status = Some(update_status("https://example.com/laqtah/release.json"));
         state.update_feed = rune::TextEdit::new("https://example.com/laqtah/release.json");
-        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 2.0));
+        let mut rt = Runtime::new(state, view::view, (1180.0, 1200.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
         click(&mut rt, "segment1");

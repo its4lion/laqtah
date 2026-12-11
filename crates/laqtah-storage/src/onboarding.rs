@@ -31,12 +31,7 @@ pub struct OnboardingRecord {
 
 impl Default for OnboardingRecord {
     fn default() -> Self {
-        Self {
-            version: VERSION,
-            completed: false,
-            skipped: false,
-            completed_at_unix: None,
-        }
+        Self { version: VERSION, completed: false, skipped: false, completed_at_unix: None }
     }
 }
 
@@ -125,7 +120,8 @@ mod tests {
         std::fs::write(root.join(FILE), "not json").unwrap();
         assert_eq!(OnboardingRecord::load_from(&root), None);
 
-        let newer = OnboardingRecord { version: VERSION + 1, completed: true, ..Default::default() };
+        let newer =
+            OnboardingRecord { version: VERSION + 1, completed: true, ..Default::default() };
         newer.save_to(&root).unwrap();
         assert_eq!(OnboardingRecord::load_from(&root), None);
 

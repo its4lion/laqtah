@@ -250,12 +250,8 @@ pub enum OnboardingStep {
 
 impl OnboardingStep {
     /// Every step, in order.
-    pub const ALL: [Self; 4] = [
-        OnboardingStep::Welcome,
-        OnboardingStep::Setup,
-        OnboardingStep::Try,
-        OnboardingStep::Done,
-    ];
+    pub const ALL: [Self; 4] =
+        [OnboardingStep::Welcome, OnboardingStep::Setup, OnboardingStep::Try, OnboardingStep::Done];
 
     /// The short name used by the step indicator.
     pub fn label(self) -> &'static str {
@@ -781,9 +777,7 @@ impl State {
 
     /// Leaves the introduction at any point. The choice is persisted like finishing it.
     pub fn skip_onboarding(&mut self) {
-        self.finish_onboarding_with(true, |skipped| {
-            OnboardingRecord::default().finish(skipped)
-        });
+        self.finish_onboarding_with(true, |skipped| OnboardingRecord::default().finish(skipped));
     }
 
     /// Reopens the introduction from Settings. The previous completion stays on disk until this
