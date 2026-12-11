@@ -15,6 +15,7 @@ use laqtah_contract::{
 use laqtah_ipc::ui_instance::Target;
 use laqtah_media::edits as edit_helpers;
 use laqtah_media::hover::{HoverCache, HoverFrames};
+use laqtah_storage::onboarding::OnboardingRecord;
 use rune::{Image, ImageCache, Pixels};
 use std::{
     cell::Cell,
@@ -231,6 +232,70 @@ impl View {
             View::Editor => "Editor",
             View::Settings => "Settings",
         }
+    }
+}
+
+/// One page of the introduction shown the first time the window opens.
+///
+/// The whole flow lives in the interface: it changes the shared recording settings through the
+/// same acknowledged controller commands as Settings, and its completion is a small local
+/// record, not part of the capture contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnboardingStep {
+    Welcome,
+    Setup,
+    Try,
+    Done,
+}
+
+impl OnboardingStep {
+    /// Every step, in order.
+    pub const ALL: [Self; 4] =
+        [OnboardingStep::Welcome, OnboardingStep::Setup, OnboardingStep::Try, OnboardingStep::Done];
+
+    /// The short name used by the step indicator.
+    pub fn label(self) -> &'static str {
+        match self {
+            OnboardingStep::Welcome => "Welcome",
+            OnboardingStep::Setup => "Setup",
+            OnboardingStep::Try => "Try",
+            OnboardingStep::Done => "Done",
+        }
+    }
+
+    /// The heading of this step's card.
+    pub fn title(self) -> &'static str {
+        match self {
+            OnboardingStep::Welcome => "Welcome to Laqtah",
+            OnboardingStep::Setup => "Choose what to record",
+            OnboardingStep::Try => "Practice a save",
+            OnboardingStep::Done => "You're ready to clip",
+        }
+    }
+
+    /// The next step; `None` after Done, when the flow returns to the library.
+    pub fn next(self) -> Option<Self> {
+        match self {
+            OnboardingStep::Welcome => Some(OnboardingStep::Setup),
+            OnboardingStep::Setup => Some(OnboardingStep::Try),
+            OnboardingStep::Try => Some(OnboardingStep::Done),
+            OnboardingStep::Done => None,
+        }
+    }
+
+    /// The previous step, or `None` on Welcome.
+    pub fn previous(self) -> Option<Self> {
+        match self {
+            OnboardingStep::Welcome => None,
+            OnboardingStep::Setup => Some(OnboardingStep::Welcome),
+            OnboardingStep::Try => Some(OnboardingStep::Setup),
+            OnboardingStep::Done => Some(OnboardingStep::Try),
+        }
+    }
+
+    /// Zero-based position in the indicator.
+    pub fn index(self) -> usize {
+        self as usize
     }
 }
 
@@ -455,6 +520,8 @@ impl ActiveHover {
 /// Everything the view reads.
 pub struct State {
     pub view: View,
+    /// The first-run introduction shown instead of the library, or `None` once it is done.
+    pub onboarding: Option<OnboardingStep>,
     pub connection: Connection,
     pub connection_error: Option<String>,
     pub capture: Option<CaptureState>,
@@ -579,6 +646,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             view: View::Library,
+            onboarding: None,
             connection: Connection::Connecting,
             connection_error: None,
             capture: None,
@@ -674,6 +742,85 @@ impl State {
             state.view = View::Library;
         }
         state
+    }
+
+    /// Opens the introduction at its first step. The window calls this when the config
+    /// directory has no completion record; Settings uses it for Run setup again.
+    pub fn begin_onboarding(&mut self) {
+        self.onboarding = Some(OnboardingStep::Welcome);
+        self.view = View::Library;
+        self.close_recording_menu();
+        self.close_quality_menu();
+        self.close_replay_menu();
+        self.settings_menu = None;
+        self.notice = None;
+    }
+
+    /// Moves to the next step. Done finishes the introduction and lands on the library.
+    pub fn advance_onboarding(&mut self) {
+        let Some(step) = self.onboarding else { return };
+        if let Some(next) = step.next() {
+            self.onboarding = Some(next);
+        } else {
+            self.finish_onboarding_with(false, |skipped| {
+                OnboardingRecord::default().finish(skipped)
+            });
+        }
+    }
+
+    /// Moves back one step. Welcome stays put.
+    pub fn back_onboarding(&mut self) {
+        if let Some(previous) = self.onboarding.and_then(OnboardingStep::previous) {
+            self.onboarding = Some(previous);
+        }
+    }
+
+    /// Leaves the introduction at any point. The choice is persisted like finishing it.
+    pub fn skip_onboarding(&mut self) {
+        self.finish_onboarding_with(true, |skipped| OnboardingRecord::default().finish(skipped));
+    }
+
+    /// Reopens the introduction from Settings. The previous completion stays on disk until this
+    /// run reaches Done or Skip, so closing the window mid-way keeps it closed next launch.
+    pub fn run_setup_again(&mut self) {
+        self.begin_onboarding();
+    }
+
+    /// The Try step saves a real replay through the same command as the Save button. It is only
+    /// shown while the buffer has something to save.
+    pub fn onboarding_test_save(&mut self) {
+        if self.onboarding == Some(OnboardingStep::Try) {
+            self.save();
+        }
+    }
+
+    /// Whether Try can offer a save: the replay is filling and holds at least a moment of
+    /// history. A session recording has no replay buffer to save.
+    pub fn onboarding_buffer_ready(&self) -> bool {
+        self.available_seconds() > 0
+            && matches!(self.status(), CaptureStatus::Filling | CaptureStatus::Ready)
+    }
+
+    /// Hides the introduction and persists how it ended. `persist` is injectable so tests can
+    /// keep the config directory untouched; it receives the Skip choice.
+    pub(crate) fn finish_onboarding_with(
+        &mut self,
+        skipped: bool,
+        persist: impl FnOnce(bool) -> anyhow::Result<()>,
+    ) {
+        self.onboarding = None;
+        self.close_recording_menu();
+        self.close_quality_menu();
+        self.close_replay_menu();
+        self.settings_menu = None;
+        self.view = View::Library;
+        self.send(Action::Refresh, self.pending);
+        self.request_thumbnails();
+        if let Err(error) = persist(skipped) {
+            self.notice = Some(Notice::error(format!(
+                "Setup closed, but the completion record could not be saved: {error}"
+            )));
+        }
     }
 
     fn send(&mut self, action: Action, pending: Option<Pending>) {
@@ -1487,9 +1634,11 @@ impl State {
         self.send(Action::Retry, None);
     }
 
-    /// True while the Audio settings page is on screen.
+    /// True while an audio-settings surface is on screen. The first-run setup reuses the same
+    /// audio card, so it keeps the source list and meter just as fresh as Settings → Audio.
     fn audio_page_open(&self) -> bool {
-        self.view == View::Settings && self.settings_section == SettingsSection::Audio
+        (self.view == View::Settings && self.settings_section == SettingsSection::Audio)
+            || self.onboarding == Some(OnboardingStep::Setup)
     }
 
     fn capabilities_refresh_interval(&self) -> Duration {

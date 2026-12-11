@@ -249,6 +249,8 @@ adding another media framework. Do not redesign the entire UI by default.
 ## Local data and permissions
 
 - Use OS-standard configuration/cache locations and the user's chosen video-library root.
+- First-run setup completion is a small `onboarding.json` in the configuration directory, not
+  part of the recording contract. It records Done versus Skip and never stores captured media.
 - Start with versioned JSON settings/edit metadata and a rebuildable media index/cache; a database is
   not an MVP requirement. Avoid two competing sources of truth.
 - Use stable clip IDs rather than filenames as identity. App-managed rename/move operations update
