@@ -359,6 +359,8 @@ mod tests {
     #[test]
     fn snapshots_remember_what_was_detected() {
         let shared: super::Shared = std::sync::Arc::new(std::sync::Mutex::new(None));
+        // Keep the test independent of games that happen to be running on this machine.
+        super::set_scan_stamp();
         assert_eq!(super::snapshot(&shared), None);
         *shared.lock().expect("lock") = Some("Hollow Knight".into());
         assert_eq!(super::current(&shared), Some("Hollow Knight".into()));
