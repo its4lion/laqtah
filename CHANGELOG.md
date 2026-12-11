@@ -10,6 +10,7 @@ release.
 
 - The update feed now defaults to the public GitHub feed and carries both Stable and Dev
   releases.
+- Dev builds show the changes since the running build, with links to the merged pull requests.
 
 ## [0.1.0] - 2026-12-10
 

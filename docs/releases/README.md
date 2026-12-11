@@ -11,7 +11,8 @@ in-app **What's New** panel and the update manifest.
 - Add `docs/releases/<version>.md` when the release needs a longer explanation than the
   changelog's bullets. Keep it short and link back to the changelog.
 - Stable releases use plain `MAJOR.MINOR.PATCH` versions. Dev builds use a prerelease such as
-  `0.2.0-dev.1` and show the `Unreleased` section.
+  `0.2.0-dev.1`; their notes are generated from merged PR titles into `dev-notes.json`, with
+  `Unreleased` as the fallback.
 - The release workflow writes the published notes from the manifest, which is generated from
   `CHANGELOG.md`. Do not rewrite notes after a release; publish a new version instead.
 - Name files exactly after the version without a leading `v` (`0.1.0.md`, `0.2.0-dev.1.md`).

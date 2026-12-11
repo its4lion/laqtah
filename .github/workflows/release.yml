@@ -319,6 +319,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: source
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -348,6 +349,15 @@ jobs:
           ARTIFACT_DIR: artifacts/release-linux-x86_64
           FEED_DIR: feed
         run: source/packaging/linux/publish-feed.sh
+      - name: Generate dev notes
+        if: needs.plan.outputs.channel == 'dev'
+        working-directory: source
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          REPOSITORY: ${{ github.repository }}
+          OUT: ../feed/dev-notes.json
+          NOTES_FILE: ../feed/dev-notes.json
+        run: scripts/dev-notes.sh
       - name: Commit the feed
         working-directory: feed
         env:
@@ -359,6 +369,7 @@ jobs:
           git add release.json
           [ -f stable.json ] && git add stable.json
           [ -f dev.json ] && git add dev.json
+          [ -f dev-notes.json ] && git add dev-notes.json
           if git diff --cached --quiet; then
             echo "The feed already names this release."
             exit 0

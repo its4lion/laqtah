@@ -81,7 +81,8 @@ https://raw.githubusercontent.com/its4lion/laqtah/feed/release.json
 
 It carries both channels in one `releases` document. The release workflow writes the channel's
 entry after publishing the GitHub release, then commits `release.json`, `stable.json` and
-`dev.json` to the `feed` branch. The repository has to be public for those raw URLs to work.
+`dev.json` to the `feed` branch. Dev releases also update `dev-notes.json`; the app uses it to
+show changes since the running build. The repository has to be public for those raw URLs to work.
 
 New installs start with automatic checks off and the public feed prefilled, so no update network
 request happens until the person enables checks. Settings → Environment can still replace the
@@ -151,8 +152,9 @@ for `check` and `stable` release candidates. There is no tag-push or main-push r
    digest and sidecars again, writes the notes from the manifest, creates the tag during publish
    and uploads the assets. `check` never publishes or tags.
 7. **feed** — after a successful dev/stable publish, merges the release entry into the `feed`
-   branch's `release.json` and commits `stable.json` / `dev.json`. The feed has no secrets and
-   only writes that branch.
+   branch's `release.json` and commits `stable.json` / `dev.json`. Dev releases also generate
+   `dev-notes.json` from the merged PR titles. The feed has no secrets and only writes that
+   branch.
 
 The Windows workflow is a source check only. It builds, runs library tests, compiles integration
 tests and runs clippy; it never runs the packaged application, so it is not runtime validation.

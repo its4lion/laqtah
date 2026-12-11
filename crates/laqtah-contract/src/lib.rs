@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Version of the wire contract.
-pub const CONTRACT_VERSION: u32 = 17;
+pub const CONTRACT_VERSION: u32 = 18;
 
 /// Preferred replay shortcut for a new registration, in XDG shortcut syntax.
 pub const DEFAULT_REPLAY_SHORTCUT: &str = "CTRL+SHIFT+F8";
@@ -989,6 +989,20 @@ pub struct UpdateInfo {
     pub url: String,
     /// Plain-text release notes from the manifest.
     pub notes: String,
+    /// Optional page with the full release or dev notes.
+    pub notes_url: String,
+    /// Dev-channel changes between the running build and this release.
+    pub changes: Vec<UpdateChange>,
+}
+
+/// One user-facing change in a dev release.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateChange {
+    /// Short title, already stripped of conventional-commit prefixes.
+    pub title: String,
+    /// HTTPS pull-request or commit link.
+    pub url: String,
 }
 
 /// Notify-only updater state shown in Settings → Environment.
