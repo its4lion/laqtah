@@ -629,7 +629,9 @@ other sessions.
   `GetForegroundWindow` + `GetWindowThreadProcessId` and map a best-effort game name. Detection is
   metadata only; it never blocks capture or save.
 - Autostart is opt-in via the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-  entry, created only after explicit consent. No service, scheduled task or admin prompt.
+  entry, created only after explicit consent. The entry starts `controller run`, so login keeps
+  the recorder and tray available without opening a window. No service, scheduled task or admin
+  prompt.
 - If the controller is elevated and the UI is not (or vice versa), activation and drag/drop may
   fail. Report the mismatch; do not claim support for mixed elevation.
 

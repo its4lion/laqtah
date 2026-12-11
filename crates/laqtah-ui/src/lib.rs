@@ -523,6 +523,8 @@ fn desktop() -> laqtah_contract::DesktopStatus {
         notifications: true,
         notification_error: None,
         save_sound: true,
+        autostart: false,
+        autostart_error: None,
         quitting: false,
     }
 }
@@ -928,6 +930,35 @@ mod tests {
         click(&mut rt, "settings-save-sound");
         assert_eq!(actions.try_recv(), Ok(Action::SetSaveSound(false)));
         assert!(actions.try_recv().is_err(), "one switch flip sends one command");
+    }
+
+    #[test]
+    fn the_desktop_page_toggles_start_at_login_and_shows_its_error() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Desktop;
+        state.desktop = Some(desktop());
+        let mut rt = Runtime::new(state, view::view, (1180.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("settings-startup").is_some());
+        assert!(rt.find("settings-autostart").is_some());
+        click(&mut rt, "settings-autostart");
+        assert_eq!(actions.try_recv(), Ok(Action::SetAutostart(true)));
+        assert!(actions.try_recv().is_err(), "one switch flip sends one command");
+
+        let mut failed = desktop();
+        failed.autostart_error =
+            Some("Start at login could not be changed: permission denied".into());
+        rt.state.desktop = Some(failed);
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .filter_map(|element| element.text.as_deref())
+                .any(|text| text.contains("permission denied")),
+            "the controller's autostart error stays visible in Settings"
+        );
     }
 
     #[test]
@@ -1401,13 +1432,14 @@ mod tests {
         state.settings_section = state::SettingsSection::Environment;
         state.update_status = Some(update_status("https://example.com/laqtah/release.json"));
         state.update_feed = rune::TextEdit::new("https://example.com/laqtah/release.json");
-        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 2.0));
+        let mut rt = Runtime::new(state, view::view, (1180.0, 1000.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
         assert!(rt.find("settings-update-channel").is_some());
         assert!(rt.find("settings-update-feed").is_some());
         assert!(rt.find("settings-update-automatic").is_some());
         assert!(rt.find("settings-update-open").is_some());
+        assert!(rt.find("settings-update-full-notes").is_some());
 
         click(&mut rt, "settings-update-skip");
         assert_eq!(actions.try_recv(), Ok(Action::SkipUpdate("0.2.0".into())));
@@ -1481,6 +1513,44 @@ mod tests {
         assert!(rt.state.update_notes_open);
         assert!(rt.find("settings-whats-new").is_some());
         assert!(rt.find("settings-whats-new-toggle").is_some());
+    }
+
+    #[test]
+    fn a_json_dev_notes_feed_has_no_full_notes_button_but_keeps_the_update_button() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Environment;
+        let mut status = update_status("https://example.com/laqtah/release.json");
+        if let Some(update) = status.available.as_mut() {
+            update.notes_url = "https://example.com/laqtah/dev-notes.json".into();
+        }
+        state.update_status = Some(status);
+        state.update_feed = rune::TextEdit::new("https://example.com/laqtah/release.json");
+        let mut rt = Runtime::new(state, view::view, (1180.0, 1000.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("settings-update-full-notes").is_none());
+        assert!(rt.find("settings-update-open").is_some());
+    }
+
+    #[test]
+    fn the_environment_page_shows_about_values() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Environment;
+        state.capabilities = Some(capabilities());
+        state.library = Some(library());
+        let mut rt = Runtime::new(state, view::view, (1180.0, 1500.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("settings-about").is_some());
+        let texts =
+            rt.elements().into_iter().filter_map(|element| element.text).collect::<Vec<_>>();
+        let contract_version = laqtah_contract::CONTRACT_VERSION.to_string();
+        assert!(texts.iter().any(|text| text.as_str() == env!("CARGO_PKG_VERSION")), "{texts:?}");
+        assert!(texts.iter().any(|text| text == &contract_version), "{texts:?}");
+        assert!(texts.iter().any(|text| text.as_str() == "gpu-screen-recorder 5.2.4"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == &library().root), "{texts:?}");
     }
 
     #[test]

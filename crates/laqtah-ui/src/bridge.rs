@@ -53,6 +53,8 @@ pub enum Action {
     DisableShortcut,
     /// Play the save feedback tones on or off.
     SetSaveSound(bool),
+    /// Start the background recorder and tray at desktop login.
+    SetAutostart(bool),
     /// Read the notify-only updater state without contacting the feed.
     ReadUpdateStatus,
     /// Check the configured release feed now.
@@ -229,6 +231,9 @@ fn worker(handle: AppHandle<State>, actions: Receiver<Action>) {
                     }
                     Action::SetSaveSound(enabled) => {
                         write_setting(&handle, &mut link, Command::SetSaveSound { enabled })
+                    }
+                    Action::SetAutostart(enabled) => {
+                        write_setting(&handle, &mut link, Command::SetAutostart { enabled })
                     }
                     Action::ReadUpdateStatus => read_update_status(&handle, &mut link),
                     Action::CheckForUpdates => check_for_updates(&handle),

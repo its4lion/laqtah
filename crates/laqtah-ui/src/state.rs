@@ -921,6 +921,17 @@ impl State {
         self.save_setting(Action::SetSaveSound(enabled));
     }
 
+    /// Starts the background recorder and tray at desktop login.
+    pub fn set_autostart(&mut self, enabled: bool) {
+        if self.connection != Connection::Ready || self.settings_saving {
+            return;
+        }
+        if self.desktop.as_ref().is_some_and(|status| status.autostart == enabled) {
+            return;
+        }
+        self.save_setting(Action::SetAutostart(enabled));
+    }
+
     /// Asks the controller to check the configured release feed. The controller refuses while a
     /// recording, save or export is running.
     pub fn check_for_updates(&mut self) {

@@ -37,5 +37,6 @@ the release binary, the desktop entry, the icon, the installer, this README and 
 ## Uninstall
 
 Remove `$PREFIX/bin/laqtah`, the desktop entry, the icon, and the application's private state
-under `~/.config/clip` and `~/.local/state/clip`. Saved recordings are never removed by Laqtah
-or this package.
+under `~/.config/clip` and `~/.local/state/clip`. If **Start at login** was enabled, also remove
+`~/.config/autostart/laqtah.desktop`. Saved recordings are never removed by Laqtah or this
+package.

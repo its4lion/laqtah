@@ -3001,6 +3001,7 @@ fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El 
                 ("Tray", ""),
                 ("Notifications", ""),
                 ("Save sound", "chime tone audio feedback success failure"),
+                ("Start at login", "autostart startup login background tray"),
             ],
         ),
         (
@@ -3010,12 +3011,12 @@ fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El 
             "settings-environment",
             &[
                 ("Refresh devices", ""),
-                ("Engine", "version"),
                 (
                     "Updates",
                     "update release feed version check notify skip channel stable dev automatic",
                 ),
                 ("What's new", "release notes changelog changes"),
+                ("About", "version contract engine library root build"),
             ],
         ),
     ];
@@ -3419,6 +3420,30 @@ fn settings_desktop(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>
         ],
     );
 
+    let autostart = desktop.is_some_and(|status| status.autostart);
+    let mut startup_rows = vec![
+        settings_row(
+            t,
+            "Start at login",
+            Switch::new(autostart)
+                .standard()
+                .label("Start at login")
+                .hide_label()
+                .disabled(!online || desktop.is_none() || s.settings_saving)
+                .on_toggle(move |s: &mut State| s.set_autostart(!autostart))
+                .build(kit)
+                .key("settings-autostart"),
+        ),
+        settings_message(
+            "Keep the recorder and tray running after you log in. Laqtah starts without opening a window.",
+            t.text_secondary,
+        ),
+    ];
+    if let Some(error) = desktop.and_then(|status| status.autostart_error.as_deref()) {
+        startup_rows.push(settings_message(error, tok::accent(2, true)));
+    }
+    let startup_group = settings_group(t, "Startup", startup_rows).key("settings-startup");
+
     col()
         .w_full()
         .gap(12.0)
@@ -3428,6 +3453,7 @@ fn settings_desktop(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>
         ))
         .child(settings_group(t, "Save keys", shortcuts).key("settings-shortcuts"))
         .child(save_sound_group)
+        .child(startup_group)
         .child(settings_group(t, "Desktop", desktop_rows))
 }
 
@@ -3442,19 +3468,27 @@ fn settings_environment(t: &tok::Theme, kit: &Kit, s: &State) -> El {
             .build(kit)
             .key("settings-refresh-devices"),
     )];
-    if let Some(caps) = &s.capabilities {
-        environment_rows.push(settings_value(
-            t,
-            "Engine",
-            format!("{} {}", caps.engine, caps.engine_version),
-        ));
-        if let Some(warning) = &caps.audio_source_warning {
-            environment_rows.push(settings_message(warning, tok::accent(3, true)));
-        }
+    if let Some(caps) = &s.capabilities
+        && let Some(warning) = &caps.audio_source_warning
+    {
+        environment_rows.push(settings_message(warning, tok::accent(3, true)));
     }
     if let Some(error) = &s.connection_error {
         environment_rows.push(settings_message(error, tok::accent(2, true)));
     }
+    let engine = s
+        .capabilities
+        .as_ref()
+        .map(|caps| format!("{} {}", caps.engine, caps.engine_version))
+        .unwrap_or_else(|| "Unavailable".into());
+    let library_root =
+        s.library.as_ref().map(|info| info.root.clone()).unwrap_or_else(|| "Unavailable".into());
+    let about_rows = vec![
+        settings_value(t, "Laqtah version", env!("CARGO_PKG_VERSION")),
+        settings_value(t, "Contract version", laqtah_contract::CONTRACT_VERSION.to_string()),
+        settings_value(t, "Engine", engine),
+        settings_value(t, "Library root", library_root),
+    ];
 
     let mut update_rows = Vec::new();
     if let Some(status) = &s.update_status {
@@ -3551,6 +3585,20 @@ fn settings_environment(t: &tok::Theme, kit: &Kit, s: &State) -> El {
                     .build(kit)
                     .key("settings-update-open"),
             ));
+            if let Some(notes_url) = update.full_notes_url() {
+                let notes_url = notes_url.to_owned();
+                update_rows.push(settings_row(
+                    t,
+                    "Full release notes",
+                    Button::new("Open full notes")
+                        .disabled(!online)
+                        .on_press_tx(move |_s: &mut State, tx| {
+                            let _ = tx.open_url(&notes_url);
+                        })
+                        .build(kit)
+                        .key("settings-update-full-notes"),
+                ));
+            }
             let version = update.version.clone();
             update_rows.push(settings_row(
                 t,
@@ -3606,7 +3654,7 @@ fn settings_environment(t: &tok::Theme, kit: &Kit, s: &State) -> El {
     if let Some(status) = &s.update_status {
         page = page.child(release_notes_group(t, kit, s, status).key("settings-whats-new"));
     }
-    page
+    page.child(settings_group(t, "About", about_rows).key("settings-about"))
 }
 
 fn release_notes_group(

@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Version of the wire contract.
-pub const CONTRACT_VERSION: u32 = 18;
+pub const CONTRACT_VERSION: u32 = 19;
 
 /// Preferred replay shortcut for a new registration, in XDG shortcut syntax.
 pub const DEFAULT_REPLAY_SHORTCUT: &str = "CTRL+SHIFT+F8";
@@ -915,6 +915,14 @@ pub struct DesktopStatus {
     /// old status snapshots did not have the field, so they read as enabled.
     #[serde(default = "save_sound_default")]
     pub save_sound: bool,
+    /// Start the background recorder and tray at desktop login. Old controllers and old status
+    /// snapshots did not have the field, so they read as off.
+    #[serde(default)]
+    pub autostart: bool,
+    /// Why the last autostart change failed, kept until a later change succeeds. It is a
+    /// reported limitation, not a startup failure.
+    #[serde(default)]
+    pub autostart_error: Option<String>,
     #[serde(default)]
     pub quitting: bool,
 }
@@ -935,6 +943,8 @@ impl Default for DesktopStatus {
             notifications: false,
             notification_error: None,
             save_sound: true,
+            autostart: false,
+            autostart_error: None,
             quitting: false,
         }
     }
@@ -993,6 +1003,24 @@ pub struct UpdateInfo {
     pub notes_url: String,
     /// Dev-channel changes between the running build and this release.
     pub changes: Vec<UpdateChange>,
+}
+
+impl UpdateInfo {
+    /// The full notes page, only when `notes_url` is a human HTTPS page.
+    ///
+    /// Dev channel notes live in a `.json` feed read by the updater. Opening that file in a
+    /// browser is not a useful "full notes" action, so it keeps the normal Update button only.
+    pub fn full_notes_url(&self) -> Option<&str> {
+        let url = self.notes_url.trim();
+        if !url.starts_with("https://") {
+            return None;
+        }
+        let path = url.split(['?', '#']).next().unwrap_or(url);
+        if path.to_ascii_lowercase().ends_with(".json") {
+            return None;
+        }
+        Some(url)
+    }
 }
 
 /// One user-facing change in a dev release.
@@ -1202,6 +1230,11 @@ pub enum Command {
     DisableShortcut,
     /// Play a short success or failure tone when a replay save finishes.
     SetSaveSound {
+        enabled: bool,
+    },
+    /// Start the background recorder and tray at desktop login through the platform's per-user
+    /// mechanism. The interface is never started by this entry.
+    SetAutostart {
         enabled: bool,
     },
     LibraryRoot,
@@ -2005,5 +2038,60 @@ mod desktop_preferences_tests {
         )
         .unwrap();
         assert!(matches!(command, Command::SetSaveSound { enabled: true }));
+    }
+
+    #[test]
+    fn autostart_is_off_by_default_and_old_statuses_read_as_off() {
+        assert!(!DesktopStatus::default().autostart);
+        assert!(DesktopStatus::default().autostart_error.is_none());
+        let mut value = serde_json::to_value(DesktopStatus::default()).unwrap();
+        value.as_object_mut().unwrap().remove("autostart");
+        value.as_object_mut().unwrap().remove("autostart_error");
+        let old: DesktopStatus = serde_json::from_value(value).unwrap();
+        assert!(!old.autostart);
+        assert!(old.autostart_error.is_none());
+
+        let enabled = DesktopStatus { autostart: true, ..Default::default() };
+        let restored: DesktopStatus =
+            serde_json::from_str(&serde_json::to_string(&enabled).unwrap()).unwrap();
+        assert!(restored.autostart);
+    }
+
+    #[test]
+    fn the_autostart_command_has_a_stable_wire_shape() {
+        assert_eq!(
+            serde_json::to_value(Command::SetAutostart { enabled: true }).unwrap(),
+            serde_json::json!({"command": "set_autostart", "enabled": true})
+        );
+        let command: Command = serde_json::from_value(
+            serde_json::json!({"command": "set_autostart", "enabled": false}),
+        )
+        .unwrap();
+        assert!(matches!(command, Command::SetAutostart { enabled: false }));
+    }
+}
+
+#[cfg(test)]
+mod update_notes_tests {
+    use super::*;
+
+    fn info(notes_url: &str) -> UpdateInfo {
+        UpdateInfo { notes_url: notes_url.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn an_https_notes_page_is_offered_but_a_json_dev_notes_feed_is_not() {
+        assert_eq!(
+            info("https://github.com/its4lion/laqtah/releases/tag/v0.2.0").full_notes_url(),
+            Some("https://github.com/its4lion/laqtah/releases/tag/v0.2.0")
+        );
+        assert_eq!(
+            info("https://example.com/laqtah/notes").full_notes_url(),
+            Some("https://example.com/laqtah/notes")
+        );
+        assert_eq!(info("https://example.com/dev-notes.json").full_notes_url(), None);
+        assert_eq!(info("https://example.com/dev-notes.JSON?x=1").full_notes_url(), None);
+        assert_eq!(info("http://example.com/laqtah/notes").full_notes_url(), None);
+        assert_eq!(info("").full_notes_url(), None);
     }
 }

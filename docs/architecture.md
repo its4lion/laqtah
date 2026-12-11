@@ -157,6 +157,9 @@ silently select another microphone, whole monitor, or encoder.
   including changes reported by the desktop portal.
 - No raw keyboard monitoring or input-group requirement as the default solution.
 - Autostart is optional and uses the platform's supported mechanism; no manual service setup.
+  Linux writes one per-user XDG entry (`~/.config/autostart/laqtah.desktop`) and Windows one
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value, both starting `controller run` so
+  login never opens a second window.
 - If a required desktop integration is unavailable, report the limitation honestly rather than marking
   that environment fully supported. A local Save button remains useful but is not equivalent to an in-game hotkey.
 
