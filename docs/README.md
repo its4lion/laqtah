@@ -66,8 +66,11 @@ no build or test step. Full suites are reusable workflows in `check-linux.yml` a
 on Ubuntu 22.04 (glibc 2.35) and checked against a glibc 2.36 ceiling. Verification checks the build digest,
 every sidecar, the manifest, the glibc floor and installs the deb/rpm in Debian 12/Fedora
 containers. Signing runs in the `release` environment and is mandatory for stable. Build jobs
-have no secrets; only publish can write, and it creates the tag after verification. The Windows
-workflow is a source check only; no Windows runtime support is claimed.
+have no secrets; publish writes the GitHub release and the feed job writes the public `feed`
+branch after a successful dev/stable publish. The feed URL is
+`https://raw.githubusercontent.com/its4lion/laqtah/feed/release.json`; the repository must be
+public for it to work. The Windows workflow is a source check only; no Windows runtime support is
+claimed.
 
 CLI checks in CI run `cargo clippy --workspace --all-targets --locked -- -D warnings`. Library
 and interface tests run through `cargo nextest` with the `ci` profile.

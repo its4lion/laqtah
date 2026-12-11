@@ -6,7 +6,10 @@ release.
 
 ## [Unreleased]
 
-_No unreleased changes yet._
+### Updates
+
+- The update feed now defaults to the public GitHub feed and carries both Stable and Dev
+  releases.
 
 ## [0.1.0] - 2026-12-10
 

@@ -303,3 +303,63 @@ jobs:
           if [ "${#assets[@]}" -gt 0 ]; then
             gh release upload "$TAG" "${assets[@]}" --clobber
           fi
+
+  feed:
+    name: Update release feed
+    needs: [plan, build, verify, sign, publish]
+    if: needs.plan.outputs.publish == 'true' && needs.publish.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: release-feed
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: feed
+          path: feed
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-linux-x86_64
+          path: artifacts/release-linux-x86_64
+      - name: Verify before updating the feed
+        env:
+          EXPECTED: ${{ needs.build.outputs.digest }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          tarball="artifacts/release-linux-x86_64/laqtah-${VERSION}-linux-x86_64.tar.gz"
+          test "$(sha256sum "$tarball" | cut -d' ' -f1)" = "$EXPECTED"
+          for file in artifacts/release-linux-x86_64/*.sha256; do
+            (cd "$(dirname "$file")" && sha256sum -c "$(basename "$file")")
+          done
+      - name: Write the feed
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          REPOSITORY: ${{ github.repository }}
+          ARTIFACT_DIR: artifacts/release-linux-x86_64
+          FEED_DIR: feed
+        run: source/packaging/linux/publish-feed.sh
+      - name: Commit the feed
+        working-directory: feed
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add release.json stable.json dev.json
+          if git diff --cached --quiet; then
+            echo "The feed already names this release."
+            exit 0
+          fi
+          git commit -m "Update release feed for ${VERSION}"
+          git push origin HEAD:feed

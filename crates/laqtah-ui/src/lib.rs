@@ -382,13 +382,14 @@ fn sample_settings() -> State {
             .into(),
         channel: laqtah_contract::UpdateChannel::Stable,
         enabled: true,
-        feed_url: "https://example.com/laqtah/release.json".into(),
+        feed_url: "https://raw.githubusercontent.com/its4lion/laqtah/feed/release.json".into(),
         last_check_unix: Some(state::unix_now().saturating_sub(3_600)),
         skipped_version: None,
         available: None,
         error: None,
     });
-    state.update_feed = rune::TextEdit::new("https://example.com/laqtah/release.json");
+    state.update_feed =
+        rune::TextEdit::new("https://raw.githubusercontent.com/its4lion/laqtah/feed/release.json");
     state
 }
 
