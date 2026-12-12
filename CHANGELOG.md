@@ -24,6 +24,16 @@ release.
 - System, Full and Reduced motion choices. Reduced motion keeps controls instant and turns off
   the library's moving hover preview.
 
+### Recording
+
+- Pressing a save key while nothing is recording is a quiet no-op instead of marking the
+  recorder as failed.
+
+### Library
+
+- Library stills use smaller cards and adapt from two to eight columns, so a wide window shows
+  six or more instead of four oversized cards.
+
 ### Desktop
 
 - Settings now offers **Start at login**, which starts the recorder and tray quietly after login
