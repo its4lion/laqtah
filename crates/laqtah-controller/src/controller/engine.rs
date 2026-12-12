@@ -476,9 +476,12 @@ fn run_loop(
                             if session_mode {
                                 bail!("{SESSION_SAVE_MESSAGE}");
                             }
-                            let recorder = engine
-                                .as_mut()
-                                .context("Start recording before saving a replay")?;
+                            // The save key and tray can fire between sessions. There is no
+                            // replay to save then, so accept the request as a quiet no-op
+                            // instead of turning the idle recorder into a failure state.
+                            let Some(recorder) = engine.as_mut() else {
+                                return Ok(Reply::Stopped);
+                            };
                             if request.seconds.is_some_and(|n| n == 0 || n > 86400) {
                                 bail!("Invalid replay save duration");
                             }
@@ -1270,6 +1273,29 @@ mod tests {
         ));
         harness.wait_for_status(CaptureStatus::Filling);
         assert!(harness.state.lock().unwrap().last_saved.is_some());
+    }
+
+    #[test]
+    fn a_save_while_idle_is_a_quiet_no_op() {
+        let (gate, _started) = Gate::new();
+        let harness = Harness::new(gate, false, Duration::from_secs(30));
+        let (stop, _) = harness.request(Action::Stop, false);
+        assert!(matches!(
+            stop.recv_timeout(Duration::from_secs(1)).unwrap().unwrap(),
+            Reply::Stopped
+        ));
+        harness.wait_for_status(CaptureStatus::Stopped);
+
+        let (reply, accepted) = harness.request(save_request("idle"), true);
+        accepted.unwrap().recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            reply.recv_timeout(Duration::from_secs(1)).unwrap().unwrap(),
+            Reply::Stopped
+        ));
+        let state = harness.state.lock().unwrap();
+        assert_eq!(state.status, CaptureStatus::Stopped);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert!(state.last_saved.is_none());
     }
 
     #[test]

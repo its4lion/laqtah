@@ -34,6 +34,13 @@ const MONO: TextStyle = TextStyle::new(12.0, 550.0);
 /// The height of the app's own title bar, where the recording controls sit.
 pub const TITLEBAR_HEIGHT: f32 = 46.0;
 
+/// Keeps library stills near 260 points wide instead of stretching four huge cards across a
+/// wide window: about six columns at 1760 points, up to eight on an ultrawide display.
+fn library_columns(width: f32) -> usize {
+    let columns = ((width + 16.0) / 276.0).floor() as usize;
+    columns.clamp(2, 8)
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = s.effective_dark(cx.system_dark());
     // Apply the user's motion choice before any control or memo is built, so kit springs and
@@ -44,13 +51,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = *assets.page;
     let kit = assets.kit;
     let compact = cx.window_layout_with("workspace", |rect| rect[2] < 860.0).unwrap_or(false);
-    let columns = cx
-        .window_layout_with("workspace", |rect| match rect[2] {
-            width if width >= 1300.0 => 4,
-            width if width >= 760.0 => 3,
-            _ => 2,
-        })
-        .unwrap_or(3);
+    let columns = cx.window_layout_with("workspace", |rect| library_columns(rect[2])).unwrap_or(3);
     let mut overlays = Vec::new();
     let body = if let Some(step) = s.onboarding {
         onboarding(&t, kit, s, step, cx, &mut overlays)
@@ -4476,4 +4477,17 @@ fn notice_bar(kit: &Kit, notice: &crate::state::Notice) -> El {
         callout = callout.action(actions);
     }
     callout.build(kit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_library_keeps_cards_small_as_the_window_grows() {
+        assert_eq!(library_columns(680.0), 2);
+        assert_eq!(library_columns(1100.0), 4);
+        assert_eq!(library_columns(1660.0), 6);
+        assert_eq!(library_columns(4000.0), 8);
+    }
 }
