@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/laqtah-cli",
+    "crates/laqtah-ui",
+    "crates/laqtah-contract",
+    "crates/laqtah-storage",
+    "crates/laqtah-media",
+    "crates/laqtah-engine",
+    "crates/laqtah-session",
+    "crates/laqtah-capabilities",
+    "crates/laqtah-detect",
+    "crates/laqtah-client",
+    "crates/laqtah-controller",
+    "crates/laqtah-ipc",
+    "crates/laqtah-update",
+]
+
+
+# Rune's `[patch.crates-io]` sections are ignored when Rune is a git dependency, so the
+# workspace that builds it patches the same crates. parley_engine is required: rune-text
+# enables its `line-dictionaries` feature, which only the vendored copy has.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "b5d6c98ecc4b2b8f66de6dec93613c43d813d366" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "b5d6c98ecc4b2b8f66de6dec93613c43d813d366" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "b5d6c98ecc4b2b8f66de6dec93613c43d813d366" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "b5d6c98ecc4b2b8f66de6dec93613c43d813d366" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "b5d6c98ecc4b2b8f66de6dec93613c43d813d366" }
+# Rune now vendors AccessKit under its own `rune-accesskit-*` package names, so it no longer
+# needs crates.io patches for them.

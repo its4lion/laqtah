@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Laqtah
+GenericName=Game clipper
+Comment=Record the last minutes of your game and edit the audio tracks
+Exec=laqtah %U
+Icon=laqtah
+Terminal=false
+Categories=AudioVideo;Recorder;
+Keywords=clip;record;replay;game;
+StartupNotify=true
+X-GNOME-UsesNotifications=true

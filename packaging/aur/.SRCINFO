@@ -1,0 +1,21 @@
+pkgbase = laqtah-git
+	pkgdesc = Local-first game clipper with a replay buffer and a focused editor
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/its4lion/laqtah
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = cargo
+	makedepends = cargo-nextest
+	makedepends = git
+	makedepends = pkgconf
+	depends = ffmpeg
+	depends = gpu-screen-recorder
+	provides = laqtah
+	conflicts = laqtah
+	conflicts = laqtah-bin
+	source = git+https://github.com/its4lion/laqtah.git#branch=main
+	sha256sums = SKIP
+
+pkgname = laqtah-git

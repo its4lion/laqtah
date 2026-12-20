@@ -1,0 +1,5 @@
+[dev]
+package = "laqtah-cli"
+bin = "laqtah"
+# The interface lives in the laqtah-ui crate, so `rune dev` rebuilds and relaunches the app
+# instead of live-patching a single crate's function bodies.

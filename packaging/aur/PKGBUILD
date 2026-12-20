@@ -1,0 +1,41 @@
+# Maintainer: Laqtah maintainers <maintainers@laqtah.invalid>
+# Build from the repository until release tarballs are published to a stable URL.
+pkgname=laqtah-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Local-first game clipper with a replay buffer and a focused editor"
+arch=('x86_64' 'aarch64')
+url="https://github.com/its4lion/laqtah"
+license=('MIT')
+depends=('ffmpeg' 'gpu-screen-recorder')
+makedepends=('cargo' 'cargo-nextest' 'git' 'pkgconf')
+provides=('laqtah')
+conflicts=('laqtah' 'laqtah-bin')
+source=("git+https://github.com/its4lion/laqtah.git#branch=main")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd laqtah
+  printf '0.1.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+  cd laqtah
+  cargo build --release --locked -p laqtah-cli
+}
+
+check() {
+  cd laqtah
+  cargo nextest run --workspace --lib --locked
+}
+
+package() {
+  cd laqtah
+  install -Dm755 target/release/laqtah "$pkgdir/usr/bin/laqtah"
+  install -Dm644 packaging/linux/laqtah.desktop \
+    "$pkgdir/usr/share/applications/laqtah.desktop"
+  install -Dm644 packaging/linux/laqtah.png \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps/laqtah.png"
+  install -Dm644 packaging/linux/README.md "$pkgdir/usr/share/doc/laqtah/README.md"
+  install -Dm644 CHANGELOG.md "$pkgdir/usr/share/doc/laqtah/CHANGELOG.md"
+}

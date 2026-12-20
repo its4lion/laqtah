@@ -1,0 +1,40 @@
+# Build output
+/target
+**/target
+node_modules
+
+# Generated packaging output
+/target/packaging/
+
+# Bundled sidecars staged locally, never committed
+/third_party/ffmpeg/
+/third_party/rnnoise/
+
+# Local capture / test artifacts
+*.log
+*.mp4
+*.mkv
+*.webm
+*.wav
+*.flac
+*.tmp
+*.bak
+*.swp
+*~
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+
+# Local agent skills and lock files, never committed
+/.agents/
+/skills/
+/skills-lock.json
+/skill.json
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
