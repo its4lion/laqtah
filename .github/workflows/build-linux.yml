@@ -86,6 +86,7 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           CHANNEL: ${{ inputs.channel }}
+          REPOSITORY: ${{ github.repository }}
           TAG: v${{ inputs.version }}
         run: |
           set -euo pipefail

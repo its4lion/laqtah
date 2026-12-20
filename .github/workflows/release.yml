@@ -1,40 +1,43 @@
 name: Release
 
-# Builds, verifies, signs and publishes Laqtah from one commit.
+# Builds, verifies, signs and publishes Laqtah from one commit on public GitHub.
 #
-# - compile.yml is the pull-request gate (format + clippy).
-# - check-linux.yml and check-windows.yml are the full suites; release runs them for check and
-#   stable candidates, not for every dev build.
-# - build-linux.yml runs repository code on Ubuntu 22.04 (glibc 2.35) with no secrets and uploads
-#   unsigned artifacts with a SHA-256 digest.
-# - verify, sign and publish download those artifacts and treat them as data. Only publish may
-#   write to the repository. A stable release fails if no signing key is configured.
-# - Tags are created during publish, after verification, never by a tag push.
+# - Every push to `dev` publishes a dev pre-release: 0.0.0-dev-<run number>.
+# - Manual dispatch on `dev` selects check (build, sign, verify, publish nothing),
+#   dev (same pre-release), or stable (crate version, GitHub Latest release).
+# - Stable requires docs/releases/<version>.md, matching crate versions and a fresh
+#   tag. Tags never trigger this workflow; the publish job creates the tag after the
+#   build, verification and signing succeed.
+# - release.json and dev-notes.json live on the one-commit `dev-notes` branch.
 on:
   workflow_dispatch:
     inputs:
       channel:
-        description: "check builds and verifies without publishing; dev publishes a prerelease; stable publishes a release"
+        description: "Run from dev. Select check (build, sign, verify), dev (dev pre-release), or stable (public release)."
         type: choice
         options: [check, dev, stable]
         default: check
-      version:
-        description: "Optional version override; empty derives it from the workspace or run number"
-        required: false
-        type: string
+  push:
+    branches: [dev]
+    # Docs and Markdown-only changes do not cut a dev build.
+    paths-ignore: ["docs/**", "**/*.md"]
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.channel || 'check' }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'dev' }}
   # Releases never cancel each other. A running release finishes; a newer pending release waits.
   cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   plan:
     name: Plan release
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.plan.outputs.version }}
@@ -42,63 +45,25 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       prerelease: ${{ steps.plan.outputs.prerelease }}
       publish: ${{ steps.plan.outputs.publish }}
+      notes-url: ${{ steps.plan.outputs.notes-url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Decide version, channel and tag
         id: plan
         env:
-          INPUT_CHANNEL: ${{ inputs.channel }}
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          base="$(python3 - <<'PY'
-          import re, pathlib
-          text = pathlib.Path("crates/laqtah-cli/Cargo.toml").read_text()
-          match = re.search(r'(?ms)^\[package\]\s*$.*?^version\s*=\s*"([^"]+)"', text)
-          if not match:
-              raise SystemExit("laqtah-cli has no package version")
-          print(match.group(1))
-          PY
-          )"
-          channel="$INPUT_CHANNEL"
-          version="$INPUT_VERSION"
-          if [ -z "$version" ]; then
-            case "$channel" in
-              check) version="${base}-check.${GITHUB_RUN_NUMBER}" ;;
-              dev) version="${base}-dev.${GITHUB_RUN_NUMBER}" ;;
-              stable) version="$base" ;;
-            esac
-          fi
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid version: $version" >&2
-            exit 1
-          fi
-          case "$channel" in
-            check|dev|stable) ;;
-            *) echo "Invalid channel: $channel" >&2; exit 1 ;;
-          esac
-          if [ "$channel" = "stable" ] && [[ "$version" == *-* ]]; then
-            echo "A stable release cannot use a prerelease version: $version" >&2
-            exit 1
-          fi
-          if [ "$channel" != "stable" ] && [[ "$version" != *-* ]]; then
-            echo "A $channel release needs a prerelease version: $version" >&2
-            exit 1
-          fi
-          {
-            echo "version=$version"
-            echo "channel=$channel"
-            echo "tag=v$version"
-            echo "prerelease=$([ "$channel" = "stable" ] && echo false || echo true)"
-            echo "publish=$([ "$channel" = "check" ] && echo false || echo true)"
-          } >> "$GITHUB_OUTPUT"
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          CHANNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'dev' }}
+          GH_TOKEN: ${{ github.token }}
+        run: SHA="$(git rev-parse HEAD)" bash .github/release/plan.sh
 
   check-linux:
     name: Full Linux checks
     needs: plan
-    if: needs.plan.outputs.channel != 'dev'
+    if: needs.plan.outputs.channel == 'stable' || needs.plan.outputs.channel == 'check'
     uses: ./.github/workflows/check-linux.yml
     with:
       sha: ${{ github.sha }}
@@ -106,7 +71,7 @@ jobs:
   check-windows:
     name: Full Windows source checks
     needs: plan
-    if: needs.plan.outputs.channel != 'dev'
+    if: needs.plan.outputs.channel == 'stable' || needs.plan.outputs.channel == 'check'
     uses: ./.github/workflows/check-windows.yml
     with:
       sha: ${{ github.sha }}
@@ -118,7 +83,7 @@ jobs:
     with:
       sha: ${{ github.sha }}
       version: ${{ needs.plan.outputs.version }}
-      # The manifest document only has stable and dev channels; a check build is not published.
+      # The manifest document only has stable and dev channels; check builds use dev.
       channel: ${{ needs.plan.outputs.channel == 'stable' && 'stable' || 'dev' }}
       artifact-prefix: release
       retention-days: 14
@@ -131,6 +96,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -166,6 +132,7 @@ jobs:
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           CHANNEL: ${{ needs.plan.outputs.channel == 'stable' && 'stable' || 'dev' }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           python3 - <<'PY'
           import hashlib, json, os, pathlib
@@ -177,7 +144,18 @@ jobs:
           assert data["channel"] == os.environ["CHANNEL"], data
           assert data["sha256"] == hashlib.sha256(tarball.read_bytes()).hexdigest(), data
           assert data["url"].startswith("https://"), data
-          assert data["notes"].strip(), data
+          assert data["notes_url"].startswith("https://"), data
+          if os.environ["CHANNEL"] == "stable":
+              expected = pathlib.Path(f"docs/releases/{os.environ['VERSION']}.md").read_text().strip()
+              assert data["notes"].strip() == expected, "stable manifest notes must match docs/releases"
+              assert data["notes_url"] == (
+                  f"https://github.com/{os.environ['REPOSITORY']}/releases/tag/v{os.environ['VERSION']}"
+              ), data
+          else:
+              assert data["notes"] == "", data
+              assert data["notes_url"] == (
+                  f"https://raw.githubusercontent.com/{os.environ['REPOSITORY']}/dev-notes/dev-notes.json"
+              ), data
           PY
       - name: Install the Debian package
         run: |
@@ -247,16 +225,52 @@ jobs:
           path: artifacts/release-linux-x86_64/*.minisig
           if-no-files-found: ignore
 
+  dev-notes-stage:
+    name: Generate dev notes
+    needs: plan
+    if: needs.plan.outputs.channel == 'dev'
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      SHA: ${{ github.sha }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      LAQTAH_DEV_NOTES_URL: https://raw.githubusercontent.com/${{ github.repository }}/dev-notes/dev-notes.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Write dev notes
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/notes"
+          bash scripts/release-dev-notes.sh "$VERSION" "$SHA" "$RUNNER_TEMP/notes/dev-notes.json"
+          { echo '### Dev notes'; jq -r '.builds[0].items[] | "- \(.title) (\(.url))"' "$RUNNER_TEMP/notes/dev-notes.json"; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dev-notes
+          path: ${{ runner.temp }}/notes
+          if-no-files-found: error
+
   publish:
-    name: Publish verified release
-    needs: [plan, build, verify, sign]
-    if: needs.plan.outputs.publish == 'true'
+    name: Publish release and notes
+    needs: [plan, build, verify, sign, dev-notes-stage]
+    if: >-
+      ${{ !cancelled() && needs.plan.outputs.publish == 'true'
+      && needs.build.result == 'success' && needs.verify.result == 'success'
+      && needs.sign.result == 'success'
+      && (needs.plan.outputs.channel != 'dev' || needs.dev-notes-stage.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
@@ -271,108 +285,66 @@ jobs:
           for file in artifacts/release-linux-x86_64/*.sha256; do
             (cd "$(dirname "$file")" && sha256sum -c "$(basename "$file")")
           done
-      - name: Prepare release notes from the verified manifest
+      - name: Prepare release notes
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
-          python3 - <<'PY'
-          import json, os, pathlib
-          manifest = next(pathlib.Path("artifacts/release-linux-x86_64").glob("laqtah-*-*.json"))
-          notes = json.loads(manifest.read_text())["notes"].strip() + "\n"
-          pathlib.Path(os.environ["RUNNER_TEMP"], "notes.md").write_text(notes, encoding="utf-8")
+          set -euo pipefail
+          if [ "$CHANNEL" = "stable" ]; then
+            notes="docs/releases/${VERSION}.md"
+            test -f "$notes"
+            cp "$notes" "$RUNNER_TEMP/release.md"
+          else
+            python3 - artifacts/dev-notes/dev-notes.json "$RUNNER_TEMP/release.md" <<'PY'
+          import json, pathlib, sys
+          notes = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["builds"][0]
+          lines = [f"Laqtah {notes['version']}", "", f"Development build from commit `{notes['commit']}`.", ""]
+          if notes["items"]:
+              lines.append("## Changes")
+              lines.extend(f"- [{item['title']}]({item['url']})" for item in notes["items"])
+          else:
+              lines.append("No user-facing changes are listed for this build.")
+          pathlib.Path(sys.argv[2]).write_text("\n".join(lines) + "\n", encoding="utf-8")
           PY
+          fi
       - name: Create the release and upload assets
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
           PRERELEASE: ${{ needs.plan.outputs.prerelease }}
-          RELEASE_NOTES: ${{ runner.temp }}/notes.md
+          RELEASE_NOTES: ${{ runner.temp }}/release.md
         run: |
           set -euo pipefail
           shopt -s nullglob
           assets=(artifacts/release-linux-x86_64/*.tar.gz artifacts/release-linux-x86_64/*.deb artifacts/release-linux-x86_64/*.rpm artifacts/release-linux-x86_64/*.sha256 artifacts/release-linux-x86_64/*.json artifacts/release-signatures/*.minisig)
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            args=(--title "Laqtah $TAG" --notes-file "$RELEASE_NOTES")
+            args=(--title "Laqtah $TAG" --notes-file "$RELEASE_NOTES" --target "$GITHUB_SHA")
             if [ "$PRERELEASE" = "true" ]; then
               args+=(--prerelease)
-            fi
-            # Tags are created here, after every artifact passed verification.
-            if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
-              args+=(--target "$GITHUB_SHA")
+            else
+              args+=(--latest)
             fi
             gh release create "$TAG" "${args[@]}"
           fi
           if [ "${#assets[@]}" -gt 0 ]; then
             gh release upload "$TAG" "${assets[@]}" --clobber
           fi
-
-  feed:
-    name: Update release feed
-    needs: [plan, build, verify, sign, publish]
-    if: needs.plan.outputs.publish == 'true' && needs.publish.result == 'success'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    concurrency:
-      group: release-feed
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          path: source
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: feed
-          path: feed
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: release-linux-x86_64
-          path: artifacts/release-linux-x86_64
-      - name: Verify before updating the feed
+      - name: Publish release state and dev notes
         env:
-          EXPECTED: ${{ needs.build.outputs.digest }}
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          set -euo pipefail
-          tarball="artifacts/release-linux-x86_64/laqtah-${VERSION}-linux-x86_64.tar.gz"
-          test "$(sha256sum "$tarball" | cut -d' ' -f1)" = "$EXPECTED"
-          for file in artifacts/release-linux-x86_64/*.sha256; do
-            (cd "$(dirname "$file")" && sha256sum -c "$(basename "$file")")
-          done
-      - name: Write the feed
-        env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.plan.outputs.version }}
           CHANNEL: ${{ needs.plan.outputs.channel }}
           TAG: ${{ needs.plan.outputs.tag }}
-          REPOSITORY: ${{ github.repository }}
-          ARTIFACT_DIR: artifacts/release-linux-x86_64
-          FEED_DIR: feed
-        run: source/packaging/linux/publish-feed.sh
-      - name: Generate dev notes
-        if: needs.plan.outputs.channel == 'dev'
-        working-directory: source
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
-          REPOSITORY: ${{ github.repository }}
-          OUT: ../feed/dev-notes.json
-          NOTES_FILE: ../feed/dev-notes.json
-        run: scripts/dev-notes.sh
-      - name: Commit the feed
-        working-directory: feed
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add release.json
-          [ -f stable.json ] && git add stable.json
-          [ -f dev.json ] && git add dev.json
-          [ -f dev-notes.json ] && git add dev-notes.json
-          if git diff --cached --quiet; then
-            echo "The feed already names this release."
-            exit 0
+          manifest="artifacts/release-linux-x86_64/laqtah-${VERSION}-${CHANNEL}.json"
+          test -f "$manifest"
+          if [ "$CHANNEL" = "dev" ]; then
+            python3 .github/release/publish_state.py "$manifest" artifacts/dev-notes/dev-notes.json
+          else
+            python3 .github/release/publish_state.py "$manifest"
           fi
-          git commit -m "Update release feed for ${VERSION}"
-          git push origin HEAD:feed

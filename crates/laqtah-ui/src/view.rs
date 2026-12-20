@@ -5130,7 +5130,7 @@ fn release_notes_body(markdown: &str, t: &tok::Theme) -> El {
         if line.is_empty() {
             continue;
         }
-        if let Some(heading) = line.strip_prefix("### ") {
+        if let Some(heading) = line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")) {
             body = body.child(text(plain_inline(heading)).font(type_::LABEL).color(t.text).wrap());
         } else if let Some(item) = line.strip_prefix("- ") {
             body = body.child(

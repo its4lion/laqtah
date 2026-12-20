@@ -38,3 +38,7 @@ node_modules
 .env.*
 *.pem
 *.key
+
+# Python bytecode from release scripts
+__pycache__/
+*.pyc

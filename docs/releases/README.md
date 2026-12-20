@@ -1,24 +1,23 @@
 # Release notes
 
-Every release gets a short page in this folder. The page tells the story of the release; the
-full, itemized list lives in [CHANGELOG.md](../../CHANGELOG.md), which is also the source for the
-in-app **What's New** panel and the update manifest.
+Every stable release has a page at `docs/releases/<X.Y.Z>.md`. That file is required by the
+stable release workflow and is used as the GitHub release notes, the update manifest notes and
+the in-app **What's New** panel for that version.
 
 ## Rules
 
-- Add user-facing changes to `CHANGELOG.md` under `## [Unreleased]` while working.
-- Before tagging, move those entries into a dated `## [<version>] - YYYY-MM-DD` section.
-- Add `docs/releases/<version>.md` when the release needs a longer explanation than the
-  changelog's bullets. Keep it short and link back to the changelog.
-- Stable releases use plain `MAJOR.MINOR.PATCH` versions. Dev builds use a prerelease such as
-  `0.2.0-dev.1`; their notes are generated from merged PR titles into `dev-notes.json`, with
-  `Unreleased` as the fallback.
-- The release workflow writes the published notes from the manifest, which is generated from
-  `CHANGELOG.md`. Do not rewrite notes after a release; publish a new version instead.
-- Name files exactly after the version without a leading `v` (`0.1.0.md`, `0.2.0-dev.1.md`).
+- Stable releases use plain `MAJOR.MINOR.PATCH` versions in every crate (`scripts/set-version.sh`).
+- Add `docs/releases/<X.Y.Z>.md` before dispatching a stable release. The stable plan fails
+  without it and if the `v<X.Y.Z>` tag already exists.
+- Keep the page short: title, a short story, and `##` sections with bulleted changes. Include
+  pull-request links where useful; the file is published as the GitHub release notes.
+- Dev builds are automatic on every push to `dev` as `0.0.0-dev-<run number>` and are GitHub
+  pre-releases. Their notes are generated from first-parent non-internal commits by
+  `scripts/release-dev-notes.sh` into `dev-notes.json` on the one-commit `dev-notes` branch.
+- Do not rewrite notes after a release; publish a new version instead.
 
 ## What's New in the app
 
-Settings → Environment shows the notes for the running build. A stable build reads its own
-version's changelog section; a dev build reads `Unreleased`. An available update shows the
-manifest's `notes` field beside the version.
+Stable builds read their own `docs/releases/<version>.md` page. Dev builds show the changes
+listed in `dev-notes.json` for the offered dev build. The update feed (`release.json`) and
+`dev-notes.json` are both on the one-commit `dev-notes` branch.

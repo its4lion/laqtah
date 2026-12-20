@@ -66,9 +66,9 @@ laqtah/
 │   ├── laqtah-cli/          the laqtah binary and integration tests
 │   └── laqtah-ui/           the Rune interface (library)
 ├── packaging/               Linux tarball, deb/rpm, AUR/Nix inputs and the Windows installer
-├── docs/                    requirements, architecture, delivery and validation
+├── docs/                    release notes and references
 ├── flake.nix                Nix package entry point
-└── CHANGELOG.md             user-facing release notes
+└── CHANGELOG.md             historical changelog
 ```
 
 Dependencies point downward; no lower crate imports the controller, CLI or UI.

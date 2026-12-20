@@ -30,10 +30,10 @@ use windows::Win32::System::IO::OVERLAPPED;
 /// The file the interface's defaults are stored in.
 const FILE: &str = "settings.json";
 
-/// The public update feed. It lives on the `feed` branch and carries both release channels;
-/// automatic checks stay off until the person enables them.
+/// The public update feed. It lives on the one-commit `dev-notes` branch and carries both
+/// release channels; automatic checks stay off until the person enables them.
 pub const DEFAULT_FEED_URL: &str =
-    "https://raw.githubusercontent.com/its4lion/laqtah/feed/release.json";
+    "https://raw.githubusercontent.com/its4lion/laqtah/dev-notes/release.json";
 
 /// Notify-only update preferences. A new install starts with automatic checks off and the
 /// public feed prefilled.

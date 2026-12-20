@@ -17,7 +17,7 @@ mod dev_notes;
 mod notes;
 
 pub use dev_notes::{DevNotes, changes_since, load_dev_notes, parse_dev_notes};
-pub use notes::{bundled_notes, release_notes};
+pub use notes::bundled_notes;
 
 /// A check runs at most once per day unless the person asks for one manually.
 pub const CHECK_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
@@ -243,7 +243,13 @@ pub fn evaluate_manifest(
     let remote = normalize_version(&manifest.version).with_context(|| {
         format!("The update manifest has an invalid version: {}", manifest.version)
     })?;
-    if remote <= current {
+    let is_update = match settings.channel {
+        UpdateChannel::Stable => remote > current,
+        // Dev builds follow the channel's current build rather than comparing semver:
+        // 0.0.0-dev-<run> is display text and may be lower than a stable version.
+        UpdateChannel::Dev => remote != current,
+    };
+    if !is_update {
         return Ok(None);
     }
     if let Some(skipped) = settings.skipped_version.as_deref()
@@ -322,6 +328,38 @@ mod tests {
         let update = evaluate_manifest(manifest("v0.2.0"), &settings(), "v0.1.0").unwrap().unwrap();
         assert_eq!(update.version, "0.2.0");
         assert_eq!(normalize_version(" V1.2.3 ").unwrap().to_string(), "1.2.3");
+    }
+
+    #[test]
+    fn dev_follows_the_current_channel_build_without_comparing_versions() {
+        let mut dev = settings();
+        dev.channel = UpdateChannel::Dev;
+        let mut dev_manifest = manifest("0.0.0-dev-14");
+        dev_manifest.channel = UpdateChannel::Dev;
+        let update = evaluate_manifest(dev_manifest.clone(), &dev, "0.0.0-dev-13").unwrap();
+        assert_eq!(update.map(|update| update.version), Some("0.0.0-dev-14".into()));
+
+        // Same build is not offered again.
+        assert!(evaluate_manifest(dev_manifest.clone(), &dev, "0.0.0-dev-14").unwrap().is_none());
+
+        // A rollback or stable-to-dev switch still follows the channel's current build.
+        let mut rollback = manifest("0.0.0-dev-12");
+        rollback.channel = UpdateChannel::Dev;
+        assert_eq!(
+            evaluate_manifest(rollback, &dev, "0.0.0-dev-13").unwrap().map(|u| u.version),
+            Some("0.0.0-dev-12".into())
+        );
+        assert_eq!(
+            evaluate_manifest(dev_manifest, &dev, "0.1.0").unwrap().map(|u| u.version),
+            Some("0.0.0-dev-14".into())
+        );
+    }
+
+    #[test]
+    fn stable_still_ignores_same_and_older_versions() {
+        let stable = settings();
+        assert!(evaluate_manifest(manifest("0.1.0"), &stable, "0.1.0").unwrap().is_none());
+        assert!(evaluate_manifest(manifest("0.0.9"), &stable, "0.1.0").unwrap().is_none());
     }
 
     #[test]

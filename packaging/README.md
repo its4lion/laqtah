@@ -73,16 +73,16 @@ icon and changelog. It is built in `check-linux.yml` with `nix flake check --no-
 
 ## Update feed
 
-The default feed is hosted on the public GitHub `feed` branch:
+The default feed is hosted on the public GitHub `dev-notes` branch:
 
 ```text
-https://raw.githubusercontent.com/its4lion/laqtah/feed/release.json
+https://raw.githubusercontent.com/its4lion/laqtah/dev-notes/release.json
 ```
 
-It carries both channels in one `releases` document. The release workflow writes the channel's
-entry after publishing the GitHub release, then commits `release.json`, `stable.json` and
-`dev.json` to the `feed` branch. Dev releases also update `dev-notes.json`; the app uses it to
-show changes since the running build. The repository has to be public for those raw URLs to work.
+It carries both channels in one `releases` document. The one-commit `dev-notes` branch holds
+`release.json` and `dev-notes.json`; the release workflow replaces it after publishing the GitHub
+release (or pre-release for dev). Dev builds use `dev-notes.json` to show changes since the
+running build. The repository has to be public for those raw URLs to work.
 
 New installs start with automatic checks off and the public feed prefilled, so no update network
 request happens until the person enables checks. Settings → Environment can still replace the
@@ -114,21 +114,25 @@ The combined feed uses the same entries under a channel map:
 }
 ```
 
-Same or older versions and a skipped version are ignored. `sha256` is checked by the release
+Stable updates require a newer version; Dev builds follow the channel's current build record
+instead of comparing semver. A skipped version is ignored. `sha256` is checked by the release
 scripts and published for people who verify downloads; the application itself never downloads or
-applies it. `packaging/linux/build-manifest.sh` writes the single-release form from `CHANGELOG.md`,
-the tarball checksum and the final release URL; `publish-feed.sh` merges it into the branch feed.
+applies it. `packaging/linux/build-manifest.sh` writes the single-release form from
+`docs/releases/<version>.md` for stable releases, the tarball checksum and the final release
+URL; `.github/release/publish_state.py` merges it into the `dev-notes` branch state.
 
 ## Release notes and channels
 
-`CHANGELOG.md` is the source of truth for user-facing notes. A stable build shows its own
-version's section in **What's New**; a dev build shows `Unreleased`. The release workflow copies
-the same text into the update manifest, so the app and the feed agree.
+`docs/releases/<X.Y.Z>.md` is the source of truth for stable user-facing notes and is required
+before dispatching a stable release. A stable build shows its own version's page in **What's
+New**; dev builds follow `dev-notes.json` generated from first-parent commits since the previous
+dev build. The release workflow uses the same stable file as the GitHub release notes.
 
-- `stable` — releases such as `v0.2.0`; plain `MAJOR.MINOR.PATCH` versions.
-- `dev` — builds such as `v0.3.0-dev.1`; prerelease versions.
+- `stable` — releases such as `v0.2.0`; plain `MAJOR.MINOR.PATCH` versions, GitHub Latest.
+- `dev` — automatic on every push to `dev` as `0.0.0-dev-<run number>`; GitHub pre-releases.
 
-Every tag is created during publish, after verification. There is no tag-push release path.
+Tags never trigger a release; the publish job creates `v<version>` only after build,
+verification and signing succeed.
 
 ## Release workflow
 
