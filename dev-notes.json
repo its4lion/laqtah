@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "builds": [
+    {
+      "version": "0.0.0-dev-2",
+      "commit": "b3c798a578fe3008b206b0b383897efb9d19b3a3",
+      "published_at": "2026-12-24T02:10:50Z",
+      "items": [
+        {
+          "title": "Store all user preferences in config.toml",
+          "url": "https://github.com/its4lion/laqtah/commit/b3c798a578fe3008b206b0b383897efb9d19b3a3"
+        }
+      ]
+    },
+    {
+      "version": "0.0.0-dev-1",
+      "commit": "77ac8db8b6286c91ac5cee4915fe52608c78d077",
+      "published_at": "2026-12-20T11:48:23Z",
+      "items": [
+        {
+          "title": "Switch releases to dev pre-releases and the dev-notes branch",
+          "url": "https://github.com/its4lion/laqtah/commit/77ac8db8b6286c91ac5cee4915fe52608c78d077"
+        }
+      ]
+    }
+  ]
+}

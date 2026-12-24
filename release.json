@@ -1,0 +1,13 @@
+{
+  "releases": {
+    "dev": {
+      "channel": "dev",
+      "version": "0.0.0-dev-2",
+      "url": "https://github.com/its4lion/laqtah/releases/download/v0.0.0-dev-2/laqtah-0.0.0-dev-2-linux-x86_64.tar.gz",
+      "notes": "",
+      "notes_url": "https://raw.githubusercontent.com/its4lion/laqtah/dev-notes/dev-notes.json",
+      "published_at": "2026-12-24T02:21:16Z",
+      "sha256": "fb6aa463638cd2fd85661006a22e8a886524b514d77d2f86d8ac846f29455324"
+    }
+  }
+}
