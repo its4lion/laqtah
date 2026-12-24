@@ -61,13 +61,12 @@ pub enum Action {
     SetAutostart(bool),
     /// Read the notify-only updater state without contacting the feed.
     ReadUpdateStatus,
-    /// Check the configured release feed now.
+    /// Check the built-in release feed now.
     CheckForUpdates,
     /// Stop reporting one release version.
     SkipUpdate(String),
-    /// Persist the feed, channel and automatic-check choice.
+    /// Persist the channel and automatic-check choice.
     SetUpdateSettings {
-        feed_url: String,
         enabled: bool,
         channel: UpdateChannel,
     },
@@ -253,10 +252,10 @@ fn worker(handle: AppHandle<State>, actions: Receiver<Action>) {
                     Action::SkipUpdate(version) => {
                         skip_update(&handle, &mut link, version);
                     }
-                    Action::SetUpdateSettings { feed_url, enabled, channel } => write_setting(
+                    Action::SetUpdateSettings { enabled, channel } => write_setting(
                         &handle,
                         &mut link,
-                        Command::SetUpdateSettings { feed_url, enabled, channel },
+                        Command::SetUpdateSettings { enabled, channel },
                     ),
                     Action::ReadSettings => {
                         read_defaults(&handle, &mut link);

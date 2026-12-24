@@ -6,7 +6,6 @@ use laqtah_capabilities as capabilities;
 use laqtah_contract::*;
 use laqtah_media::editor;
 use laqtah_media::library::{self, Library};
-use laqtah_storage::storage;
 #[cfg(unix)]
 use std::fs::OpenOptions;
 #[cfg(unix)]
@@ -170,9 +169,7 @@ pub struct Controller {
 }
 impl Controller {
     pub fn new(root: PathBuf) -> Result<Self> {
-        let saved = storage::config_dir()
-            .ok()
-            .and_then(|p| storage::read_json::<CaptureSettings>(&p.join("capture.json")).ok());
+        let saved = laqtah_storage::state::load().capture;
         let saved_mode = saved.as_ref().map(|settings| settings.mode).unwrap_or_default();
         let state = Arc::new(Mutex::new(CaptureState {
             status: CaptureStatus::Stopped,
@@ -200,11 +197,6 @@ impl Controller {
             })?;
         // The compositor reports the active window; undetected games are not an error.
         let detect: laqtah_detect::Shared = Arc::new(Mutex::new(None));
-        // Migrate the old single `shortcut.json` string into the list once. Failures here only
-        // leave the default suggestion in place; they never stop the controller.
-        if let Err(error) = laqtah_storage::shortcuts::StoredShortcuts::migrate() {
-            eprintln!("Save keys were not migrated: {error:#}");
-        }
         let stored_shortcuts =
             laqtah_storage::shortcuts::StoredShortcuts::load().unwrap_or_default();
         let stored_settings = laqtah_storage::settings::StoredSettings::load();
@@ -215,7 +207,7 @@ impl Controller {
             stored_settings.as_ref().is_some_and(|settings| settings.autostart);
         let mut autostart = false;
         let mut autostart_error = None;
-        if autostart_preference && std::env::var_os("CLIP_TEST_MODE").is_none() {
+        if autostart_preference && std::env::var_os("LAQTAH_TEST_MODE").is_none() {
             match crate::desktop::set_autostart(true) {
                 Ok(()) => autostart = true,
                 Err(error) => {
@@ -405,7 +397,7 @@ impl Controller {
 
     /// Starts notifications, tray, detection, shortcut restoration and autoplay once.
     fn start_background(self: &Arc<Self>) -> Result<()> {
-        if std::env::var_os("CLIP_TEST_MODE").is_some() {
+        if std::env::var_os("LAQTAH_TEST_MODE").is_some() {
             return Ok(());
         }
         self.feedback.start(Arc::downgrade(self), self.desktop.clone())?;
@@ -431,8 +423,7 @@ impl Controller {
         if !shortcut_disabled && !saved_shortcuts.is_empty() {
             self.begin_shortcut(false, saved_shortcuts)?;
         }
-        let resume =
-            storage::read_json::<bool>(&storage::config_dir()?.join("resume.json")).unwrap_or(true);
+        let resume = laqtah_storage::state::load().resume;
         // A full session records until the person presses Stop; it is never restored behind
         // their back. Portal sources must also be chosen in the desktop dialog for this session.
         if resume && self.configured_settings().is_ok_and(|settings| can_auto_resume(&settings)) {
@@ -949,8 +940,8 @@ impl Controller {
                 Ok(Reply::UpdateStatus { status })
             }
             Command::SkipUpdate { version } => self.skip_update(&version),
-            Command::SetUpdateSettings { feed_url, enabled, channel } => {
-                self.set_update_settings(&feed_url, enabled, channel)
+            Command::SetUpdateSettings { enabled, channel } => {
+                self.set_update_settings(enabled, channel)
             }
             Command::LibraryRoot => self.library_reply(),
             Command::SetStorageLimit { gigabytes } => {
@@ -1279,27 +1270,7 @@ impl Controller {
     }
 
     fn read_defaults(&self) -> Result<laqtah_storage::settings::StoredSettings> {
-        let root = storage::config_dir()?;
-        let stored = if root.join("settings.json").exists() {
-            storage::read_json::<laqtah_storage::settings::StoredSettings>(
-                &root.join("settings.json"),
-            )?
-        } else {
-            let previous = self
-                .state
-                .lock()
-                .map_err(|_| anyhow::anyhow!("State unavailable"))?
-                .settings
-                .clone();
-            previous
-                .as_ref()
-                .map(laqtah_storage::settings::StoredSettings::from_capture)
-                .unwrap_or_default()
-        };
-        if stored.contract_version > CONTRACT_VERSION {
-            bail!("Recording defaults belong to a newer Laqtah version; they were not opened");
-        }
-        Ok(stored)
+        Ok(laqtah_storage::settings::StoredSettings::load().unwrap_or_default())
     }
 
     fn configured_settings(&self) -> Result<CaptureSettings> {
@@ -1911,7 +1882,6 @@ mod tests {
     #[test]
     fn cancelled_rebinding_keeps_the_effective_key_and_clears_pending() {
         let mut status = DesktopStatus {
-            shortcut: Some("<Control>F8".into()),
             shortcut_pending: true,
             shortcuts: vec![
                 SaveShortcut::new("<Control>F8", None),
@@ -1920,7 +1890,10 @@ mod tests {
             ..Default::default()
         };
         shortcut_setup_failed(&mut status, "Permission cancelled");
-        assert_eq!(status.shortcut.as_deref(), Some("<Control>F8"));
+        assert_eq!(
+            status.primary_shortcut().map(|shortcut| shortcut.trigger.as_str()),
+            Some("<Control>F8")
+        );
         assert_eq!(status.shortcuts.len(), 2);
         assert!(!status.shortcut_pending);
         assert!(status.shortcut_error.as_deref().unwrap().contains("Permission cancelled"));

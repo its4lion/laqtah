@@ -25,6 +25,8 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub(crate) struct Cache {
     available: Option<UpdateInfo>,
     error: Option<String>,
+    /// The running dev build's own changes from `dev-notes.json`.
+    running_notes: String,
 }
 
 impl Controller {
@@ -64,15 +66,16 @@ impl Controller {
     pub(crate) fn update_status(&self) -> Result<UpdateStatus> {
         let settings = stored_updater_settings()?;
         let cache = self.update.lock().map_err(|_| anyhow::anyhow!("Update status unavailable"))?;
+        let release_notes = if settings.channel == UpdateChannel::Dev {
+            cache.running_notes.clone()
+        } else {
+            laqtah_update::bundled_notes(env!("CARGO_PKG_VERSION"), settings.channel)
+        };
         Ok(UpdateStatus {
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            release_notes: laqtah_update::bundled_notes(
-                env!("CARGO_PKG_VERSION"),
-                settings.channel,
-            ),
+            release_notes,
             channel: settings.channel,
             enabled: settings.enabled,
-            feed_url: settings.feed_url,
             last_check_unix: settings.last_check_unix,
             skipped_version: settings.skipped_version,
             available: cache.available.clone(),
@@ -88,9 +91,8 @@ impl Controller {
         let now = storage::unix_seconds();
         let activity = self.update_activity();
         if !laqtah_update::should_check(&settings, now, activity, trigger) {
-            if settings.feed_url.trim().is_empty() {
-                bail!("No update feed is configured");
-            }
+            // The built-in feed is always present, so a manual check can only be refused by
+            // activity; keep the shared guard for both trigger paths.
             if !activity.is_idle() {
                 bail!(
                     "Stop recording and wait for saves or exports to finish before checking for updates"
@@ -102,28 +104,44 @@ impl Controller {
 
         // Count the attempt before the network call so a failed or slow feed cannot make the
         // worker retry every poll.
-        StoredSettings::update(|stored| stored.updater.last_check_unix = Some(now))
+        laqtah_storage::state::update(|runtime| runtime.last_check_unix = Some(now))
             .context("Could not record the update check time")?;
         let result = laqtah_update::check(&settings, env!("CARGO_PKG_VERSION"));
+        let dev_notes = if settings.channel == UpdateChannel::Dev {
+            let notes_url = match &result {
+                Ok(Some(update)) if !update.notes_url.trim().is_empty() => {
+                    Some(update.notes_url.clone())
+                }
+                _ => laqtah_update::channel_notes_url(&settings)
+                    .ok()
+                    .filter(|url| !url.trim().is_empty()),
+            };
+            notes_url.and_then(|url| laqtah_update::load_dev_notes(&url).ok())
+        } else {
+            None
+        };
+        let running_notes = dev_notes
+            .as_ref()
+            .map(|notes| laqtah_update::notes_for_build(notes, env!("CARGO_PKG_VERSION")));
         let mut cache =
             self.update.lock().map_err(|_| anyhow::anyhow!("Update status unavailable"))?;
+        if let Some(notes) = running_notes {
+            cache.running_notes = notes;
+        } else if settings.channel != UpdateChannel::Dev {
+            cache.running_notes.clear();
+        }
         match result {
             Ok(Some(update)) => {
-                let changes = if settings.channel == UpdateChannel::Dev
-                    && !update.notes_url.trim().is_empty()
-                {
-                    laqtah_update::load_dev_notes(&update.notes_url)
-                        .map(|notes| {
-                            laqtah_update::changes_since(
-                                &notes,
-                                env!("CARGO_PKG_VERSION"),
-                                &update.version,
-                            )
-                        })
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                let changes = dev_notes
+                    .as_ref()
+                    .map(|notes| {
+                        laqtah_update::changes_since(
+                            notes,
+                            env!("CARGO_PKG_VERSION"),
+                            &update.version,
+                        )
+                    })
+                    .unwrap_or_default();
                 let notice = crate::desktop::Notice::UpdateAvailable {
                     version: update.version.clone(),
                     url: update.url.clone(),
@@ -155,28 +173,23 @@ impl Controller {
         self.update_status()
     }
 
-    /// Persists a feed and channel even while recording; changing either resets the daily timer
-    /// and the skipped version.
+    /// Persists whether automatic checks are enabled and the chosen channel even while
+    /// recording; changing the channel resets the daily timer and the skipped version.
     pub(crate) fn set_update_settings(
         &self,
-        feed_url: &str,
         enabled: bool,
         channel: UpdateChannel,
     ) -> Result<Reply> {
-        let feed = feed_url.trim().to_owned();
-        laqtah_update::validate_feed_url(&feed)?;
         let previous = stored_updater_settings()?;
         let saved = self.change_defaults(|stored| {
-            if stored.updater.feed_url != feed || stored.updater.channel != channel {
-                stored.updater.last_check_unix = None;
-                stored.updater.skipped_version = None;
-            }
-            stored.updater.feed_url = feed.clone();
             stored.updater.enabled = enabled;
             stored.updater.channel = channel;
         })?;
-        if previous.feed_url != saved.updater.feed_url || previous.channel != saved.updater.channel
-        {
+        if previous.channel != saved.updater.channel {
+            laqtah_storage::state::update(|runtime| {
+                runtime.last_check_unix = None;
+                runtime.skipped_version = None;
+            })?;
             self.clear_update_cache();
         }
         Ok(Reply::UpdateStatus { status: self.update_status()? })
@@ -185,8 +198,8 @@ impl Controller {
     /// Remembers a version so neither an automatic nor a manual check reports it again.
     pub(crate) fn skip_update(&self, version: &str) -> Result<Reply> {
         let normalized = laqtah_update::normalize_version(version)?.to_string();
-        self.change_defaults(|stored| {
-            stored.updater.skipped_version = Some(normalized.clone());
+        laqtah_storage::state::update(|runtime| {
+            runtime.skipped_version = Some(normalized.clone());
         })?;
         if let Ok(mut cache) = self.update.lock()
             && cache.available.as_ref().is_some_and(|update| update.version == normalized)
@@ -233,8 +246,8 @@ impl Controller {
     }
 }
 
-/// Reads the updater block from the same settings file the window edits. A missing file keeps
-/// the private-build default: disabled with no feed.
+/// Reads updater preferences from `config.toml` plus internal check state. A missing file keeps
+/// automatic checks off with the built-in public feed.
 fn stored_updater_settings() -> Result<UpdaterSettings> {
     Ok(StoredSettings::load().map(|settings| settings.updater).unwrap_or_default())
 }

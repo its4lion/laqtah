@@ -4940,30 +4940,6 @@ fn settings_environment(t: &tok::Theme, kit: &Kit, s: &State) -> El {
                 .build(kit)
                 .key("settings-update-channel"),
         ));
-        update_rows.push(settings_row(
-            t,
-            "Feed",
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    TextInput::new(&s.update_feed)
-                        .width(Some(340.0))
-                        .label("Update feed URL")
-                        .placeholder("https://example.com/laqtah/release.json")
-                        .on_edit(|s: &mut State| &mut s.update_feed)
-                        .on_change(|s: &mut State, _| s.mark_update_feed_dirty())
-                        .build(kit)
-                        .key("settings-update-feed"),
-                )
-                .child(
-                    Button::new("Save feed")
-                        .disabled(!online || s.settings_saving)
-                        .on_press(State::save_update_feed)
-                        .build(kit)
-                        .key("settings-update-feed-save"),
-                ),
-        ));
         let automatic = status.enabled;
         update_rows.push(settings_row(
             t,
@@ -5046,22 +5022,16 @@ fn settings_environment(t: &tok::Theme, kit: &Kit, s: &State) -> El {
         } else if status.last_check_unix.is_some() {
             update_rows.push(settings_value(t, "Status", "Up to date"));
         }
-        let configured = status.configured();
         update_rows.push(settings_row(
             t,
             "Check now",
             Button::new(if s.update_checking { "Checking…" } else { "Check for updates" })
-                .disabled(!online || !configured || s.update_checking || s.running() || s.exporting)
+                .disabled(!online || s.update_checking || s.running() || s.exporting)
                 .on_press(State::check_for_updates)
                 .build(kit)
                 .key("settings-update-check"),
         ));
-        if !configured {
-            update_rows.push(settings_message(
-                "No feed is configured. Paste the HTTPS release manifest URL above, then save.",
-                t.text_secondary,
-            ));
-        } else if !status.enabled {
+        if !status.enabled {
             update_rows.push(settings_message(
                 "Automatic checks are off. Check for updates still works manually.",
                 t.text_secondary,

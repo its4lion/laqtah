@@ -11,8 +11,8 @@ proven tooling.
 
 ## build.ps1
 
-Builds Release. The `CLIP_LIBOBS_MODULES` variable and the libobs module checkout are no longer
-used; the current Windows engine lives in `crates/laqtah-engine/src/engine/wgc/`.
+Builds Release. The old libobs module checkout is no longer used; the current Windows engine
+lives in `crates/laqtah-engine/src/engine/wgc/`.
 
 ## test.ps1
 

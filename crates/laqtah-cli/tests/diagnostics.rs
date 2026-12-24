@@ -6,17 +6,17 @@ fn doctor_saves_allowlisted_json_without_starting_a_controller() {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(config.join("capture-restore-token"), "PRIVATE_PORTAL_TOKEN").unwrap();
     std::fs::write(
-        config.join("settings.json"),
-        r#"{"audio_source_ids":["PRIVATE_DEVICE"],"target_id":"PRIVATE_TARGET"}"#,
+        config.join("config.toml"),
+        "[capture]\ntarget_id = \"PRIVATE_TARGET\"\naudio_source_ids = [\"PRIVATE_DEVICE\"]\n",
     )
     .unwrap();
     let report = root.join("report.json");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_laqtah"))
         .args(["doctor", "--report"])
         .arg(&report)
-        .env("CLIP_RUNTIME_DIR", root.join("runtime"))
-        .env("CLIP_CONFIG_DIR", &config)
-        .env("CLIP_TEST_MODE", "1")
+        .env("LAQTAH_RUNTIME_DIR", root.join("runtime"))
+        .env("LAQTAH_CONFIG_DIR", &config)
+        .env("LAQTAH_TEST_MODE", "1")
         .output()
         .unwrap();
     // A missing system dependency may make doctor exit 1, but it must still write a report.

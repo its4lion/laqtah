@@ -21,10 +21,9 @@ The launcher is written to `$PREFIX/share/applications/laqtah.desktop` and the i
 not there already, then start **Laqtah**.
 
 Open Settings → Environment to choose the **Stable** or **Dev** channel and turn automatic
-checks on or off. The public GitHub feed is already filled in; replace it with another HTTPS
-manifest if needed. Updates are notify-only: a newer release appears beside **Check for
-updates**, with its notes, and nothing is downloaded or installed automatically. **What's new**
-shows the notes bundled with this build.
+checks on or off. The public GitHub update feed is built in. Updates are notify-only: a newer
+release appears beside **Check for updates**, with its notes, and nothing is downloaded or
+installed automatically. **What's new** shows the notes bundled with this build.
 
 ## Verify
 
@@ -38,6 +37,6 @@ the release binary, the desktop entry, the icon, the installer, this README and 
 ## Uninstall
 
 Remove `$PREFIX/bin/laqtah`, the desktop entry, the icon, and the application's private state
-under `~/.config/clip` and `~/.local/state/clip`. If **Start at login** was enabled, also remove
-`~/.config/autostart/laqtah.desktop`. Saved recordings are never removed by Laqtah or this
-package.
+under `~/.config/laqtah`, `~/.local/state/laqtah` and `~/.cache/laqtah`. If **Start at login**
+was enabled, also remove `~/.config/autostart/laqtah.desktop`. Saved recordings are never
+removed by Laqtah or this package.

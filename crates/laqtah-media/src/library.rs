@@ -20,46 +20,6 @@ pub const UNKNOWN_GAME: &str = "Desktop";
 /// The video containers the library recognises.
 pub const VIDEO_EXTENSIONS: [&str; 6] = ["mp4", "mkv", "mov", "webm", "avi", "m4v"];
 
-/// Legacy per-video metadata sidecar suffixes from older Laqtah builds.
-const LEGACY_METADATA_SUFFIX: &str = ".clip.json";
-const LEGACY_TITLE_SUFFIX: &str = ".title.json";
-/// Legacy favorites list in the app config folder.
-const LEGACY_FAVORITES_FILE: &str = "favorites.json";
-
-fn legacy_metadata_path(video: &Path) -> PathBuf {
-    let mut name = video.file_name().unwrap_or_default().to_os_string();
-    name.push(LEGACY_METADATA_SUFFIX);
-    video.with_file_name(name)
-}
-
-fn legacy_title_path(video: &Path) -> PathBuf {
-    let mut name = video.file_name().unwrap_or_default().to_os_string();
-    name.push(LEGACY_TITLE_SUFFIX);
-    video.with_file_name(name)
-}
-
-fn read_legacy_metadata(video: &Path) -> Option<ClipMetadata> {
-    let path = legacy_metadata_path(video);
-    let contents = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&contents).ok()
-}
-
-fn read_legacy_favorites() -> Vec<String> {
-    storage::config_dir()
-        .ok()
-        .and_then(|dir| storage::read_json::<Vec<String>>(&dir.join(LEGACY_FAVORITES_FILE)).ok())
-        .unwrap_or_default()
-}
-
-fn remove_legacy_favorites() {
-    if let Ok(dir) = storage::config_dir() {
-        let path = dir.join(LEGACY_FAVORITES_FILE);
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
 /// The clip library.
 #[derive(Debug, Clone)]
 pub struct Library {
@@ -74,12 +34,13 @@ impl Library {
 
     /// The default library root, the user's video folder.
     pub fn default_root() -> PathBuf {
-        if let Some(path) = std::env::var_os("CLIP_LIBRARY") {
+        if let Some(path) = std::env::var_os("LAQTAH_LIBRARY") {
             return PathBuf::from(path);
         }
-        if let Ok(path) = laqtah_storage::storage::config_dir()
-            .and_then(|p| laqtah_storage::storage::read_json::<String>(&p.join("library.json")))
-            && Path::new(&path).is_absolute()
+        if let Some(path) = laqtah_storage::config_file::load()
+            .ok()
+            .map(|config| config.library.root.trim().to_owned())
+            .filter(|path| !path.is_empty() && Path::new(path).is_absolute())
         {
             return path.into();
         }
@@ -90,11 +51,9 @@ impl Library {
         Self::root_in(videos)
     }
 
-    /// Picks the new folder unless only the pre-rename library exists.
+    /// Picks the library folder for a videos directory.
     fn root_in(videos: PathBuf) -> PathBuf {
-        let laqtah = videos.join("Laqtah");
-        let legacy = videos.join("Clip");
-        if legacy.is_dir() && !laqtah.exists() { legacy } else { laqtah }
+        videos.join("Laqtah")
     }
 
     /// The root folder of the library.
@@ -163,74 +122,24 @@ impl Library {
     }
 
     /// Reads the metadata of a recording from the catalog that owns it.
-    ///
-    /// Legacy sidecars are still read during migration, but never written again.
     pub fn read_metadata(video: &Path) -> Option<ClipMetadata> {
-        catalog::metadata_in_catalog(video).or_else(|| read_legacy_metadata(video))
+        catalog::metadata_in_catalog(video)
     }
 
     /// Lists the live clips in the library.
     ///
-    /// Every scan reconciles the hidden catalog with the files on disk: legacy sidecars are
-    /// imported, missing clips are relinked by file identity or content fingerprint, and new
-    /// recordings are adopted automatically.
+    /// Every scan reconciles the hidden catalog with the files on disk: missing clips are
+    /// relinked by file identity or content fingerprint, and new recordings are adopted
+    /// automatically.
     pub fn scan(&self) -> Result<Vec<ClipSummary>> {
         if !self.root.exists() {
             return Ok(Vec::new());
         }
         let mut catalog = Catalog::load(&self.root)?;
-        let catalog_existed = Catalog::path(&self.root).is_file();
-        let mut changed = !catalog_existed;
-        let legacy_favorites = read_legacy_favorites();
-        let has_legacy_favorites = storage::config_dir()
-            .map(|dir| dir.join(LEGACY_FAVORITES_FILE).is_file())
-            .unwrap_or(false);
+        let mut changed = !Catalog::path(&self.root).is_file();
         let files = media_files(&self.root);
-        let mut cleanup_clip_sidecars: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut cleanup_title_sidecars: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut path_to_id: BTreeMap<String, String> =
-            catalog.clips.iter().map(|(id, record)| (record.path.clone(), id.clone())).collect();
 
-        // 1. Import valid legacy sidecars for videos that have no catalog entry yet, and make
-        //    sure a tracked video with leftover sidecars gets cleaned up after the scan.
-        for video in &files {
-            let Some(relative) = catalog::relative_path(&self.root, video) else {
-                continue;
-            };
-            if let Some(id) = path_to_id.get(&relative).cloned() {
-                if let Some(record) = catalog.clips.get_mut(&id)
-                    && !record.favorite
-                    && legacy_favorites.contains(&id)
-                {
-                    record.favorite = true;
-                    changed = true;
-                }
-                if legacy_metadata_path(video).exists() {
-                    cleanup_clip_sidecars.insert(video.clone());
-                }
-                if legacy_title_path(video).exists() {
-                    cleanup_title_sidecars.insert(video.clone());
-                }
-                continue;
-            }
-            if let Some(mut metadata) = read_legacy_metadata(video) {
-                if catalog.clips.contains_key(&metadata.clip_id) {
-                    metadata.clip_id = new_clip_id();
-                }
-                let favorite = legacy_favorites.contains(&metadata.clip_id);
-                let record = new_record(&self.root, video, metadata, favorite)?;
-                if catalog.clips.contains_key(&record.metadata.clip_id) {
-                    continue;
-                }
-                path_to_id.insert(relative, record.metadata.clip_id.clone());
-                catalog.clips.insert(record.metadata.clip_id.clone(), record);
-                cleanup_clip_sidecars.insert(video.clone());
-                cleanup_title_sidecars.insert(video.clone());
-                changed = true;
-            }
-        }
-
-        // 2. Match catalog paths to disk. Paths that still exist are refreshed in place.
+        // 1. Match catalog paths to disk. Paths that still exist are refreshed in place.
         let mut claimed: BTreeSet<PathBuf> = BTreeSet::new();
         let mut missing: Vec<String> = Vec::new();
         for (id, record) in &mut catalog.clips {
@@ -380,39 +289,17 @@ impl Library {
                 continue;
             }
             let mut metadata = fallback_metadata(&self.root, &video);
-            let base_id = metadata.clip_id.clone();
-            let favorite = legacy_favorites.contains(&base_id);
             if catalog.clips.contains_key(&metadata.clip_id) {
                 metadata.clip_id = new_clip_id();
             }
-            let record = new_record(&self.root, &video, metadata, favorite)?;
+            let record = new_record(&self.root, &video, metadata, false)?;
             catalog.clips.insert(record.metadata.clip_id.clone(), record);
-            if legacy_title_path(&video).exists() {
-                cleanup_title_sidecars.insert(video);
-            }
             changed = true;
         }
 
-        // 6. Persist once; only remove legacy sidecars after the catalog is safely on disk.
+        // 4. Persist once after every catalog update.
         if changed {
             catalog.save(&self.root)?;
-        }
-        if changed || catalog_existed {
-            for video in cleanup_clip_sidecars {
-                let sidecar = legacy_metadata_path(&video);
-                if sidecar.exists() {
-                    let _ = std::fs::remove_file(sidecar);
-                }
-            }
-            for video in cleanup_title_sidecars {
-                let sidecar = legacy_title_path(&video);
-                if sidecar.exists() {
-                    let _ = std::fs::remove_file(sidecar);
-                }
-            }
-            if has_legacy_favorites {
-                remove_legacy_favorites();
-            }
         }
 
         let mut clips: Vec<ClipSummary> = catalog
@@ -650,7 +537,7 @@ fn refresh_record(video: &Path, record: &mut ClipRecord) -> bool {
     changed
 }
 
-/// Builds metadata for a recording that has no catalog entry or legacy sidecar.
+/// Builds metadata for a recording that has no catalog entry.
 fn fallback_metadata(root: &Path, video: &Path) -> ClipMetadata {
     let file = std::fs::metadata(video).ok();
     let created_at_unix = file
@@ -694,15 +581,10 @@ fn fallback_metadata(root: &Path, video: &Path) -> ClipMetadata {
     }
 }
 
-/// Removes a recording and any legacy sidecars without resolving the path again.
+/// Removes a recording without resolving the path again.
 fn remove_recording(path: &Path) {
     if let Err(error) = std::fs::remove_file(path) {
         eprintln!("{} could not be removed: {error:#}", path.display());
-    }
-    for sidecar in [legacy_metadata_path(path), legacy_title_path(path)] {
-        if sidecar.exists() {
-            let _ = std::fs::remove_file(sidecar);
-        }
     }
 }
 
@@ -725,13 +607,7 @@ fn covers_dir(video: &Path) -> PathBuf {
 /// caches cannot serve an older picture once the cover changes.
 pub fn covers_of(video: &Path, clip_id: &str) -> Vec<PathBuf> {
     let prefix = format!("cover-{:x}-", id_hash(clip_id));
-    let mut dirs = vec![covers_dir(video)];
-    if let Some(parent) = video.parent() {
-        let legacy = parent.to_path_buf();
-        if !dirs.contains(&legacy) {
-            dirs.push(legacy);
-        }
-    }
+    let dirs = vec![covers_dir(video)];
     let mut covers: Vec<(u64, PathBuf)> = Vec::new();
     let mut seen = BTreeSet::new();
     for dir in dirs {
@@ -1002,30 +878,14 @@ mod tests {
     }
 
     #[test]
-    fn the_new_video_folder_wins_unless_only_the_legacy_one_exists() {
+    fn the_default_video_library_folder_is_laqtah() {
         let root = std::env::temp_dir().join(format!("laqtah-root-{}", new_clip_id()));
-        std::fs::create_dir_all(&root).expect("create the test folder");
-
         assert_eq!(Library::root_in(root.clone()), root.join("Laqtah"));
-        std::fs::create_dir(root.join("Clip")).expect("create the legacy library");
-        assert_eq!(
-            Library::root_in(root.clone()),
-            root.join("Clip"),
-            "an existing install keeps finding its recordings"
-        );
-        std::fs::create_dir(root.join("Laqtah")).expect("create the new library");
-        assert_eq!(
-            Library::root_in(root.clone()),
-            root.join("Laqtah"),
-            "once both exist the new folder is authoritative"
-        );
-
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn clip_id_is_stable_for_the_same_file() {
-        let path = Path::new("/tmp/clip/Unknown Game/clip-abc-edit.mp4");
+        let path = Path::new("/tmp/laqtah/Unknown Game/clip-abc-edit.mp4");
         let first = clip_id_for(path);
         let second = clip_id_for(path);
         assert_eq!(first, second, "the id of a file must not change between scans");
@@ -1034,8 +894,8 @@ mod tests {
 
     #[test]
     fn different_files_get_different_ids() {
-        let one = clip_id_for(Path::new("/tmp/clip/a.mp4"));
-        let other = clip_id_for(Path::new("/tmp/clip/b.mp4"));
+        let one = clip_id_for(Path::new("/tmp/laqtah/a.mp4"));
+        let other = clip_id_for(Path::new("/tmp/laqtah/b.mp4"));
         assert_ne!(one, other);
     }
 
@@ -1066,36 +926,7 @@ mod tests {
         let catalog = Catalog::load(&root).unwrap();
         assert_eq!(catalog.clips.len(), 2);
         assert_eq!(catalog.clips["clip-first"].path, "Valorant/".to_string() + &first_name);
-        assert!(!legacy_metadata_path(&first_path).exists());
         assert_eq!(library.scan().unwrap().len(), 2);
-        std::fs::remove_dir_all(root).expect("remove the test library");
-    }
-
-    #[test]
-    fn legacy_sidecars_are_migrated_into_the_hidden_catalog_and_removed() {
-        let (root, library) = test_library("migrate");
-        let video = root.join("Valorant").join("ace.mp4");
-        std::fs::create_dir_all(video.parent().unwrap()).unwrap();
-        std::fs::write(&video, b"recording bytes").unwrap();
-        let metadata = test_metadata("clip-legacy", Some("Valorant"));
-        storage::write_json(&legacy_metadata_path(&video), &metadata).unwrap();
-        storage::write_json(&legacy_title_path(&video), &Some("Old title".to_string())).unwrap();
-
-        let clips = library.scan().expect("scan");
-        assert_eq!(clips.len(), 1);
-        let clip = &clips[0];
-        assert_eq!(clip.clip_id, "clip-legacy");
-        assert_eq!(clip.game.as_deref(), Some("Valorant"));
-        assert_eq!(clip.title, None, "the filename is the title now");
-        assert!(!legacy_metadata_path(&video).exists(), "legacy metadata sidecar removed");
-        assert!(!legacy_title_path(&video).exists(), "legacy title sidecar removed");
-        let catalog = Catalog::load(&root).expect("catalog");
-        let record = catalog.clips.get("clip-legacy").expect("catalog entry");
-        assert_eq!(record.path, "Valorant/ace.mp4");
-        assert!(record.file_id.is_some());
-        assert!(record.fingerprint.is_some());
-        assert!(Catalog::path(&root).is_file());
-
         std::fs::remove_dir_all(root).expect("remove the test library");
     }
 
@@ -1274,7 +1105,7 @@ mod tests {
         std::fs::create_dir_all(&config).expect("create the own config of the test");
         // The unit tests run one at a time, so the config env change is safe here.
         unsafe {
-            std::env::set_var("CLIP_CONFIG_DIR", &config);
+            std::env::set_var("LAQTAH_CONFIG_DIR", &config);
         }
         let library = Library::new(root.join("lib"));
         library.ensure_root().expect("create the library");
@@ -1325,14 +1156,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let video = root.join("lib").join("Gaming").join("clip-x.mp4");
         std::fs::create_dir_all(video.parent().expect("parent")).expect("create the game folder");
+        Catalog::default().save(&root.join("lib")).unwrap();
+        let covers_dir = Catalog::dir(&root.join("lib")).join("covers");
+        std::fs::create_dir_all(&covers_dir).unwrap();
         let prefix = format!("cover-{:x}-", id_hash("clip-x"));
-        std::fs::write(video.parent().unwrap().join(format!("{prefix}20.png")), b"one")
+        std::fs::write(covers_dir.join(format!("{prefix}20.png")), b"one")
             .expect("write the older cover");
-        std::fs::write(video.parent().unwrap().join(format!("{prefix}21.png")), b"two")
+        std::fs::write(covers_dir.join(format!("{prefix}21.png")), b"two")
             .expect("write the newer cover");
         // A cover of a different clip must never be confused with this one.
         let other = format!("cover-{:x}-30.png", id_hash("clip-y"));
-        std::fs::write(video.parent().unwrap().join(other), b"other").expect("write the other");
+        std::fs::write(covers_dir.join(other), b"other").expect("write the other");
 
         let covers = covers_of(&video, "clip-x");
         assert_eq!(covers.len(), 2, "only the covers of this clip are found");

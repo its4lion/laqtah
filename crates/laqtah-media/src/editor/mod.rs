@@ -46,7 +46,7 @@ pub fn editor_cache_dir() -> Result<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
         .context("HOME is not set")?
-        .join("clip/editor"))
+        .join("laqtah/editor"))
 }
 
 fn independent_streams<'media>(

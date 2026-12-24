@@ -14,8 +14,8 @@ impl Fixture {
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_laqtah"));
         command
-            .env("CLIP_RUNTIME_DIR", self.0.join("runtime"))
-            .env("CLIP_CONFIG_DIR", self.0.join("config"))
+            .env("LAQTAH_RUNTIME_DIR", self.0.join("runtime"))
+            .env("LAQTAH_CONFIG_DIR", self.0.join("config"))
             .env("XDG_CACHE_HOME", self.0.join("cache"))
             .env("XDG_STATE_HOME", self.0.join("state"))
             .env("XDG_VIDEOS_DIR", self.0.join("videos"));

@@ -45,8 +45,7 @@ circular dependencies or a second binary target for test convenience.
   decodes saved files and never the live capture.
 - `laqtah-ui` is a library; `laqtah-cli` owns the single `laqtah` binary. Controller startup uses
   `current_exe controller run`, so do not add a second application binary.
-- Use “Laqtah” in new user-facing text and documentation. Legacy “Clip” labels remain only in
-  historical plan text; migrate them rather than adding more.
+- Use “Laqtah” in user-facing text and documentation.
 - Add user-facing changes to `docs/releases/<version>.md`. Stable builds read their own
   version's page in **What's New**; dev builds read `dev-notes.json` from the feed. Use the
   product's own Stable/Dev channel names; do not copy another product's release terminology into

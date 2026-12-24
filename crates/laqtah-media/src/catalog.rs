@@ -95,7 +95,7 @@ impl Catalog {
     /// Writes the catalog atomically and makes sure the hidden folder exists.
     pub fn save(&self, root: &Path) -> Result<()> {
         let dir = Self::dir(root);
-        std::fs::create_dir_all(dir.join("edits"))
+        std::fs::create_dir_all(dir.join("editor"))
             .with_context(|| format!("failed to create {}", dir.display()))?;
         let _ = std::fs::create_dir_all(dir.join("covers"));
         hide_metadata_dir(&dir);

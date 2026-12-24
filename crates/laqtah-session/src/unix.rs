@@ -859,7 +859,7 @@ impl SessionState {
 
 /// Path of the file that holds the state of the running capture session.
 pub fn state_file_path() -> Result<PathBuf> {
-    Ok(Paths::runtime_dir()?.join("capture.json"))
+    Ok(Paths::runtime_dir()?.join("session.json"))
 }
 
 /// Writes the state of the running capture session.
@@ -979,13 +979,13 @@ mod tests {
             pid: 4242,
             pgid: 4242,
             start_time: 100,
-            socket_path: PathBuf::from("/run/user/1000/clip/gsr.sock"),
+            socket_path: PathBuf::from("/run/user/1000/laqtah/gsr.sock"),
             executable: PathBuf::from("/usr/bin/gpu-screen-recorder"),
         }
     }
 
     const TEST_CMDLINE: &[u8] =
-        b"gpu-screen-recorder\0-w\0DP-2\0-ipc\0/run/user/1000/clip/gsr.sock\0";
+        b"gpu-screen-recorder\0-w\0DP-2\0-ipc\0/run/user/1000/laqtah/gsr.sock\0";
 
     #[test]
     fn process_stat_parsing_handles_spaces_and_parentheses_in_the_command() {
@@ -1004,7 +1004,7 @@ mod tests {
         assert!(session_record_is_live(&record, Some(&live), Some(TEST_CMDLINE), 9000));
 
         // A bare argv[0] still names the same executable.
-        let bare = b"gpu-screen-recorder\0-ipc\0/run/user/1000/clip/gsr.sock\0";
+        let bare = b"gpu-screen-recorder\0-ipc\0/run/user/1000/laqtah/gsr.sock\0";
         assert!(session_record_is_live(&record, Some(&live), Some(bare), 9000));
 
         // The same pid after a restart has a different start time.
@@ -1024,13 +1024,13 @@ mod tests {
         assert!(!session_record_is_live(
             &record,
             Some(&live),
-            Some(b"gpu-screen-recorder\0-ipc\0/run/user/1000/clip/other.sock\0"),
+            Some(b"gpu-screen-recorder\0-ipc\0/run/user/1000/laqtah/other.sock\0"),
             9000
         ));
         assert!(!session_record_is_live(
             &record,
             Some(&live),
-            Some(b"ffmpeg\0-ipc\0/run/user/1000/clip/gsr.sock\0"),
+            Some(b"ffmpeg\0-ipc\0/run/user/1000/laqtah/gsr.sock\0"),
             9000
         ));
     }

@@ -16,7 +16,7 @@ use std::time::Duration;
 mod dev_notes;
 mod notes;
 
-pub use dev_notes::{DevNotes, changes_since, load_dev_notes, parse_dev_notes};
+pub use dev_notes::{DevNotes, changes_since, load_dev_notes, notes_for_build, parse_dev_notes};
 pub use notes::bundled_notes;
 
 /// A check runs at most once per day unless the person asks for one manually.
@@ -204,6 +204,22 @@ fn local_path(source: &str) -> std::path::PathBuf {
 pub fn check(settings: &UpdaterSettings, current_version: &str) -> Result<Option<AvailableUpdate>> {
     let document = load_manifest(&settings.feed_url)?;
     evaluate_document(document, settings, current_version)
+}
+
+/// The configured channel's `notes_url` from the release feed, without requiring an update.
+pub fn channel_notes_url(settings: &UpdaterSettings) -> Result<String> {
+    let document = load_manifest(&settings.feed_url)?;
+    let manifest = match document {
+        ManifestDocument::Single(manifest) if manifest.channel == settings.channel => manifest,
+        ManifestDocument::Channels { releases } => {
+            releases.get(&settings.channel).cloned().ok_or_else(|| {
+                anyhow::anyhow!("The update feed has no {} release", settings.channel.label())
+            })?
+        }
+        _ => bail!("The update feed has no {} release", settings.channel.label()),
+    };
+    validate_manifest(&manifest)?;
+    Ok(manifest.notes_url)
 }
 
 /// Applies the channel, version and skip rules to a parsed feed document.
@@ -511,6 +527,25 @@ mod tests {
         )
         .unwrap();
         assert!(evaluate_document(only_stable, &missing, "0.9.0").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_channel_notes_url_is_readable_without_an_update() {
+        let root = std::env::temp_dir().join(laqtah_storage::storage::new_clip_id());
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("release.json");
+        std::fs::write(
+            &path,
+            r#"{"releases":{"dev":{"version":"0.0.0-dev-2","url":"https://example.com/dev","notes_url":"https://example.com/dev-notes.json"}}}"#,
+        )
+        .unwrap();
+        let mut settings = settings();
+        settings.feed_url = path.to_string_lossy().into_owned();
+        settings.channel = UpdateChannel::Dev;
+        assert_eq!(channel_notes_url(&settings).unwrap(), "https://example.com/dev-notes.json");
+        settings.channel = UpdateChannel::Stable;
+        assert!(channel_notes_url(&settings).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

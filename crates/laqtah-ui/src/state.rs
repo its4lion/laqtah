@@ -548,7 +548,7 @@ pub struct State {
     pub settings_menu: Option<String>,
     /// The window's persisted look: appearance, theme, palette and motion.
     pub appearance: AppearancePreferences,
-    /// Whether appearance changes should be written to `appearance.json` (the real window) or
+    /// Whether appearance changes should be written to `config.toml` (the real window) or
     /// kept in memory (tests and scripted headless renders).
     pub(crate) persist_appearance: bool,
     pub recording_menu_open: bool,
@@ -594,9 +594,6 @@ pub struct State {
     /// The notify-only updater state, read from the controller when Settings → Environment opens.
     pub update_status: Option<UpdateStatus>,
     pub update_checking: bool,
-    /// The feed URL draft. It is saved explicitly so a half-typed URL never replaces a working one.
-    pub update_feed: rune::TextEdit,
-    pub update_feed_dirty: bool,
     /// Whether the bundled What's New notes are expanded.
     pub update_notes_open: bool,
     pub library: Option<LibraryInfo>,
@@ -728,8 +725,6 @@ impl Default for State {
             desktop: None,
             update_status: None,
             update_checking: false,
-            update_feed: rune::TextEdit::new(""),
-            update_feed_dirty: false,
             update_notes_open: false,
             library: None,
             clips: Vec::new(),
@@ -1136,7 +1131,7 @@ impl State {
         self.save_setting(Action::SetAutostart(enabled));
     }
 
-    /// Asks the controller to check the configured release feed. The controller refuses while a
+    /// Asks the controller to check the built-in release feed. The controller refuses while a
     /// recording, save or export is running.
     pub fn check_for_updates(&mut self) {
         if self.connection != Connection::Ready
@@ -1144,9 +1139,6 @@ impl State {
             || self.running()
             || self.exporting
         {
-            return;
-        }
-        if self.update_status.as_ref().is_some_and(|status| !status.configured()) {
             return;
         }
         self.update_checking = true;
@@ -1167,30 +1159,7 @@ impl State {
         }
     }
 
-    /// Marks the feed field as edited; controller replies no longer overwrite it.
-    pub fn mark_update_feed_dirty(&mut self) {
-        self.update_feed_dirty = true;
-    }
-
-    /// Saves the feed draft with the current channel and automatic-check choice.
-    pub fn save_update_feed(&mut self) {
-        if self.connection != Connection::Ready || self.settings_saving {
-            return;
-        }
-        let Some(status) = &self.update_status else {
-            return;
-        };
-        let feed_url = self.update_feed.text.trim().to_owned();
-        if feed_url == status.feed_url {
-            self.update_feed_dirty = false;
-            return;
-        }
-        let enabled = status.enabled;
-        let channel = status.channel;
-        self.save_setting(Action::SetUpdateSettings { feed_url, enabled, channel });
-    }
-
-    /// Switches release channel without saving a half-typed feed URL.
+    /// Switches release channel.
     pub fn set_update_channel(&mut self, channel: laqtah_contract::UpdateChannel) {
         if self.connection != Connection::Ready || self.settings_saving {
             return;
@@ -1201,12 +1170,11 @@ impl State {
         if status.channel == channel {
             return;
         }
-        let feed_url = status.feed_url.clone();
         let enabled = status.enabled;
-        self.save_setting(Action::SetUpdateSettings { feed_url, enabled, channel });
+        self.save_setting(Action::SetUpdateSettings { enabled, channel });
     }
 
-    /// Turns automatic update checks on or off without saving a half-typed feed URL.
+    /// Turns automatic update checks on or off.
     pub fn set_update_enabled(&mut self, enabled: bool) {
         if self.connection != Connection::Ready || self.settings_saving {
             return;
@@ -1217,9 +1185,8 @@ impl State {
         if status.enabled == enabled {
             return;
         }
-        let feed_url = status.feed_url.clone();
         let channel = status.channel;
-        self.save_setting(Action::SetUpdateSettings { feed_url, enabled, channel });
+        self.save_setting(Action::SetUpdateSettings { enabled, channel });
     }
 
     /// Shows or hides the notes bundled with this build.
@@ -2851,22 +2818,14 @@ impl State {
                 true
             }
             Update::UpdateStatus(status) => {
-                if !self.update_feed_dirty {
-                    self.update_feed = rune::TextEdit::new(&status.feed_url);
-                }
                 self.update_status = Some(status);
                 true
             }
             Update::UpdateSettingsSaved(status) => {
-                self.update_feed = rune::TextEdit::new(&status.feed_url);
-                self.update_feed_dirty = false;
                 self.update_status = Some(status);
                 true
             }
             Update::UpdateChecked(Ok(status)) => {
-                if !self.update_feed_dirty {
-                    self.update_feed = rune::TextEdit::new(&status.feed_url);
-                }
                 self.update_status = Some(status);
                 self.update_checking = false;
                 true
@@ -3242,7 +3201,7 @@ pub enum Update {
     },
     Desktop(DesktopStatus),
     UpdateStatus(UpdateStatus),
-    /// A saved feed/channel/automatic-check change; it also replaces the feed draft.
+    /// A saved channel/automatic-check change.
     UpdateSettingsSaved(UpdateStatus),
     /// The result of a manual feed check. The error stays inside the Settings row.
     UpdateChecked(Result<UpdateStatus, String>),

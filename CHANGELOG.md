@@ -6,6 +6,19 @@ release.
 
 ## [Unreleased]
 
+### Configuration
+
+- User preferences now live in one TOML file, `config.toml`, in the application config
+  directory: capture defaults, library folder, save keys, appearance, update channel and
+  automatic-check choice, and onboarding completion. The old separate JSON settings files were
+  removed.
+- The updater feed and update rules are built into Laqtah; Settings → Environment only chooses
+  the Stable or Dev channel and whether automatic checks are enabled. Update check timing and
+  skipped versions are internal runtime state.
+- The default library folder is `~/Videos/Laqtah` with library data in `.laqtah/`; editor edits
+  live in `.laqtah/editor/`. Laqtah configuration, state and runtime paths now use `laqtah`
+  instead of the earlier `clip` name.
+
 ### Playback
 
 - Clip names are now read-only in the viewer and come from the video filename. The in-app rename
@@ -74,11 +87,9 @@ release.
 ### Library
 
 - Clip metadata, favorites and trim edits now live in one hidden `.laqtah/` folder inside the
-  library root (`.laqtah/catalog.json`, `.laqtah/edits/`, `.laqtah/covers/`). Recordings stay
+  library root (`.laqtah/catalog.json`, `.laqtah/editor/`, `.laqtah/covers/`). Recordings stay
   ordinary video files with no visible `.json` sidecars. New recordings are filed as
   `Laqtah YYYY-MM-DD HH-MM.<ext>` with a numbered suffix on same-minute collisions.
-- Existing `.clip.json`/`.title.json` sidecars and favorites are imported into the catalog on the
-  first scan, then the legacy sidecars are removed.
 - Renaming a game folder or video file in the file manager now relinks automatically on the next
   library refresh: OS file identity handles same-drive renames, and a sampled BLAKE3 fingerprint
   handles moves to another drive. Relinked clips keep their clip id, trim, favorite and recorded
@@ -148,8 +159,8 @@ editor and a native Rune interface.
 ### Updates and packaging
 
 - Notify-only release checks, at most once a day and only while the recorder is idle.
-- **Stable** and **Dev** update channels, a configurable HTTPS feed, and the ability to skip one
-  version.
+- **Stable** and **Dev** update channels, a built-in public GitHub feed, and the ability to skip
+  one version.
 - A bundled **What's New** panel generated from this changelog.
 - A reproducible Linux release tarball with per-file checksums, plus Debian, RPM, AUR and Nix
   packaging inputs.

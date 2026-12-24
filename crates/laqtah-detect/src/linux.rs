@@ -14,18 +14,18 @@ use std::sync::{Arc, Mutex};
 use zbus::{Proxy, connection};
 
 /// The name this process serves; the KWin script calls into it.
-const BUS: &str = "io.clip";
+const BUS: &str = "io.laqtah";
 /// The service's object path.
-const OBJECT: &str = "/io/clip/detect";
+const OBJECT: &str = "/io/laqtah/detect";
 /// The plugin name of the script inside the compositor.
-const SCRIPT_NAME: &str = "clip-detect";
+const SCRIPT_NAME: &str = "laqtah-detect";
 
 /// The script KWin runs. It reports on every activation and once when it is loaded. The
 /// `activeClient` fallback keeps it working on older compositors.
 const SCRIPT: &str = r#"// WL Laqtah: reports the active window to the Laqtah recorder.
 function report(window) {
     if (window) {
-        callDBus("io.clip", "/io/clip/detect", "io.clip.Detect", "Game",
+        callDBus("io.laqtah", "/io/laqtah/detect", "io.laqtah.Detect", "Game",
                  String(window.resourceClass || ""), String(window.caption || ""));
     }
 }
@@ -71,14 +71,8 @@ const EXCLUDED: &[&str] = &[
 /// Window classes excluded by exact match, so substrings inside game names stay safe.
 const EXCLUDED_EXACT: &[&str] = &[
     // This application's own windows: pressing our titlebar must never rename a session.
-    "clip",
-    "clip_core",
-    // Short standalone application names whose substrings would overreach.
-    "zen",
-    "obs",
-    "steam",
-    "vlc",
-    "mpv",
+    "laqtah", // Short standalone application names whose substrings would overreach.
+    "zen", "obs", "steam", "vlc", "mpv",
 ];
 
 /// Turns the active window's class and title into a game name, or `None` when the window
@@ -111,7 +105,7 @@ struct Service {
     game: Arc<Mutex<Option<String>>>,
 }
 
-#[zbus::interface(name = "io.clip.Detect")]
+#[zbus::interface(name = "io.laqtah.Detect")]
 impl Service {
     async fn game(&self, class: String, caption: String) {
         let name = classify(&class, &caption);
@@ -311,8 +305,8 @@ mod tests {
 
     #[test]
     fn our_own_windows_are_ignored() {
-        assert_eq!(classify("clip", "Hollow Knight — Editor"), None);
-        assert!(EXCLUDED_EXACT.contains(&"clip".to_owned().as_str()));
+        assert_eq!(classify("laqtah", "Hollow Knight — Editor"), None);
+        assert!(EXCLUDED_EXACT.contains(&"laqtah".to_owned().as_str()));
     }
 
     #[test]

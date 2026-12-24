@@ -542,15 +542,11 @@ fn sample_settings() -> State {
             .into(),
         channel: laqtah_contract::UpdateChannel::Stable,
         enabled: true,
-        feed_url: "https://raw.githubusercontent.com/its4lion/laqtah/dev-notes/release.json".into(),
         last_check_unix: Some(state::unix_now().saturating_sub(3_600)),
         skipped_version: None,
         available: None,
         error: None,
     });
-    state.update_feed = rune::TextEdit::new(
-        "https://raw.githubusercontent.com/its4lion/laqtah/dev-notes/release.json",
-    );
     state
 }
 
@@ -609,8 +605,9 @@ fn sample_saved() -> State {
 fn sample_offline() -> State {
     let mut state = State::default();
     state.connection = Connection::Offline;
-    state.connection_error =
-        Some("could not reach the Laqtah controller at /run/user/1000/clip/controller.sock".into());
+    state.connection_error = Some(
+        "could not reach the Laqtah controller at /run/user/1000/laqtah/controller.sock".into(),
+    );
     state
 }
 
@@ -693,7 +690,6 @@ fn sample_clips() -> Vec<ClipSummary> {
 
 fn desktop() -> laqtah_contract::DesktopStatus {
     laqtah_contract::DesktopStatus {
-        shortcut: Some("Super+F10".into()),
         shortcut_disabled: false,
         shortcut_error: None,
         shortcut_pending: false,
@@ -848,13 +844,12 @@ mod tests {
         (state, actions)
     }
 
-    fn update_status(feed_url: &str) -> laqtah_contract::UpdateStatus {
+    fn update_status() -> laqtah_contract::UpdateStatus {
         laqtah_contract::UpdateStatus {
             version: env!("CARGO_PKG_VERSION").into(),
             release_notes: "### Recording\n\n- Added **replay** buffering.".into(),
             channel: laqtah_contract::UpdateChannel::Stable,
             enabled: true,
-            feed_url: feed_url.into(),
             last_check_unix: Some(1_700_000_000),
             skipped_version: None,
             available: Some(laqtah_contract::UpdateInfo {
@@ -1850,13 +1845,11 @@ mod tests {
         let (mut state, actions) = connected(CaptureStatus::Stopped);
         state.view = state::View::Settings;
         state.settings_section = state::SettingsSection::Environment;
-        state.update_status = Some(update_status("https://example.com/laqtah/release.json"));
-        state.update_feed = rune::TextEdit::new("https://example.com/laqtah/release.json");
+        state.update_status = Some(update_status());
         let mut rt = Runtime::new(state, view::view, (1180.0, 1000.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
         assert!(rt.find("settings-update-channel").is_some());
-        assert!(rt.find("settings-update-feed").is_some());
         assert!(rt.find("settings-update-automatic").is_some());
         assert!(rt.find("settings-update-open").is_some());
         assert!(rt.find("settings-update-full-notes").is_some());
@@ -1869,43 +1862,23 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_page_saves_the_feed_channel_and_automatic_checks() {
+    fn the_environment_page_saves_automatic_update_checks() {
         let (mut state, actions) = connected(CaptureStatus::Stopped);
         state.view = state::View::Settings;
         state.settings_section = state::SettingsSection::Environment;
-        state.update_status = Some(laqtah_contract::UpdateStatus {
-            enabled: true,
-            ..update_status("https://old.example/laqtah.json")
-        });
-        state.update_feed = rune::TextEdit::new("https://old.example/laqtah.json");
+        state.update_status =
+            Some(laqtah_contract::UpdateStatus { enabled: true, ..update_status() });
         let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
-        rt.state.update_feed = rune::TextEdit::new("https://new.example/laqtah.json");
-        rt.state.mark_update_feed_dirty();
-        click(&mut rt, "settings-update-feed-save");
+        click(&mut rt, "settings-update-automatic");
         assert_eq!(
             actions.try_recv(),
             Ok(Action::SetUpdateSettings {
-                feed_url: "https://new.example/laqtah.json".into(),
-                enabled: true,
+                enabled: false,
                 channel: laqtah_contract::UpdateChannel::Stable,
             })
         );
-
-        // A controller reply must not overwrite a draft that is still being edited.
-        rt.state.settings_saving = false;
-        rt.state.apply(state::Update::UpdateChecked(Ok(update_status(
-            "https://old.example/laqtah.json",
-        ))));
-        assert_eq!(rt.state.update_feed.text, "https://new.example/laqtah.json");
-
-        // A successful save replaces the draft and clears the dirty flag.
-        rt.state.apply(state::Update::UpdateSettingsSaved(update_status(
-            "https://new.example/laqtah.json",
-        )));
-        assert_eq!(rt.state.update_feed.text, "https://new.example/laqtah.json");
-        assert!(!rt.state.update_feed_dirty);
     }
 
     #[test]
@@ -1913,8 +1886,7 @@ mod tests {
         let (mut state, actions) = connected(CaptureStatus::Stopped);
         state.view = state::View::Settings;
         state.settings_section = state::SettingsSection::Environment;
-        state.update_status = Some(update_status("https://example.com/laqtah/release.json"));
-        state.update_feed = rune::TextEdit::new("https://example.com/laqtah/release.json");
+        state.update_status = Some(update_status());
         let mut rt = Runtime::new(state, view::view, (1180.0, 1200.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
@@ -1922,7 +1894,6 @@ mod tests {
         assert_eq!(
             actions.try_recv(),
             Ok(Action::SetUpdateSettings {
-                feed_url: "https://example.com/laqtah/release.json".into(),
                 enabled: true,
                 channel: laqtah_contract::UpdateChannel::Dev,
             })
@@ -1940,12 +1911,11 @@ mod tests {
         let (mut state, _actions) = connected(CaptureStatus::Stopped);
         state.view = state::View::Settings;
         state.settings_section = state::SettingsSection::Environment;
-        let mut status = update_status("https://example.com/laqtah/release.json");
+        let mut status = update_status();
         if let Some(update) = status.available.as_mut() {
             update.notes_url = "https://example.com/laqtah/dev-notes.json".into();
         }
         state.update_status = Some(status);
-        state.update_feed = rune::TextEdit::new("https://example.com/laqtah/release.json");
         let mut rt = Runtime::new(state, view::view, (1180.0, 1000.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
@@ -1978,7 +1948,7 @@ mod tests {
         let (mut state, _actions) = connected(CaptureStatus::Stopped);
         state.view = state::View::Settings;
         state.settings_section = state::SettingsSection::Environment;
-        let mut status = update_status("https://example.com/laqtah/release.json");
+        let mut status = update_status();
         if let Some(update) = status.available.as_mut() {
             update.changes = vec![laqtah_contract::UpdateChange {
                 title: "Fix the save race".into(),
@@ -1986,7 +1956,6 @@ mod tests {
             }];
         }
         state.update_status = Some(status);
-        state.update_feed = rune::TextEdit::new("https://example.com/laqtah/release.json");
         let mut rt = Runtime::new(state, view::view, (1180.0, 1200.0), Env::new(true, 2.0));
         rt.frame(0.0);
         assert!(rt.find("settings-update-change-0").is_some());

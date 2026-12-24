@@ -235,7 +235,7 @@ impl SessionState {
 
 /// Path of the file that holds the state of the running capture session.
 pub fn state_file_path() -> Result<PathBuf> {
-    Ok(Paths::runtime_dir()?.join("capture.json"))
+    Ok(Paths::runtime_dir()?.join("session.json"))
 }
 
 pub fn write_state(state: &SessionState) -> Result<()> {

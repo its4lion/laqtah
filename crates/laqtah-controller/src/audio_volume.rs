@@ -36,7 +36,7 @@ pub struct AppliedVolumes {
 impl AppliedVolumes {
     /// Applies every stored level for the selected sources before the engine starts.
     ///
-    /// A source at 100% is left untouched, so old settings and a full slider never change the
+    /// A source at 100% is left untouched, so a default level and a full slider never change the
     /// user's audio at all.
     pub fn apply(settings: &CaptureSettings) -> Self {
         let mut applied = Self { mix: settings.has_compatibility_mix(), ..Self::default() };

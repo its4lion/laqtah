@@ -61,7 +61,7 @@ fn verify_capture_layout(distinct: &[AudioSource], mixed: bool) {
     let sources: Vec<String> = distinct.iter().map(|s| s.id.clone()).collect();
     let count = sources.len();
 
-    let target = match std::env::var("CLIP_CAPTURE_TARGET") {
+    let target = match std::env::var("LAQTAH_CAPTURE_TARGET") {
         Ok(target) => target,
         Err(_) => match laqtah_capabilities::capture_targets() {
             Ok(targets) => match targets.into_iter().find(|t| t.kind == CaptureTargetKind::Monitor)
@@ -88,10 +88,10 @@ fn verify_capture_layout(distinct: &[AudioSource], mixed: bool) {
         .args(["controller", "run"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .env("CLIP_RUNTIME_DIR", &runtime)
-        .env("CLIP_CONFIG_DIR", root.join("config"))
-        .env("CLIP_LIBRARY", &library)
-        .env("CLIP_TEST_MODE", "1")
+        .env("LAQTAH_RUNTIME_DIR", &runtime)
+        .env("LAQTAH_CONFIG_DIR", root.join("config"))
+        .env("LAQTAH_LIBRARY", &library)
+        .env("LAQTAH_TEST_MODE", "1")
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CACHE_HOME", root.join("cache"))
         .spawn()

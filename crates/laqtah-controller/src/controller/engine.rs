@@ -271,10 +271,11 @@ fn run_loop(
                             next.ensure_root()?;
                             let used = next.disk_usage();
                             let free = laqtah_media::library::free_bytes(next.root());
-                            storage::write_json(
-                                &storage::config_dir()?.join("library.json"),
-                                &path.to_string_lossy().to_string(),
-                            )?;
+                            let root_text = path.to_string_lossy().into_owned();
+                            laqtah_storage::config_file::update(|config| {
+                                config.library.root = root_text.clone();
+                                Ok(())
+                            })?;
                             library = next;
                             Ok(Reply::Library {
                                 root: path.to_string_lossy().into(),
@@ -322,10 +323,9 @@ fn run_loop(
                             volumes = Some(applied);
                             microphone_positions = start_microphones;
                             started = Some(std::time::Instant::now());
-                            if let Err(error) = storage::write_json(
-                                &storage::config_dir()?.join("capture.json"),
-                                &settings,
-                            ) {
+                            if let Err(error) = laqtah_storage::state::update(|runtime| {
+                                runtime.capture = Some(settings.clone());
+                            }) {
                                 if let Some(mut recorder) = engine.take() {
                                     let _ = recorder.stop();
                                 }

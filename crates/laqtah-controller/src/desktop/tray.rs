@@ -38,14 +38,7 @@ pub fn tray(
                             Reply::Status { state } => Some(state),
                             _ => None,
                         };
-                        let settings = StoredSettings::load()
-                            .or_else(|| {
-                                state
-                                    .as_ref()
-                                    .and_then(|state| state.settings.as_ref())
-                                    .map(StoredSettings::from_capture)
-                            })
-                            .unwrap_or_default();
+                        let settings = StoredSettings::load().unwrap_or_default();
                         let busy = controller.recorder_busy();
                         // Discovery stays off the native menu callback and does not run every second.
                         let capabilities = if polls.is_multiple_of(15) {
@@ -473,9 +466,11 @@ mod tests {
     }
 
     fn session_tray(status: CaptureStatus) -> Tray {
-        let mut settings = StoredSettings::default();
-        settings.target_id = "DP-2".into();
-        settings.mode = laqtah_contract::CaptureMode::Session;
+        let settings = StoredSettings {
+            target_id: "DP-2".into(),
+            mode: laqtah_contract::CaptureMode::Session,
+            ..StoredSettings::default()
+        };
         Tray {
             controller: Weak::new(),
             state: Some(CaptureState {

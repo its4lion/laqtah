@@ -12,7 +12,7 @@ esac
 bindir="$prefix/bin"
 datadir="$prefix/share"
 
-binary="${LAQTAH_BINARY:-${CLIP_BINARY:-}}"
+binary="${LAQTAH_BINARY:-}"
 # A release tarball carries its binary next to this script; a source checkout builds instead.
 if [ -z "$binary" ] && [ -x "$here/laqtah" ]; then
   binary="$here/laqtah"

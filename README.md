@@ -5,19 +5,18 @@ replay buffer, and saves the recent past on demand. Capture uses
 [`gpu-screen-recorder`](https://github.com/dec05eba/gpu-screen-recorder) (GSR); `ffmpeg` and
 `ffprobe` handle probing, editing, playback and export.
 
-The project is migrating from the earlier Clip/GPUI implementation to Laqtah with a native
-Rune interface. Rune is pinned to a git revision; because Cargo ignores a dependency's own
-`[patch.crates-io]`, the workspace root patches the same crates (winit, sctk-adwaita,
-parley_engine, wgpu-hal and naga) from Rune's repository at that revision. The capture,
-controller, library and media crates are the working pipeline from
-the earlier Linux implementation; the Rune UI is now wired to the controller through the typed
-client.
+Laqtah has a native Rune interface. Rune is pinned to a git revision; because Cargo ignores a
+dependency's own `[patch.crates-io]`, the workspace root patches the same crates (winit,
+sctk-adwaita, parley_engine, wgpu-hal and naga) from Rune's repository at that revision. The
+capture, controller, library and media crates are independent of the interface and are wired
+to it through the typed client.
 
 ## Status
 
-- User-facing desktop text, tray labels and notifications now say Laqtah. New libraries live in
-  `~/Videos/Laqtah`; an existing `~/Videos/Clip` library is still used until the new folder
-  exists.
+- Laqtah libraries live in `~/Videos/Laqtah`. User settings live in one unified TOML file at
+  `~/.config/laqtah/config.toml`; library metadata and editor state stay inside
+  `.laqtah/` in the library folder, and internal runtime state lives under
+  `~/.local/state/laqtah/`.
 - The Rune UI opens directly to Library. Hover over a sidebar icon to see its page name.
   Settings shows the active capture, library and desktop status.
 - Laqtah uses the system's window frame and resize grips. The top bar groups the **Recording** menu
@@ -68,7 +67,7 @@ laqtah/
 ├── packaging/               Linux tarball, deb/rpm, AUR/Nix inputs and the Windows installer
 ├── docs/                    release notes and references
 ├── flake.nix                Nix package entry point
-└── CHANGELOG.md             historical changelog
+└── CHANGELOG.md             archived earlier changelog
 ```
 
 Dependencies point downward; no lower crate imports the controller, CLI or UI.
@@ -95,6 +94,17 @@ The controller is a separate long-running process. Saved recordings are ordinary
 hidden `.laqtah/` folder in the library root keeps their metadata and edits, and renamed files or
 folders are relinked automatically. Edits never modify the original. The interface never talks to
 the capture engine directly.
+
+## Configuration
+
+User preferences live in one TOML file: `~/.config/laqtah/config.toml` on Linux and
+`%APPDATA%\Laqtah\config.toml` on Windows. It holds capture defaults under `[capture]`, the
+library folder under `[library]`, save keys under `[shortcuts]`, appearance choices under
+`[appearance]`, updater preferences under `[updater]`, and first-run completion under
+`[onboarding]`. The update feed and update rules are built into the application; only the
+channel choice and whether automatic checks are enabled are user preferences. Runtime state,
+including update check timing and the last active capture settings, is app-managed under the
+state directory rather than in the config file.
 
 ## Build and run
 

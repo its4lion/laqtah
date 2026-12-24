@@ -1,16 +1,8 @@
-//! The interface's appearance preferences: light/dark mode, theme, palette and motion.
-//!
-//! These are window preferences, not capture settings. They live beside `settings.json` in the
-//! configuration directory so the window can open with the user's last look without asking the
-//! controller. A missing or damaged file is not an error; the defaults are a system-matching
-//! OpenCode window with the system motion preference.
+//! Interface appearance preferences stored under `[appearance]` in `config.toml`.
 
-use crate::storage;
+use crate::config_file;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-
-/// The file the window's appearance preferences are stored in.
-const FILE: &str = "appearance.json";
 
 /// Follow the operating system, or force one native appearance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,8 +98,7 @@ impl MotionChoice {
     }
 }
 
-/// The window's persisted appearance. Every field defaults independently, so old files that
-/// only know one of the choices still load.
+/// The window's persisted appearance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearancePreferences {
@@ -120,24 +111,31 @@ pub struct AppearancePreferences {
 impl AppearancePreferences {
     /// Reads the window's preferences. A missing or damaged file yields the defaults.
     pub fn load() -> Self {
-        storage::config_dir().map_or_else(|_| Self::default(), |root| Self::load_from(&root))
+        config_file::load().map_or_else(|_| Self::default(), |config| config.appearance)
     }
 
     /// Writes the preferences atomically. A failure is not fatal for the current window.
     pub fn save(&self) {
-        if let Err(error) = storage::config_dir().and_then(|root| self.save_to(&root)) {
+        if let Err(error) = config_file::update(|config| {
+            config.appearance = *self;
+            Ok(())
+        }) {
             eprintln!("The appearance preferences were not saved: {error:#}");
         }
     }
 
     /// Reads from an explicit configuration directory, for tests and callers that own the root.
     pub fn load_from(root: &Path) -> Self {
-        storage::read_json::<Self>(&root.join(FILE)).unwrap_or_default()
+        config_file::load_from(root).map_or_else(|_| Self::default(), |config| config.appearance)
     }
 
     /// Writes to an explicit configuration directory, creating it when needed.
     pub fn save_to(&self, root: &Path) -> anyhow::Result<()> {
-        storage::write_json(&root.join(FILE), self)
+        config_file::update_in(root, |config| {
+            config.appearance = *self;
+            Ok(())
+        })?;
+        Ok(())
     }
 }
 
@@ -159,8 +157,8 @@ mod tests {
     }
 
     #[test]
-    fn appearance_preferences_survive_a_round_trip() {
-        let root = std::env::temp_dir().join(storage::new_clip_id());
+    fn appearance_preferences_survive_a_round_trip_in_config_toml() {
+        let root = std::env::temp_dir().join(crate::storage::new_clip_id());
         let preferences = AppearancePreferences {
             appearance: AppearanceMode::Dark,
             theme: ThemeChoice::Palette,
@@ -173,18 +171,19 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_partial_files_keep_sensible_defaults() {
-        let root = std::env::temp_dir().join(storage::new_clip_id());
+    fn missing_or_partial_config_keeps_sensible_defaults() {
+        let root = std::env::temp_dir().join(crate::storage::new_clip_id());
         assert_eq!(AppearancePreferences::load_from(&root), AppearancePreferences::default());
 
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join(FILE), br#"{"theme":"neutral"}"#).unwrap();
+        std::fs::write(root.join(config_file::FILE), "[appearance]\ntheme = \"neutral\"\n")
+            .unwrap();
         let loaded = AppearancePreferences::load_from(&root);
         assert_eq!(loaded.theme, ThemeChoice::Neutral);
         assert_eq!(loaded.appearance, AppearanceMode::System);
         assert_eq!(loaded.motion, MotionChoice::System);
 
-        std::fs::write(root.join(FILE), b"not json").unwrap();
+        std::fs::write(root.join(config_file::FILE), "not toml = [").unwrap();
         assert_eq!(AppearancePreferences::load_from(&root), AppearancePreferences::default());
         std::fs::remove_dir_all(root).unwrap();
     }

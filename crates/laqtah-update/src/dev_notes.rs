@@ -105,6 +105,30 @@ pub fn changes_since(notes: &DevNotes, running: &str, offered: &str) -> Vec<Upda
     changes
 }
 
+/// Formats the changes introduced by one build for the running What's New panel.
+pub fn notes_for_build(notes: &DevNotes, version: &str) -> String {
+    let wanted = normalize_version(version).ok();
+    let Some(build) = notes.builds.iter().find(|build| {
+        wanted
+            .as_ref()
+            .is_some_and(|wanted| normalize_version(&build.version).ok().as_ref() == Some(wanted))
+    }) else {
+        return String::new();
+    };
+    let mut lines = Vec::new();
+    for item in &build.items {
+        let title = clean_title(&item.title);
+        if title.is_empty() {
+            continue;
+        }
+        lines.push(format!("- {title}"));
+        if lines.len() >= MAX_CHANGES {
+            break;
+        }
+    }
+    if lines.is_empty() { String::new() } else { format!("### Changes\n\n{}", lines.join("\n")) }
+}
+
 fn clean_title(raw: &str) -> String {
     raw.chars()
         .filter(|character| !character.is_control())
@@ -156,6 +180,17 @@ mod tests {
         let changes = changes_since(&notes, "0.1.0", "0.3.0-dev.3");
         let titles: Vec<&str> = changes.iter().map(|change| change.title.as_str()).collect();
         assert_eq!(titles, ["Third change", "Second change", "First change"]);
+    }
+
+    #[test]
+    fn the_running_build_formats_its_own_changes() {
+        let notes = parse_dev_notes(SAMPLE).unwrap();
+        assert_eq!(notes_for_build(&notes, "0.3.0-dev.3"), "### Changes\n\n- Third change");
+        assert_eq!(
+            notes_for_build(&notes, "v0.3.0-dev.2"),
+            "### Changes\n\n- Second change\n- Third change"
+        );
+        assert!(notes_for_build(&notes, "0.3.0-dev.4").is_empty());
     }
 
     #[test]

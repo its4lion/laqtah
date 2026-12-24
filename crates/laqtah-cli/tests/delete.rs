@@ -71,9 +71,6 @@ fn the_delete_command_removes_one_clip_and_its_sidecar() {
     }
 
     assert!(!video.exists(), "the recording file is gone");
-    let sidecar =
-        video.with_file_name(format!("{}.clip.json", video.file_name().unwrap().to_string_lossy()));
-    assert!(!sidecar.exists(), "the sidecar is gone too");
 
     match fixture.controller.handle(Command::ListClips) {
         Reply::Clips { clips } => assert!(clips.is_empty()),

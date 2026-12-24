@@ -366,7 +366,6 @@ pub fn shortcut(
                 if was_active
                     && let Ok(mut s) = status.lock() {
                         s.shortcut_error = Some(message.clone());
-                        s.shortcut = None;
                     }
                 let _ = tx.send(Err(message));
             }

@@ -52,9 +52,9 @@ pub(crate) fn samples(tone: Tone, sample_rate: u32) -> Vec<f32> {
     }
 }
 
-/// Plays one tone in the background. Tests and `CLIP_TEST_MODE` are always silent.
+/// Plays one tone in the background. Tests and `LAQTAH_TEST_MODE` are always silent.
 pub(crate) fn play(tone: Tone) {
-    if cfg!(test) || std::env::var_os("CLIP_TEST_MODE").is_some() {
+    if cfg!(test) || std::env::var_os("LAQTAH_TEST_MODE").is_some() {
         return;
     }
     let _ = std::thread::Builder::new().name("save-sound".into()).spawn(move || {

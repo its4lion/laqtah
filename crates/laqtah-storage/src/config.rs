@@ -175,7 +175,7 @@ pub struct Paths;
 impl Paths {
     /// Private runtime directory, used for the IPC socket and the live capture state.
     pub fn runtime_dir() -> Result<PathBuf> {
-        if let Some(path) = std::env::var_os("CLIP_RUNTIME_DIR") {
+        if let Some(path) = std::env::var_os("LAQTAH_RUNTIME_DIR") {
             return Ok(PathBuf::from(path));
         }
         #[cfg(windows)]
@@ -191,7 +191,7 @@ impl Paths {
             let base = std::env::var_os("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)
                 .context("XDG_RUNTIME_DIR is not set")?;
-            Ok(base.join("clip"))
+            Ok(base.join("laqtah"))
         }
     }
 
@@ -213,7 +213,7 @@ impl Paths {
                     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
                 })
                 .context("neither XDG_STATE_HOME nor HOME is set")?;
-            Ok(base.join("clip"))
+            Ok(base.join("laqtah"))
         }
     }
 
@@ -231,7 +231,7 @@ impl Paths {
             std::env::var_os("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir)
-                .join("clip")
+                .join("laqtah")
                 .join("gsr.sock")
         }
     }

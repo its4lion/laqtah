@@ -6,12 +6,10 @@
 mod desktop;
 use laqtah_client::client::ControllerClient;
 use laqtah_contract::{
-    CaptureSettings, CaptureStatus, ClipMetadata, Command, EditModel, RecordingChange, Reply,
-    SaveRequest,
+    CaptureStatus, ClipMetadata, Command, EditModel, RecordingChange, Reply, SaveRequest,
 };
 use laqtah_media::library::{Library, new_clip_id};
 use laqtah_storage::config::Paths;
-use laqtah_storage::settings::StoredSettings;
 use laqtah_storage::storage;
 use std::{
     fs::{File, OpenOptions},
@@ -76,20 +74,23 @@ impl Fixture {
             .unwrap()
             .path
             .into();
-        let capture =
-            CaptureSettings { target_id: "fixture-monitor".into(), ..CaptureSettings::default() };
-        let settings = StoredSettings::from_capture(&capture);
-        storage::write_json(&root.join("config/settings.json"), &settings).unwrap();
-        storage::write_json(&root.join("config/resume.json"), &false).unwrap();
+        let mut config = laqtah_storage::config_file::FileConfig::default();
+        config.capture.target_id = "fixture-monitor".into();
+        laqtah_storage::config_file::save_to(&config, &root.join("config")).unwrap();
+        storage::write_json(
+            &root.join("state/laqtah/state.json"),
+            &laqtah_storage::state::RuntimeState { resume: false, ..Default::default() },
+        )
+        .unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let mut command = Process::new(env!("CARGO_BIN_EXE_laqtah"));
         command
             .args(["controller", "run"])
-            .env("CLIP_RUNTIME_DIR", &runtime)
-            .env("CLIP_CONFIG_DIR", root.join("config"))
-            .env("CLIP_LIBRARY", library.root())
-            .env("CLIP_FIXTURE", &root)
-            .env("CLIP_TEST_MODE", "1")
+            .env("LAQTAH_RUNTIME_DIR", &runtime)
+            .env("LAQTAH_CONFIG_DIR", root.join("config"))
+            .env("LAQTAH_LIBRARY", library.root())
+            .env("LAQTAH_FIXTURE", &root)
+            .env("LAQTAH_TEST_MODE", "1")
             .env("XDG_STATE_HOME", root.join("state"))
             .env("XDG_CACHE_HOME", root.join("cache"))
             .env("PATH", path)
@@ -103,7 +104,7 @@ impl Fixture {
                     .unwrap(),
             );
         if let Some(address) = bus {
-            command.env_remove("CLIP_TEST_MODE").env("DBUS_SESSION_BUS_ADDRESS", address);
+            command.env_remove("LAQTAH_TEST_MODE").env("DBUS_SESSION_BUS_ADDRESS", address);
         }
         let controller = command.spawn().unwrap();
         let socket = runtime.join("controller.sock");
@@ -228,7 +229,7 @@ fn settings_persist_and_apply_to_the_next_capture_while_protecting_the_active_bu
         Reply::Library { root: selected, .. } if selected == root
     ));
     assert_eq!(
-        storage::read_json::<String>(&fixture.root.join("config/library.json")).unwrap(),
+        laqtah_storage::config_file::load_from(&fixture.root.join("config")).unwrap().library.root,
         root
     );
     assert!(fixture.original.exists());
@@ -377,8 +378,9 @@ fn native_tray_and_notifications_use_one_recorder_and_quit_all_owned_workers() {
     desktop.click("Record detected games automatically");
     wait_until(
         || {
-            storage::read_json::<StoredSettings>(&fixture.root.join("config/settings.json"))
+            laqtah_storage::config_file::load_from(&fixture.root.join("config"))
                 .unwrap()
+                .capture
                 .auto_record
         },
         "tray preference persistence",
@@ -392,8 +394,9 @@ fn native_tray_and_notifications_use_one_recorder_and_quit_all_owned_workers() {
     desktop.click("Record detected games automatically");
     wait_until(
         || {
-            !storage::read_json::<StoredSettings>(&fixture.root.join("config/settings.json"))
+            !laqtah_storage::config_file::load_from(&fixture.root.join("config"))
                 .unwrap()
+                .capture
                 .auto_record
         },
         "tray preference disable",
@@ -435,7 +438,7 @@ if '--list-capture-options' in args:
     print('fixture-monitor|1280x720'); sys.exit(0)
 if '--list-audio-devices' in args or '--list-application-audio' in args:
     sys.exit(0)
-root = pathlib.Path(os.environ['CLIP_FIXTURE'])
+root = pathlib.Path(os.environ['LAQTAH_FIXTURE'])
 (root / 'recorder.pid').write_text(str(os.getpid()))
 path = args[args.index('-ipc') + 1]
 inbox = pathlib.Path(args[args.index('-o') + 1])
@@ -461,7 +464,7 @@ os.unlink(path)
 
 const EXPORTER: &str = r#"#!/usr/bin/python3
 import os, pathlib, sys, time
-root = pathlib.Path(os.environ['CLIP_FIXTURE'])
+root = pathlib.Path(os.environ['LAQTAH_FIXTURE'])
 pathlib.Path(sys.argv[-1]).write_bytes(b'unfinished export')
 (root / 'exporter.pid').write_text(str(os.getpid()))
 while True: time.sleep(1)

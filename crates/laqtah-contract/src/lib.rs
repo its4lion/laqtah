@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Version of the wire contract.
-pub const CONTRACT_VERSION: u32 = 23;
+pub const CONTRACT_VERSION: u32 = 24;
 
 /// Preferred replay shortcut for a new registration, in XDG shortcut syntax.
 pub const DEFAULT_REPLAY_SHORTCUT: &str = "CTRL+SHIFT+F8";
@@ -69,8 +69,7 @@ impl SaveShortcut {
 /// What one capture session records.
 ///
 /// `Replay` keeps a rolling buffer and saves selected history on demand. `Session` writes one
-/// file continuously from Start to Stop, like a full-game session recording. Old settings that
-/// predate the field load as `Replay`.
+/// file continuously from Start to Stop, like a full-game session recording.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureMode {
@@ -117,7 +116,7 @@ pub const SESSION_SAVE_MESSAGE: &str =
 /// Where the replay ring is kept while it fills.
 ///
 /// `Auto` is a preference, not a session mode: the controller resolves it to [`Self::Ram`] or
-/// [`Self::Disk`] before the engine opens. Old settings that predate the field load as `Auto`.
+/// [`Self::Disk`] before the engine opens.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplayStorage {
@@ -339,11 +338,8 @@ impl VideoCodec {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoEncoder {
-    /// The GPU encoder. The old `auto` settings value is accepted and read as GPU: the user
-    /// chooses GPU or CPU explicitly, and a missing GPU encoder is an error, not a silent CPU
-    /// fallback.
+    /// The GPU encoder.
     #[default]
-    #[serde(alias = "auto")]
     Gpu,
     Cpu,
 }
@@ -368,10 +364,10 @@ impl VideoEncoder {
         }
     }
 
-    /// Reads a token produced by [`Self::gsr_token`], including the legacy `auto` value.
+    /// Reads a token produced by [`Self::gsr_token`].
     pub fn from_gsr_token(token: &str) -> Option<Self> {
         match token {
-            "auto" | "gpu" => Some(Self::Gpu),
+            "gpu" => Some(Self::Gpu),
             "cpu" => Some(Self::Cpu),
             _ => None,
         }
@@ -404,32 +400,22 @@ pub struct CaptureSettings {
     pub game_name: Option<String>,
     /// Ids of the selected audio sources, in recording order.
     pub audio_source_ids: Vec<String>,
-    /// Whether this session fills a replay buffer or records until stopped. Old settings are a
-    /// replay buffer.
-    #[serde(default)]
+    /// Whether this session fills a replay buffer or records until stopped.
     pub mode: CaptureMode,
-    /// Add a first playback mix while retaining the independent tracks. Off for older settings.
-    #[serde(default)]
+    /// Add a first playback mix while retaining the independent tracks.
     pub audio_mix_first: bool,
-    /// Per-source capture levels. Old settings have no entries and record at 100%.
-    #[serde(default)]
+    /// Per-source capture levels; a source without an entry records at 100%.
     pub audio_volumes: Vec<AudioVolume>,
     /// Downmix every selected microphone track to one channel when the clip is finalized.
-    /// Old settings record the microphone as captured.
-    #[serde(default)]
     pub mic_mono: bool,
     pub quality: Quality,
-    /// Video codec of the saved replay. Old settings are H.264.
-    #[serde(default)]
+    /// Video codec of the saved replay.
     pub codec: VideoCodec,
-    /// Where the video encoder runs. Old settings let the engine choose.
-    #[serde(default)]
+    /// Where the video encoder runs.
     pub encoder: VideoEncoder,
     /// Length of the replay buffer, in seconds.
     pub replay_seconds: u32,
-    /// Where the replay ring is kept. Old settings predate the field and load as `Auto`.
-    /// Full session mode ignores this and always writes to disk.
-    #[serde(default)]
+    /// Where the replay ring is kept. Full session mode ignores this and always writes to disk.
     pub replay_storage: ReplayStorage,
     /// Constant video bitrate in kbps, so the memory use stays predictable.
     pub video_bitrate_kbps: u32,
@@ -712,8 +698,7 @@ pub enum CaptureStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureState {
     pub status: CaptureStatus,
-    /// The capture mode of this state. Old states and stopped states default to Replay.
-    #[serde(default)]
+    /// The capture mode of this state.
     pub mode: CaptureMode,
     /// The settings the recorder is running with.
     pub settings: Option<CaptureSettings>,
@@ -894,47 +879,28 @@ pub struct JobStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopStatus {
-    /// The primary full-buffer trigger. Kept for older readers; mirrors the first entry of
-    /// [`Self::shortcuts`] when that entry is the full-buffer key.
-    pub shortcut: Option<String>,
-    #[serde(default)]
     pub shortcut_disabled: bool,
     pub shortcut_error: Option<String>,
-    #[serde(default)]
     pub shortcut_pending: bool,
     /// Every configured save key, primary first. Empty on an installation that has never
     /// registered one (the interface then shows the default key).
-    #[serde(default)]
     pub shortcuts: Vec<SaveShortcut>,
     pub tray: bool,
-    #[serde(default)]
     pub notifications: bool,
-    #[serde(default)]
     pub notification_error: Option<String>,
-    /// Play a short success or failure tone when a replay save finishes. Old controllers and
-    /// old status snapshots did not have the field, so they read as enabled.
-    #[serde(default = "save_sound_default")]
+    /// Play a short success or failure tone when a replay save finishes.
     pub save_sound: bool,
-    /// Start the background recorder and tray at desktop login. Old controllers and old status
-    /// snapshots did not have the field, so they read as off.
-    #[serde(default)]
+    /// Start the background recorder and tray at desktop login.
     pub autostart: bool,
     /// Why the last autostart change failed, kept until a later change succeeds. It is a
     /// reported limitation, not a startup failure.
-    #[serde(default)]
     pub autostart_error: Option<String>,
-    #[serde(default)]
     pub quitting: bool,
-}
-
-fn save_sound_default() -> bool {
-    true
 }
 
 impl Default for DesktopStatus {
     fn default() -> Self {
         Self {
-            shortcut: None,
             shortcut_disabled: false,
             shortcut_error: None,
             shortcut_pending: false,
@@ -1045,8 +1011,6 @@ pub struct UpdateStatus {
     pub channel: UpdateChannel,
     /// Whether automatic checks are enabled.
     pub enabled: bool,
-    /// The configured manifest location. Empty means no feed.
-    pub feed_url: String,
     /// Seconds since the Unix epoch of the last check attempt.
     pub last_check_unix: Option<u64>,
     /// The version the person chose to skip.
@@ -1057,28 +1021,12 @@ pub struct UpdateStatus {
     pub error: Option<String>,
 }
 
-impl UpdateStatus {
-    /// Whether a feed is configured. Manual checks work even when automatic checks are off.
-    pub fn configured(&self) -> bool {
-        !self.feed_url.trim().is_empty()
-    }
-}
-
 impl DesktopStatus {
-    /// The active list in interface order. A status from an older controller carries only
-    /// `shortcut`; that becomes the primary entry.
+    /// The active list in interface order, primary first.
     pub fn shortcut_list(&self) -> Vec<SaveShortcut> {
-        if !self.shortcuts.is_empty() {
-            let mut list = self.shortcuts.clone();
-            list.sort_by_key(|shortcut| !shortcut.is_primary());
-            return list;
-        }
-        self.shortcut
-            .as_deref()
-            .map(str::trim)
-            .filter(|trigger| !trigger.is_empty())
-            .map(|trigger| vec![SaveShortcut::new(trigger, None)])
-            .unwrap_or_default()
+        let mut list = self.shortcuts.clone();
+        list.sort_by_key(|shortcut| !shortcut.is_primary());
+        list
     }
 
     /// The full-buffer primary key, when one is configured.
@@ -1086,13 +1034,9 @@ impl DesktopStatus {
         self.shortcuts.iter().find(|shortcut| shortcut.is_primary())
     }
 
-    /// Replaces the list and mirrors its primary trigger for older readers.
+    /// Replaces the list in primary-first order.
     pub fn set_shortcuts(&mut self, mut shortcuts: Vec<SaveShortcut>) {
         shortcuts.sort_by_key(|shortcut| !shortcut.is_primary());
-        self.shortcut = shortcuts
-            .iter()
-            .find(|shortcut| shortcut.is_primary())
-            .map(|shortcut| shortcut.trigger.clone());
         self.shortcuts = shortcuts;
     }
 }
@@ -1209,15 +1153,14 @@ pub enum Command {
     DesktopStatus,
     /// Read the notify-only updater state without contacting the feed.
     UpdateStatus,
-    /// Check the configured feed now. Ignored unless the recorder is idle.
+    /// Check the built-in feed now. Ignored unless the recorder is idle.
     CheckForUpdates,
     /// Remember one version the person does not want to be notified about.
     SkipUpdate {
         version: String,
     },
-    /// Set the persisted update feed, channel and whether automatic checks are enabled.
+    /// Set the persisted update channel and whether automatic checks are enabled.
     SetUpdateSettings {
-        feed_url: String,
         enabled: bool,
         #[serde(default)]
         channel: UpdateChannel,
@@ -1384,33 +1327,6 @@ mod capture_mode_tests {
     use super::*;
 
     #[test]
-    fn old_capture_settings_and_states_load_as_replay() {
-        let mut json = serde_json::to_value(CaptureSettings::default()).unwrap();
-        json.as_object_mut().unwrap().remove("mode");
-        let settings: CaptureSettings = serde_json::from_value(json).unwrap();
-        assert_eq!(settings.mode, CaptureMode::Replay);
-
-        let mut state = serde_json::to_value(CaptureState {
-            status: CaptureStatus::Stopped,
-            mode: CaptureMode::Session,
-            settings: None,
-            buffer_seconds: 0,
-            available_seconds_estimate: 0,
-            started_at_unix: None,
-            last_saved: None,
-            error: None,
-            detected_game: None,
-        })
-        .unwrap();
-        state.as_object_mut().unwrap().remove("mode");
-        let state: CaptureState = serde_json::from_value(state).unwrap();
-        assert_eq!(state.mode, CaptureMode::Replay);
-
-        assert_eq!(CaptureSettings::default().mode, CaptureMode::Replay);
-        assert_eq!(CaptureMode::default(), CaptureMode::Replay);
-    }
-
-    #[test]
     fn modes_round_trip_and_keep_their_stable_tokens() {
         assert_eq!(serde_json::to_value(CaptureMode::Replay).unwrap(), "replay");
         assert_eq!(serde_json::to_value(CaptureMode::Session).unwrap(), "session");
@@ -1475,26 +1391,6 @@ mod capture_mode_tests {
 #[cfg(test)]
 mod audio_settings_tests {
     use super::*;
-    #[test]
-    fn old_capture_settings_do_not_enable_a_mix_or_an_extra_microphone() {
-        let mut json = serde_json::to_value(CaptureSettings::default()).unwrap();
-        json.as_object_mut().unwrap().remove("audio_mix_first");
-        let settings: CaptureSettings = serde_json::from_value(json).unwrap();
-        assert!(!settings.audio_mix_first);
-        assert!(settings.audio_source_ids.is_empty());
-    }
-
-    #[test]
-    fn old_capture_settings_default_every_source_to_full_volume_and_stereo_mic() {
-        let mut json = serde_json::to_value(CaptureSettings::default()).unwrap();
-        json.as_object_mut().unwrap().remove("audio_volumes");
-        json.as_object_mut().unwrap().remove("mic_mono");
-        let settings: CaptureSettings = serde_json::from_value(json).unwrap();
-        assert!(settings.audio_volumes.is_empty());
-        assert_eq!(settings.audio_volume("default_input"), 100);
-        assert!(!settings.mic_mono, "old recordings keep the microphone as captured");
-    }
-
     #[test]
     fn the_mono_input_change_round_trips_and_is_off_by_default() {
         assert!(!CaptureSettings::default().mic_mono);
@@ -1697,12 +1593,7 @@ mod replay_storage_tests {
     }
 
     #[test]
-    fn old_settings_load_as_auto_and_the_change_round_trips() {
-        let mut json = serde_json::to_value(CaptureSettings::default()).unwrap();
-        json.as_object_mut().unwrap().remove("replay_storage");
-        let settings: CaptureSettings = serde_json::from_value(json).unwrap();
-        assert_eq!(settings.replay_storage, ReplayStorage::Auto);
-
+    fn replay_storage_and_the_change_round_trip() {
         assert_eq!(serde_json::to_value(ReplayStorage::Disk).unwrap(), "disk");
         assert_eq!(
             serde_json::to_value(RecordingChange::ReplayStorage(ReplayStorage::Disk)).unwrap(),
@@ -1724,18 +1615,6 @@ mod video_settings_tests {
         assert_eq!(settings.video_bitrate_kbps, 15_000);
         assert_eq!(settings.codec, VideoCodec::H264);
         assert_eq!(settings.encoder, VideoEncoder::Gpu);
-    }
-
-    #[test]
-    fn old_capture_settings_without_codec_choices_stay_h264_and_gpu() {
-        let mut json = serde_json::to_value(CaptureSettings::default()).unwrap();
-        json.as_object_mut().unwrap().remove("codec");
-        json.as_object_mut().unwrap().remove("encoder");
-        let settings: CaptureSettings = serde_json::from_value(json).unwrap();
-        assert_eq!(settings.codec, VideoCodec::H264);
-        assert_eq!(settings.encoder, VideoEncoder::Gpu);
-        let legacy: VideoEncoder = serde_json::from_str("\"auto\"").unwrap();
-        assert_eq!(legacy, VideoEncoder::Gpu);
     }
 
     #[test]
@@ -1775,7 +1654,8 @@ mod video_settings_tests {
         assert_eq!(settings.codec.gsr_token(), "vp9");
         assert_eq!(VideoCodec::from_gsr_token("hevc"), Some(VideoCodec::Hevc));
         assert_eq!(VideoEncoder::Gpu.gsr_token(), "gpu");
-        assert_eq!(VideoEncoder::from_gsr_token("auto"), Some(VideoEncoder::Gpu));
+        assert_eq!(VideoEncoder::from_gsr_token("auto"), None);
+        assert_eq!(VideoEncoder::from_gsr_token("gpu"), Some(VideoEncoder::Gpu));
         assert_eq!(VideoCodec::Hevc.label(), "H.265 (HEVC)");
         assert_eq!(VideoEncoder::Gpu.label(), "GPU");
     }
@@ -1805,25 +1685,13 @@ mod save_shortcut_tests {
     }
 
     #[test]
-    fn an_old_desktop_status_without_the_list_still_names_its_primary_key() {
-        let old: DesktopStatus = serde_json::from_value(serde_json::json!({
-            "shortcut": "CTRL+SHIFT+F8",
-            "tray": true
-        }))
-        .unwrap();
-        assert!(old.shortcuts.is_empty());
-        assert_eq!(old.shortcut_list(), vec![SaveShortcut::new("CTRL+SHIFT+F8", None)]);
-    }
-
-    #[test]
-    fn the_primary_key_is_mirrored_and_sorted_first() {
+    fn the_primary_key_is_sorted_first() {
         let mut status = DesktopStatus::default();
         status.set_shortcuts(vec![
             SaveShortcut::new("CTRL+SHIFT+F9", Some(60)),
             SaveShortcut::new("CTRL+SHIFT+F8", None),
             SaveShortcut::new("CTRL+SHIFT+F10", Some(30)),
         ]);
-        assert_eq!(status.shortcut.as_deref(), Some("CTRL+SHIFT+F8"));
         assert_eq!(
             status.shortcuts.iter().map(|s| s.seconds).collect::<Vec<_>>(),
             vec![None, Some(60), Some(30)]
@@ -1956,18 +1824,6 @@ mod update_status_tests {
     use super::*;
 
     #[test]
-    fn a_feed_is_configured_even_when_automatic_checks_are_off() {
-        let status = UpdateStatus {
-            enabled: false,
-            feed_url: "https://example.com/laqtah.json".into(),
-            ..Default::default()
-        };
-        assert!(status.configured());
-        assert!(!UpdateStatus::default().configured());
-        assert!(!UpdateStatus { enabled: true, ..Default::default() }.configured());
-    }
-
-    #[test]
     fn update_commands_have_stable_wire_shapes() {
         assert_eq!(
             serde_json::to_value(Command::CheckForUpdates).unwrap(),
@@ -1979,14 +1835,12 @@ mod update_status_tests {
         );
         assert_eq!(
             serde_json::to_value(Command::SetUpdateSettings {
-                feed_url: "https://example.com/laqtah.json".into(),
                 enabled: true,
                 channel: UpdateChannel::Dev,
             })
             .unwrap(),
             serde_json::json!({
                 "command": "set_update_settings",
-                "feed_url": "https://example.com/laqtah.json",
                 "enabled": true,
                 "channel": "dev"
             })
@@ -1997,13 +1851,11 @@ mod update_status_tests {
                 release_notes: "- First release".into(),
                 channel: UpdateChannel::Stable,
                 enabled: true,
-                feed_url: "https://example.com/laqtah.json".into(),
                 ..Default::default()
             },
         };
         let value = serde_json::to_value(&reply).unwrap();
         assert_eq!(value["reply"], "update_status");
-        assert_eq!(value["status"]["feed_url"], "https://example.com/laqtah.json");
         assert_eq!(value["status"]["channel"], "stable");
     }
 
@@ -2011,7 +1863,6 @@ mod update_status_tests {
     fn a_missing_update_channel_reads_as_stable() {
         let command: Command = serde_json::from_value(serde_json::json!({
             "command": "set_update_settings",
-            "feed_url": "https://example.com/laqtah.json",
             "enabled": true
         }))
         .unwrap();
@@ -2031,12 +1882,8 @@ mod desktop_preferences_tests {
     use super::*;
 
     #[test]
-    fn save_sound_is_on_by_default_and_old_statuses_read_as_enabled() {
+    fn save_sound_round_trips_and_is_on_by_default() {
         assert!(DesktopStatus::default().save_sound);
-        let mut value = serde_json::to_value(DesktopStatus::default()).unwrap();
-        value.as_object_mut().unwrap().remove("save_sound");
-        let old: DesktopStatus = serde_json::from_value(value).unwrap();
-        assert!(old.save_sound);
         let disabled = DesktopStatus { save_sound: false, ..Default::default() };
         let restored: DesktopStatus =
             serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
@@ -2057,15 +1904,9 @@ mod desktop_preferences_tests {
     }
 
     #[test]
-    fn autostart_is_off_by_default_and_old_statuses_read_as_off() {
+    fn autostart_round_trips_and_is_off_by_default() {
         assert!(!DesktopStatus::default().autostart);
         assert!(DesktopStatus::default().autostart_error.is_none());
-        let mut value = serde_json::to_value(DesktopStatus::default()).unwrap();
-        value.as_object_mut().unwrap().remove("autostart");
-        value.as_object_mut().unwrap().remove("autostart_error");
-        let old: DesktopStatus = serde_json::from_value(value).unwrap();
-        assert!(!old.autostart);
-        assert!(old.autostart_error.is_none());
 
         let enabled = DesktopStatus { autostart: true, ..Default::default() };
         let restored: DesktopStatus =
