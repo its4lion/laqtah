@@ -2163,8 +2163,17 @@ mod tests {
         assert!(rt.state.recording_menu_open);
         let (tab, _) = rt.presented("bar-recording-tab").unwrap();
         let (panel, _) = rt.presented("recording-menu").unwrap();
+        let (sidebar, _) = rt.presented("sidebar").unwrap();
+        assert!(
+            (sidebar[0] + sidebar[2] - tab[0]).abs() < 1.0,
+            "the first toolbar tab starts at the sidebar/workspace border"
+        );
         assert!((tab[0] - panel[0]).abs() < 1.0);
         assert!((tab[1] + tab[3] - panel[1]).abs() < 1.0);
+        assert!(
+            panel[0] >= sidebar[0] + sidebar[2] - 1.0,
+            "the dropdown stays out of the sidebar column"
+        );
 
         click(&mut rt, "quick-manage-audio");
         assert_eq!(actions.try_recv(), Ok(Action::RefreshCapabilities));

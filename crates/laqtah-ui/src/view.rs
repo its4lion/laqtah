@@ -1150,14 +1150,18 @@ fn title_bar(t: &tok::Theme, kit: &Kit, s: &State, cx: &Cx<State>, overlays: &mu
         tabs.push(replay);
     }
     tabs.extend(quality);
+    // The brand mark is centred in the sidebar's column and the first toolbar tab starts at
+    // the sidebar/workspace border, so open menus stay inside the workspace instead of
+    // overlapping the rail.
+    let leading = el().w(NAV_WIDTH).h_full().center().child(brand_mark());
     WindowTitlebar::from_insets(insets)
         .key("title-bar")
         .height(TITLEBAR_HEIGHT)
         .fill(t.bg)
-        .gap(6.0)
-        .leading_padding(20.0)
+        .gap(0.0)
+        .leading_padding(0.0)
         .trailing_padding(10.0)
-        .leading(brand_mark())
+        .leading(leading)
         .tabs(row().gap(0.0).children(tabs))
         .trailing(right)
         .build(kit)
@@ -1758,6 +1762,7 @@ fn sidebar(t: &tok::Theme, kit: &Kit, s: &State) -> El {
                 .child(nav(kit, s, View::Settings, &icons::SETTINGS_GEAR)),
         )
         .build(kit)
+        .key("sidebar")
         .role("navigation")
         .label("Workspace")
         .w(NAV_WIDTH)
