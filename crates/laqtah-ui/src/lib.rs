@@ -82,10 +82,6 @@ pub fn run(startup: Startup, argv: Vec<String>) -> Result<()> {
                 if state.viewer_trim_job_running() {
                     return event.key == rune::Key::Escape;
                 }
-                if state.viewer_audio_menu && event.key == rune::Key::Escape {
-                    state.close_viewer_audio_menu();
-                    return true;
-                }
             }
             if state.view == state::View::Viewer && event.key == rune::Key::Escape {
                 state.back_to_library(tx);

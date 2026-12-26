@@ -87,6 +87,9 @@ release.
   setting the native window colours.
 - OpenCode, Neutral and Palette themes, with Ember, Ocean and Forest palette presets. The
   chosen appearance is remembered across launches.
+- Rune is updated to its current component set: help tooltips follow the active theme, update
+  notes render full Markdown, and the viewer facts, scrubbers and media controls use Rune's
+  shared components.
 - System, Full and Reduced motion choices. Reduced motion keeps controls instant and turns off
   the library's moving hover preview.
 

@@ -23,7 +23,7 @@ use rune::{
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, DescriptionList,
-    DescriptionListLayout, Dialog, IconButton, IconButtonVariant, Keybind, Kit, Progress,
+    DescriptionListLayout, Dialog, IconButton, IconButtonVariant, Keybind, Kit, Markdown, Progress,
     ProgressCircle, RangeSlider, SegmentedControl, Select, SelectAppearance, SelectOption, Sidebar,
     SidebarRow, Skeleton, Slider, Switch, TextInput, Toast, ToastRegion, WindowTitlebar,
 };
@@ -105,6 +105,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let assets = crate::theme::assets(&s.appearance, dark);
     let t = *assets.page;
     let kit = assets.kit;
+    cx.help_look(
+        rune_kit::TooltipStyle::from_kit(kit, rune_kit::TooltipAppearance::Compact).help_look(),
+    );
     let compact = cx.window_layout_with("workspace", |rect| rect[2] < 860.0).unwrap_or(false);
     let wide_settings =
         cx.window_layout_with("workspace", |rect| rect[2] >= 1020.0).unwrap_or(false);
@@ -416,6 +419,50 @@ fn viewer_close_icon(kit: &Kit) -> El {
 
 fn viewer_inspector(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary) -> El {
     let facts = clip_facts(clip);
+    let name_value = el().key("inspector-name").w_full().min_w(0.0).child(viewer_title_text(
+        t,
+        clip,
+        INSPECTOR_TITLE,
+    ));
+    let game = clip_game(clip).map(str::to_owned);
+    let game_label = game.clone().unwrap_or_else(|| "Unknown game".into());
+    let game_help = format!("Show clips from {game_label}");
+    let game_value = el().key("inspector-game").w_full().min_w(0.0).child(inspector_link_button(
+        kit,
+        "viewer-filter-game",
+        game_label,
+        &rune_theme_opencode::icons::MONITOR,
+        SUBTITLE,
+        game_help,
+        true,
+        move |s: &mut State, tx: &mut rune::Tx| s.show_library_game(game.as_deref(), tx),
+    ));
+    let path = std::path::Path::new(&clip.path);
+    let display = short_path(path);
+    let folder = path.parent().unwrap_or(path).display().to_string();
+    let location_value =
+        el().key("inspector-location").w_full().min_w(0.0).child(inspector_link_button(
+            kit,
+            "viewer-open-folder",
+            display,
+            &rune_theme_opencode::icons::FOLDER,
+            MONO,
+            format!("Open folder: {folder}"),
+            path.is_absolute(),
+            move |s: &mut State, _tx: &mut rune::Tx| s.open_clip_folder(),
+        ));
+    let details = DescriptionList::new()
+        .key("inspector-facts")
+        .layout(DescriptionListLayout::Stacked)
+        .control_size(ControlSize::Small)
+        .label("Clip facts")
+        .item_el("NAME", name_value)
+        .item("RECORDED", facts.date)
+        .item("DURATION", facts.duration)
+        .item("FILE SIZE", facts.file_size)
+        .item_el("GAME", game_value)
+        .item_el("FILE LOCATION", location_value)
+        .build(kit);
     col()
         .key("clip-details")
         .w_full()
@@ -429,59 +476,9 @@ fn viewer_inspector(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary) ->
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec { stick_bottom: false })
-                .child(
-                    col()
-                        .w_full()
-                        .px(14.0)
-                        .pb(14.0)
-                        .gap(12.0)
-                        .child(inspector_name_fact(t, clip))
-                        .child(inspector_fact(t, "RECORDED", &facts.date, false))
-                        .child(inspector_fact(t, "DURATION", &facts.duration, false))
-                        .child(inspector_fact(t, "FILE SIZE", &facts.file_size, false))
-                        .child(inspector_game_fact(t, kit, clip))
-                        .child(inspector_location_fact(t, kit, clip)),
-                ),
+                .child(col().w_full().px(14.0).pb(14.0).child(details)),
         )
         .child(inspector_delete_row(t, kit, s))
-}
-
-fn inspector_name_fact(t: &tok::Theme, clip: &ClipSummary) -> El {
-    col()
-        .key("inspector-name")
-        .w_full()
-        .gap(2.0)
-        .child(text("NAME").font(CAPTION).color(t.text_secondary))
-        .child(row().w_full().min_w(0.0).child(viewer_title_text(t, clip, INSPECTOR_TITLE)))
-}
-
-fn inspector_game_fact(t: &tok::Theme, kit: &Kit, clip: &ClipSummary) -> El {
-    let game = clip_game(clip).map(str::to_owned);
-    let label = game.clone().unwrap_or_else(|| "Unknown game".into());
-    let help = format!("Show clips from {label}");
-    col()
-        .key("inspector-game")
-        .w_full()
-        .gap(2.0)
-        .child(text("GAME").font(CAPTION).color(t.text_secondary))
-        .child(inspector_link_button(
-            kit,
-            "viewer-filter-game",
-            label,
-            &rune_theme_opencode::icons::MONITOR,
-            SUBTITLE,
-            help,
-            true,
-            move |s: &mut State, tx: &mut rune::Tx| s.show_library_game(game.as_deref(), tx),
-        ))
-}
-
-fn inspector_fact(t: &tok::Theme, label: &str, value: &str, mono: bool) -> El {
-    col()
-        .w_full()
-        .gap(2.0)
-        .child(text(label).font(CAPTION).color(t.text_secondary))
-        .child(text(value).font(if mono { MONO } else { SUBTITLE }).color(t.text).wrap())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -529,27 +526,6 @@ fn viewer_title_text(t: &tok::Theme, clip: &ClipSummary, font: TextStyle) -> El 
         .child(text(clip_title(clip)).font(font).color(t.text).grow(1.0).min_w(0.0).truncate())
 }
 
-fn inspector_location_fact(t: &tok::Theme, kit: &Kit, clip: &ClipSummary) -> El {
-    let path = std::path::Path::new(&clip.path);
-    let display = short_path(path);
-    let folder = path.parent().unwrap_or(path).display().to_string();
-    col()
-        .key("inspector-location")
-        .w_full()
-        .gap(2.0)
-        .child(text("FILE LOCATION").font(CAPTION).color(t.text_secondary))
-        .child(inspector_link_button(
-            kit,
-            "viewer-open-folder",
-            display,
-            &rune_theme_opencode::icons::FOLDER,
-            MONO,
-            format!("Open folder: {folder}"),
-            path.is_absolute(),
-            move |s: &mut State, _tx: &mut rune::Tx| s.open_clip_folder(),
-        ))
-}
-
 fn viewer_audio_tracks(s: &State, clip: &ClipSummary) -> Vec<(Option<u32>, String)> {
     let edits = s.edits.as_ref().filter(|edits| edits.clip_id == clip.clip_id);
     let prepared = s.viewer_prepared.as_ref().filter(|prepared| prepared.clip_id == clip.clip_id);
@@ -579,18 +555,9 @@ fn viewer_audio_tracks(s: &State, clip: &ClipSummary) -> Vec<(Option<u32>, Strin
 fn viewer_audio_menu_panel(t: &tok::Theme, s: &State, clip: &ClipSummary) -> El {
     let tracks = viewer_audio_tracks(s, clip);
     let edits = s.edits.as_ref().filter(|edits| edits.clip_id == clip.clip_id);
-    let mut panel = col()
-        .key("viewer-audio-menu")
-        .w_full()
-        .gap(2.0)
-        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_viewer_audio_menu())
-        .child(
-            row()
-                .w_full()
-                .px(6.0)
-                .pb(3.0)
-                .child(text("AUDIO").font(CAPTION).color(t.text_secondary)),
-        );
+    let mut panel = col().key("viewer-audio-menu").w_full().gap(2.0).child(
+        row().w_full().px(6.0).pb(3.0).child(text("AUDIO").font(CAPTION).color(t.text_secondary)),
+    );
     for (position, (stream_index, label)) in tracks.into_iter().enumerate() {
         let mute = stream_index.and_then(|index| {
             edits
@@ -706,6 +673,7 @@ fn viewer_audio_dropdown(
         .padding(8.0)
         .width(280.0)
         .open(true)
+        .close_on_escape(true)
         .on_close(State::close_viewer_audio_menu)
         .child(panel)
         .build_overlay(kit, overlays);
@@ -2801,44 +2769,30 @@ fn viewer_trim_handle(
         )
 }
 
-fn viewer_scrubber(
-    mut scrubber: El,
-    label: &'static str,
-    position: f64,
-    duration: f64,
-    range_start: f64,
-    ready: bool,
-) -> El {
-    if ready && duration > 0.0 {
-        scrubber = scrubber
-            .role("slider")
-            .label(label)
-            .range_value(position, 0.0, duration)
-            .range_step(5.0)
-            .focusable(true)
-            .cursor(Cursor::ResizeColumn)
-            .on_step(|s: &mut State, steps, _| s.seek(s.playhead() + f64::from(steps) * 5.0))
-            .on_step_limit(move |s: &mut State, end, _| {
-                s.seek(if end { range_start + duration } else { range_start })
-            })
-            .on_drag(move |s: &mut State, drag, _| {
-                let seconds = s.clamp_viewer_position(
-                    range_start + duration * f64::from((drag.x / drag.w.max(1.0)).clamp(0.0, 1.0)),
-                );
-                if drag.phase == Phase::Up {
-                    s.viewer_scrub = None;
-                    if !drag.cancelled() {
-                        s.seek(seconds);
-                    }
-                } else {
-                    s.viewer_scrub = Some(seconds);
-                    if s.view == View::Viewer && s.viewer_media.is_some() {
-                        s.scrub_viewer_fast(seconds);
-                    }
+fn viewer_scrubber(kit: &Kit, position: f64, duration: f64, range_start: f64, ready: bool) -> El {
+    let max = duration.max(0.1) as f32;
+    Slider::new("viewer-seek", position.clamp(0.0, f64::from(max)) as f32)
+        .range(0.0..=max)
+        .knobless()
+        .fill()
+        .keyboard_step(5.0)
+        .label("Playback position")
+        .hide_label()
+        .disabled(!ready || duration <= 0.0)
+        .on_cancel(|s: &mut State| s.viewer_scrub = None)
+        .on_change(move |s: &mut State, value, done| {
+            let seconds = s.clamp_viewer_position(range_start + f64::from(value));
+            if done {
+                s.viewer_scrub = None;
+                s.seek(seconds);
+            } else {
+                s.viewer_scrub = Some(seconds);
+                if s.view == View::Viewer && s.viewer_media.is_some() {
+                    s.scrub_viewer_fast(seconds);
                 }
-            });
-    }
-    scrubber
+            }
+        })
+        .build(kit)
 }
 
 fn preview_ready(s: &State) -> bool {
@@ -2853,48 +2807,41 @@ fn preview_ready(s: &State) -> bool {
     s.preview.as_ref().is_some_and(|preview| preview.pixels().size().0 > 0)
 }
 
-fn progress_track(t: &tok::Theme, kit: &Kit, position: f64, duration: f64, height: f32) -> El {
-    let fraction = (position / duration.max(0.1)).clamp(0.0, 1.0) as f32;
-    row()
-        .w_full()
-        .h(height)
-        .radius(height / 2.0)
-        .fill(t.control_track)
-        .child(el().h_full().grow(fraction).radius(height / 2.0).fill(kit.c.text_accent))
-        .child(el().h_full().grow(1.0 - fraction))
-}
-
 fn media_icon_button(
+    kit: &Kit,
     key: &'static str,
     glyph: &'static Icon,
     label: &'static str,
     enabled: bool,
     on_press: fn(&mut State),
 ) -> El {
-    el().key(key)
-        .size(40.0, 40.0)
-        .center()
-        .role("button")
+    IconButton::from_el_with(move |ink| rune::icon(glyph, 22.0).color(ink).a11y_hidden())
+        .variant(IconButtonVariant::Ghost)
+        .side(40.0)
         .label(label)
         .help(label)
-        .focusable(enabled)
-        .radius(20.0)
-        .hover(Color::WHITE.alpha(0.12))
-        .press(Color::WHITE.alpha(0.18))
-        .hover_motion(
-            Anim::new(Curve::tween(0.18, Easing::EASE_OUT)),
-            Anim::new(Curve::tween(0.12, Easing::EASE_OUT)),
-        )
-        .focus_ring(1.0, -3.0, Color::WHITE.alpha(0.88))
         .disabled(!enabled)
-        .opacity(if enabled { 1.0 } else { 0.32 })
+        .skin_with(|skin| {
+            skin.fill(Color::TRANSPARENT)
+                .sheen(None)
+                .shadows(Vec::new())
+                .ring(None)
+                .hover(Color::WHITE.alpha(0.12))
+                .pressed(Color::WHITE.alpha(0.18))
+                .ink(Color::WHITE)
+                .icon(Color::WHITE)
+                .icon_hover(Color::WHITE)
+                .icon_pressed(Color::WHITE)
+                .disabled_opacity(0.32)
+        })
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             if enabled {
                 on_press(s);
             }
             s.reveal_viewer_controls(tx);
         })
-        .child(rune::icon(glyph, 22.0).color(Color::WHITE).a11y_hidden())
+        .build(kit)
+        .key(key)
 }
 
 fn viewer_controls(kit: &Kit, s: &State, clip: &ClipSummary, position: f64, ready: bool) -> El {
@@ -2916,23 +2863,12 @@ fn viewer_controls(kit: &Kit, s: &State, clip: &ClipSummary, position: f64, read
         .unwrap_or((0.0, source_duration));
     let relative = (position - range_start).clamp(0.0, duration);
     let audio = ready && !clip.audio_labels.is_empty();
-    let seek = viewer_scrubber(
-        row()
-            .key("viewer-seek")
-            .w_full()
-            .h(20.0)
-            .center_y()
-            .child(overlay_progress_track(kit, relative, duration, 4.0)),
-        "Playback position",
-        relative,
-        duration,
-        range_start,
-        ready,
-    );
+    let seek = viewer_scrubber(kit, relative, duration, range_start, ready);
     let time = format!("{} / {}", duration_label(relative.floor()), duration_label(duration));
     let volume = if s.preview_muted { 0 } else { s.viewer_volume };
     let muted = s.preview_muted || s.viewer_volume == 0;
     let play = media_icon_button(
+        kit,
         "viewer-play",
         if s.playing() { &ICON_PAUSE } else { &ICON_PLAY },
         if s.playing() { "Pause" } else { "Play" },
@@ -2940,6 +2876,7 @@ fn viewer_controls(kit: &Kit, s: &State, clip: &ClipSummary, position: f64, read
         State::toggle_play,
     );
     let volume_control = media_icon_button(
+        kit,
         "preview-mute",
         if muted { &ICON_MUTED } else { &ICON_VOLUME },
         if muted { "Unmute" } else { "Mute" },
@@ -2995,31 +2932,28 @@ fn viewer_controls(kit: &Kit, s: &State, clip: &ClipSummary, position: f64, read
         )
 }
 
-fn overlay_progress_track(kit: &Kit, position: f64, duration: f64, height: f32) -> El {
-    let fraction = (position / duration.max(0.1)).clamp(0.0, 1.0) as f32;
-    row()
-        .w_full()
-        .h(height)
-        .radius(height / 2.0)
-        .fill(Color::WHITE.alpha(0.26))
-        .child(el().h_full().grow(fraction).radius(height / 2.0).fill(kit.c.text_accent))
-        .child(el().h_full().grow(1.0 - fraction))
-}
-
 fn editor_transport(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary) -> El {
     let position = s.playhead();
     let duration = s.prepared.as_ref().map_or(clip.duration_seconds, |c| c.duration_seconds);
     let ready = preview_ready(s);
     let audio = s.prepared.as_ref().is_some_and(|clip| !clip.tracks.is_empty());
-    let mut timeline =
-        row().w_full().h(22.0).center_y().child(progress_track(t, kit, position, duration, 8.0));
-    if ready {
-        timeline = timeline.on_drag(move |s: &mut State, drag, _| {
-            if drag.phase == Phase::Up && !drag.cancelled() && drag.w > 0.0 {
-                s.seek(duration * f64::from((drag.x / drag.w).clamp(0.0, 1.0)));
-            }
-        });
-    }
+    let max = duration.max(0.1) as f32;
+    let timeline = row().w_full().h(22.0).center_y().child(
+        Slider::new("editor-seek", position.clamp(0.0, f64::from(max)) as f32)
+            .range(0.0..=max)
+            .knobless()
+            .fill()
+            .keyboard_step(5.0)
+            .label("Playback position")
+            .hide_label()
+            .disabled(!ready || duration <= 0.0)
+            .on_change(|s: &mut State, value, done| {
+                if done {
+                    s.seek(f64::from(value));
+                }
+            })
+            .build(kit),
+    );
     let controls = row()
         .gap(8.0)
         .center_y()
@@ -5436,38 +5370,17 @@ fn release_notes_group(
             ),
     )];
     if s.update_notes_open {
-        rows.push(release_notes_body(notes, t));
+        rows.push(release_notes_body(notes, kit));
     }
     settings_group(t, "What's new", rows)
 }
 
-fn release_notes_body(markdown: &str, t: &tok::Theme) -> El {
-    let mut body = col().w_full().padding(12.0).gap(5.0);
-    for line in markdown.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(heading) = line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")) {
-            body = body.child(text(plain_inline(heading)).font(type_::LABEL).color(t.text).wrap());
-        } else if let Some(item) = line.strip_prefix("- ") {
-            body = body.child(
-                text(format!("• {}", plain_inline(item)))
-                    .font(type_::BODY)
-                    .color(t.text_secondary)
-                    .wrap(),
-            );
-        } else if !line.starts_with('#') {
-            body = body
-                .child(text(plain_inline(line)).font(type_::BODY).color(t.text_secondary).wrap());
-        }
-    }
-    body
-}
-
-/// Removes the small inline markers the changelog uses so plain text rows stay readable.
-fn plain_inline(line: &str) -> String {
-    line.replace("**", "").replace("__", "").replace('`', "")
+fn release_notes_body(notes: &str, kit: &Kit) -> El {
+    col()
+        .key("settings-whats-new-notes")
+        .w_full()
+        .padding(12.0)
+        .child(Markdown::new(notes).key("settings-whats-new-markdown").selectable(true).build(kit))
 }
 
 // ------------------------------------------------------------------ pieces

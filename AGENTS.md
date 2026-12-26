@@ -34,10 +34,9 @@ circular dependencies or a second binary target for test convenience.
 
 - `laqtah-ui` uses Rune. Use Rune's existing components for controls and layout; do not
   recreate them with custom drawing.
-- Rune is pinned to a git revision in `crates/laqtah-ui/Cargo.toml`. Rune's own
-  `[patch.crates-io]` entries are ignored through a git dependency, so the workspace root
-  patches the same crates from Rune's repository at the same revision (see `[patch.crates-io]`
-  in the root `Cargo.toml`). Bump every `rev` there together with the Rune dependency.
+- Rune is pinned to a git revision in `crates/laqtah-ui/Cargo.toml`. Keep `rune`, `rune-kit` and
+  `rune-theme-opencode` on the same `rev`; the workspace no longer carries any crates.io patch
+  entries for Rune.
 - Custom rendering is reserved for media-specific surfaces such as video frames and waveform
   lanes.
 - The UI must use the typed contract through `laqtah-client`. It must not launch or talk to the

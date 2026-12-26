@@ -173,7 +173,7 @@ fn layout_picker(kit: &Kit, mode: AudioMode, disabled: bool, locked: bool) -> El
         });
     if disabled || locked {
         for index in 0..AudioMode::ALL.len() {
-            control = control.segment_state(index, rune_kit::State::Disabled);
+            control = control.segment_aria_disabled(index, true);
         }
     }
     control.build(kit).key("settings-audio-layout")

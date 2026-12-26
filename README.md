@@ -5,11 +5,9 @@ replay buffer, and saves the recent past on demand. Capture uses
 [`gpu-screen-recorder`](https://github.com/dec05eba/gpu-screen-recorder) (GSR); `ffmpeg` and
 `ffprobe` handle probing, editing, playback and export.
 
-Laqtah has a native Rune interface. Rune is pinned to a git revision; because Cargo ignores a
-dependency's own `[patch.crates-io]`, the workspace root patches the same crates (winit,
-sctk-adwaita, parley_engine, wgpu-hal and naga) from Rune's repository at that revision. The
-capture, controller, library and media crates are independent of the interface and are wired
-to it through the typed client.
+Laqtah has a native Rune interface. Rune is pinned to a git revision in
+`crates/laqtah-ui/Cargo.toml`; the capture, controller, library and media crates are independent
+of the interface and are wired to it through the typed client.
 
 ## Status
 
@@ -30,9 +28,9 @@ to it through the typed client.
   MP4 copy as a new library clip with progress, then **Open in Editor** to adjust gain or mute
   individual tracks and export an MP4. The selected length updates live while trimming, and after
   saving the timeline, ruler, filmstrip and duration match the resulting trimmed length. The
-  viewer loads only the saved edit model; frames stay in memory (Rune's native thumbnails on
-  supported desktops, a streamed FFmpeg pass on Linux), without extracting audio. Solo and preview mute
-  apply during playback.
+  viewer reads saved trim edits without computing peaks; playback prepares cached audio tracks
+  on first play for per-track muting and volume control. Solo and preview mute apply during
+  playback.
 - In **Settings**, choose the capture target, quality, replay duration, bitrate, audio
   sources, and library folder. Recording changes apply to the next session. Manage the
   global save key under **Desktop**.
