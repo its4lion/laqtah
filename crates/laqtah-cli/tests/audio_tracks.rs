@@ -161,11 +161,13 @@ fn verify_capture_layout(distinct: &[AudioSource], mixed: bool) {
         );
     }
     let audio = &audio_all[usize::from(mixed)..];
-    let labels: Vec<_> =
+    let raw_labels: Vec<_> =
         audio.iter().map(|s| s.title.as_deref().expect("labelled track")).collect();
-    for (label, source) in labels.iter().zip(distinct) {
+    for (label, source) in raw_labels.iter().zip(distinct) {
         assert!(label.ends_with(&source.label), "{label} should identify {}", source.label);
     }
+    let labels: Vec<_> =
+        raw_labels.iter().map(|label| laqtah_media::library::audio_track_label(label)).collect();
     let metadata =
         laqtah_media::library::Library::read_metadata(std::path::Path::new(&result.path))
             .expect("saved clip has metadata");
@@ -209,9 +211,30 @@ fn verify_capture_layout(distinct: &[AudioSource], mixed: bool) {
     assert!(prepared.tracks.iter().all(|t| !t.peaks.is_empty()), "every track has waveform peaks");
     for ((track, stream), source) in prepared.tracks.iter().zip(audio).zip(distinct) {
         assert_eq!(track.stream_index, stream.index);
-        assert_eq!(Some(track.label.as_str()), stream.title.as_deref());
+        assert_eq!(
+            track.label.as_str(),
+            laqtah_media::library::audio_track_label(
+                stream.title.as_deref().expect("labelled stream")
+            )
+        );
         assert_eq!(track.source_kind, Some(source.kind));
         assert!(std::path::Path::new(&track.audio_path).is_file());
+    }
+
+    // The viewer prepares the same independent tracks without waveform peaks, reusing the
+    // cached WAV files for per-track playback.
+    let playback = match send(&laqtah_contract::Command::PrepareClipPlayback {
+        clip_id: result.clip_id.clone(),
+    }) {
+        Reply::ClipPlayback { clip } => clip,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(playback.tracks.len(), count, "{playback:?}");
+    assert!(playback.tracks.iter().all(|t| t.peaks.is_empty()), "{playback:?}");
+    for (viewer, editor) in playback.tracks.iter().zip(&prepared.tracks) {
+        assert_eq!(viewer.stream_index, editor.stream_index);
+        assert_eq!(viewer.audio_path, editor.audio_path);
+        assert!(std::path::Path::new(&viewer.audio_path).is_file());
     }
 
     // A short export mixes every track back into one file, from the edit model defaults.

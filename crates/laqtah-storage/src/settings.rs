@@ -50,6 +50,7 @@ pub struct StoredSettings {
     pub replay_seconds: u32,
     pub replay_storage: ReplayStorage,
     pub video_bitrate_kbps: u32,
+    pub audio_bitrate_kbps: u32,
     pub audio_source_ids: Vec<String>,
     pub audio_mix_first: bool,
     pub audio_volumes: Vec<AudioVolume>,
@@ -74,6 +75,7 @@ impl Default for StoredSettings {
             replay_seconds: capture.replay_seconds,
             replay_storage: capture.replay_storage,
             video_bitrate_kbps: capture.video_bitrate_kbps,
+            audio_bitrate_kbps: capture.audio_bitrate_kbps,
             audio_source_ids: capture.audio_source_ids,
             audio_mix_first: capture.audio_mix_first,
             audio_volumes: capture.audio_volumes,
@@ -100,6 +102,7 @@ impl StoredSettings {
             replay_seconds: capture.replay_seconds,
             replay_storage: capture.replay_storage,
             video_bitrate_kbps: capture.video_bitrate_kbps,
+            audio_bitrate_kbps: capture.audio_bitrate_kbps,
             audio_source_ids: capture.audio_source_ids.clone(),
             audio_mix_first: capture.audio_mix_first,
             audio_volumes: capture.audio_volumes.clone(),
@@ -129,6 +132,7 @@ impl StoredSettings {
             replay_seconds: self.replay_seconds,
             replay_storage: self.replay_storage,
             video_bitrate_kbps: self.video_bitrate_kbps,
+            audio_bitrate_kbps: self.audio_bitrate_kbps,
             audio_source_ids: self.audio_source_ids.clone(),
             audio_mix_first: self.audio_mix_first,
             audio_volumes: self.audio_volumes.clone(),
@@ -203,6 +207,7 @@ impl StoredSettings {
             replay_seconds,
             replay_storage,
             video_bitrate_kbps,
+            audio_bitrate_kbps,
             audio_source_ids,
             audio_mix_first,
             audio_volumes,
@@ -227,6 +232,7 @@ impl StoredSettings {
             replay_seconds: self.replay_seconds,
             replay_storage: self.replay_storage,
             video_bitrate_kbps: self.video_bitrate_kbps,
+            audio_bitrate_kbps: self.audio_bitrate_kbps,
             audio_source_ids: self.audio_source_ids.clone(),
             audio_mix_first: self.audio_mix_first,
             audio_volumes: self.audio_volumes.clone(),
@@ -274,6 +280,34 @@ mod tests {
         assert!(!capture.audio_mix_first);
         assert!(capture.audio_volumes.is_empty());
         assert_eq!(capture.audio_volume("default_input"), 100);
+    }
+
+    #[test]
+    fn audio_bitrate_round_trips_and_merges_in_config_toml() {
+        let root = std::env::temp_dir().join(crate::storage::new_clip_id());
+        let before = StoredSettings::default();
+        assert_eq!(before.audio_bitrate_kbps, 160);
+        let desired = StoredSettings { audio_bitrate_kbps: 192, ..before.clone() };
+        let mut latest = StoredSettings { auto_record: true, ..before.clone() };
+        desired.merge_into(&before, &mut latest);
+        assert!(latest.auto_record);
+        assert_eq!(latest.audio_bitrate_kbps, 192);
+        let saved = StoredSettings::update_in(&root, &before, |settings| {
+            settings.audio_bitrate_kbps = 256;
+            settings.auto_record = true;
+        })
+        .unwrap();
+        assert_eq!(saved.audio_bitrate_kbps, 256);
+        assert!(saved.auto_record);
+        let config = config_file::load_from(&root).unwrap();
+        assert_eq!(config.capture.audio_bitrate_kbps, 256);
+        let merged =
+            StoredSettings::update_in(&root, &before, |latest| desired.merge_into(&before, latest))
+                .unwrap();
+        assert_eq!(merged.audio_bitrate_kbps, 192);
+        assert!(merged.auto_record);
+        assert_eq!(merged.capture().audio_bitrate_kbps, 192);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

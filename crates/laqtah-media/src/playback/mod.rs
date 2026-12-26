@@ -3,6 +3,7 @@ mod audio;
 mod video;
 use crate::process::OwnedChild;
 use anyhow::{Context, Result};
+pub use audio::Audio;
 use laqtah_contract::{PreparedClip, TrackEdit};
 use std::{
     io::Read,

@@ -41,11 +41,22 @@ release.
   overlaid. Filmstrip cells match the clip aspect ratio, are decoded off the UI thread into memory
   when the viewer opens (Rune's native thumbnails on supported desktops, a streamed FFmpeg pass on
   Linux), and are never stored on disk; long recordings sample nearest keyframes in parallel so
-  the strip appears quickly instead of decoding every frame, and opening the viewer no longer
-  extracts audio tracks or computes peaks just to read trim edits. The video previews the frame while dragging a handle or seeking. Trim handles remain
+  the strip appears quickly instead of decoding every frame, and opening the viewer reads saved
+  trim edits without computing waveform peaks. Playback audio is prepared on first play for per-track control and cached as WAV tracks. The video previews the frame while dragging a handle or seeking. Trim handles remain
   focusable sliders with an edge-time bubble, and playback and seeking stay inside the trim. While
   trimming, the full-source bar keeps both handles and dimmed context, while the video clock and
   seek bar show the trimmed range starting at 0:00; no extra selected or kept labels are shown.
+  The viewer footer has a control row above the timeline with an **Audio** dropdown on the left
+  and the Editor/Save trim actions on the right. The dropdown lists each saved track with its
+  mute icon first and the track name after it, wrapping long device names and dropping the
+  capture engine's `Devices:` and `Applications:` prefixes. Muting changes the mix
+  immediately during playback through Laqtah's track mixer and is saved in the clip's edit model
+  without committing pending trim changes, so the Editor and exports use it. Track controls stay
+  disabled until the tracks load or while the recorder is offline; if direct track playback is
+  unavailable, the viewer falls back to the default audio track and the dropdown says so. The
+  timeline has extra left and right padding for the filmstrip and its outside trim handles, a
+  divider line above it, and a thicker accent playhead line with a top handle; game-event markers
+  are not shown.
   Save trim appears only when the trim changed and
   opens a small choice dialog with no default: **Update this clip** renders the trim and rewrites
   this clip's video file with progress, keeping the same library entry and switching to the
@@ -79,8 +90,22 @@ release.
 - System, Full and Reduced motion choices. Reduced motion keeps controls instant and turns off
   the library's moving hover preview.
 
+### Audio
+
+- Settings → Audio now has two layouts: **All PC audio** records the default output, while
+  **Separate sources** shows system outputs, device monitors and applications in one unified
+  list. Each selected source still becomes its own track with its own volume, and the former
+  Devices/Apps split was removed.
+- The separate-tracks switch is now an explicit **Combined stereo mix** switch, and **Audio
+  bitrate** can be chosen from 64 to 320 kbps per track for new recordings.
+
 ### Recording
 
+- Settings → Recording is split into Capture, Replay buffer and Encoding cards, ending with a
+  visual Replay memory card that shows the RAM gauge, replay length, maximum length, budget and
+  headroom as a diagram instead of a text paragraph. The recording mode selector, capture target
+  row, duplicate active-mode rows and status badges were removed; a compact header hint replaces
+  them while recording.
 - Pressing a save key while nothing is recording is a quiet no-op instead of marking the
   recorder as failed.
 

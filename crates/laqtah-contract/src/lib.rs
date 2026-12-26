@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Version of the wire contract.
-pub const CONTRACT_VERSION: u32 = 24;
+pub const CONTRACT_VERSION: u32 = 26;
 
 /// Preferred replay shortcut for a new registration, in XDG shortcut syntax.
 pub const DEFAULT_REPLAY_SHORTCUT: &str = "CTRL+SHIFT+F8";
@@ -1085,6 +1085,8 @@ pub enum RecordingChange {
     /// Downmix the selected microphone tracks to one channel when the clip is saved.
     MicMono(bool),
     CompatibilityMix(bool),
+    /// Per-track audio bitrate for future recordings, in kbps.
+    AudioBitrate(u32),
     AutoRecord(bool),
     /// The default clip length the Save button, shortcut and tray use. `None` means the full
     /// available buffer. Replay mode only; a full session always writes until Stop.
@@ -1134,6 +1136,10 @@ pub enum Command {
     },
     /// Prepare one clip for the editor.
     OpenClip {
+        clip_id: String,
+    },
+    /// Prepare one clip's playback audio for the viewer: cached WAV tracks without waveforms.
+    PrepareClipPlayback {
         clip_id: String,
     },
     /// Export the edited clip.
@@ -1261,6 +1267,10 @@ pub enum Reply {
         edits: EditModel,
     },
     ClipPrepared {
+        clip: PreparedClip,
+    },
+    /// Independent playback tracks for the viewer, without waveform peaks.
+    ClipPlayback {
         clip: PreparedClip,
     },
     Exported {

@@ -7,6 +7,7 @@
 use crate::bridge::{Action, Bridge};
 use crate::filmstrip::Filmstrip;
 use crate::preview::Preview;
+use crate::viewer_audio::ViewerAudio;
 use chrono::Datelike;
 use laqtah_contract::{
     AudioSourceKind, Capabilities, CaptureMode, CaptureState, CaptureStatus, ClipSummary,
@@ -319,38 +320,28 @@ pub enum SettingsSection {
 
 /// The UI's recording-mode choice for the Audio page.
 ///
-/// The mode is authoritative for system/application audio: switching it rewrites the source
-/// selection so that hidden sources stop recording. The microphone is always independent of the
-/// mode and is never disabled by a mode switch. The loaded selection derives the initial mode,
-/// so a restart shows the mode the saved sources actually represent.
+/// The Audio page's two layouts. "All PC audio" records one default system output; "Separate
+/// sources" records any explicit combination of devices and applications. Microphones always
+/// live in their own card and are never disabled by switching layouts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AudioMode {
     #[default]
     AllPcAudio,
-    Devices,
-    Apps,
+    Separate,
 }
 
 impl AudioMode {
+    pub const ALL: [Self; 2] = [Self::AllPcAudio, Self::Separate];
+    pub const LABELS: [&'static str; 2] = ["All PC audio", "Separate sources"];
+
     pub fn label(self) -> &'static str {
-        match self {
-            AudioMode::AllPcAudio => "All PC audio",
-            AudioMode::Devices => "Devices",
-            AudioMode::Apps => "Apps",
-        }
+        Self::LABELS[self.index()]
     }
 
-    /// Whether a non-microphone source kind belongs to this recording mode.
-    pub fn allows(self, kind: AudioSourceKind) -> bool {
+    pub fn index(self) -> usize {
         match self {
-            AudioMode::AllPcAudio => kind == AudioSourceKind::DefaultOutput,
-            AudioMode::Devices => matches!(
-                kind,
-                AudioSourceKind::DefaultOutput
-                    | AudioSourceKind::OutputMonitor
-                    | AudioSourceKind::Output
-            ),
-            AudioMode::Apps => kind == AudioSourceKind::Application,
+            Self::AllPcAudio => 0,
+            Self::Separate => 1,
         }
     }
 }
@@ -635,6 +626,8 @@ pub struct State {
     pub images: Option<ImageCache>,
     pub viewer_details: bool,
     pub viewer_fullscreen: bool,
+    /// Whether the viewer's audio-track dropdown is open above the timeline.
+    pub viewer_audio_menu: bool,
     /// Which trim edge is being dragged right now: `true` for the in point, `false` for out.
     pub viewer_trim_edge: Option<bool>,
     pub viewer_delete_confirm: bool,
@@ -647,6 +640,21 @@ pub struct State {
     /// preview because it needs per-track mixing.
     pub viewer_media: Option<rune::Player>,
     viewer_media_state: Option<rune::PlayerState>,
+    /// The viewer's playback tracks prepared without waveform peaks.
+    pub viewer_prepared: Option<PreparedClip>,
+    /// The mixer that plays the viewer's independent tracks while Rune's video plays muted.
+    viewer_audio: Option<ViewerAudio>,
+    /// Whether the mixer accepted playback and the native player's audio is muted.
+    viewer_audio_active: bool,
+    /// Whether the viewer mixer is currently playing.
+    viewer_audio_playing: bool,
+    /// Why per-track viewer playback fell back to the native player's default audio.
+    pub viewer_audio_error: Option<String>,
+    /// Whether the viewer asked the controller to prepare the clip's playback tracks.
+    viewer_playback_requested: bool,
+    /// The last edit model persisted for the viewer clip, used to save track mutes
+    /// without committing uncommitted trim handles.
+    viewer_saved_edits: Option<EditModel>,
     /// The viewer filmstrip, decoded in memory for this open viewer only.
     pub viewer_strip: Option<Filmstrip>,
     viewer_strip_generation: u64,
@@ -760,6 +768,7 @@ impl Default for State {
             images: None,
             viewer_details: false,
             viewer_fullscreen: false,
+            viewer_audio_menu: false,
             viewer_trim_edge: None,
             viewer_delete_confirm: false,
             viewer_scrub: None,
@@ -767,6 +776,13 @@ impl Default for State {
             viewer_controls_deadline: None,
             viewer_media: None,
             viewer_media_state: None,
+            viewer_prepared: None,
+            viewer_audio: None,
+            viewer_audio_active: false,
+            viewer_audio_playing: false,
+            viewer_audio_error: None,
+            viewer_playback_requested: false,
+            viewer_saved_edits: None,
             viewer_strip: None,
             viewer_save_dialog: false,
             viewer_copy_progress: None,
@@ -1298,18 +1314,21 @@ impl State {
         self.change_recording(RecordingChange::SaveSeconds(seconds));
     }
 
-    /// Switches the UI recording mode and makes the selection obey it.
+    /// Switches the Audio page layout and makes "All PC audio" obey its default-output rule.
     ///
-    /// System/application sources outside the chosen mode are disabled; microphones are never
-    /// touched. "All PC audio" also enables the default output when it is available, because
-    /// that is the only system source the mode records. The mode is authoritative: a hidden app
-    /// or device source cannot keep recording just because it was selected earlier.
+    /// "All PC audio" disables any selected non-microphone source other than the default
+    /// output and enables the default output when available. Microphones are never touched.
+    /// Switching to "Separate sources" leaves the explicit selection alone so the user can add
+    /// or remove any device or application in the unified source list.
     pub fn set_audio_mode(&mut self, mode: AudioMode) {
         self.audio_mode_initialized = true;
         if self.audio_mode == mode || !self.can_change_capture() {
             return;
         }
         self.audio_mode = mode;
+        if mode != AudioMode::AllPcAudio {
+            return;
+        }
         let (Some(defaults), Some(capabilities)) = (&self.defaults, &self.capabilities) else {
             return;
         };
@@ -1319,31 +1338,27 @@ impl State {
         let mut changes = Vec::new();
         for id in &defaults.capture.audio_source_ids {
             let Some(kind) = kind_of(id) else {
-                // A source that disappeared from capabilities has no known mode; keep it rather
-                // than silently discarding a selection.
                 continue;
             };
-            if is_microphone(kind) || mode.allows(kind) {
+            if is_microphone(kind) || kind == AudioSourceKind::DefaultOutput {
                 continue;
             }
             changes.push(RecordingChange::AudioSource { id: id.clone(), enabled: false });
         }
-        if mode == AudioMode::AllPcAudio {
-            for source in capabilities
-                .audio_sources
-                .iter()
-                .filter(|source| source.kind == AudioSourceKind::DefaultOutput)
-                .filter(|source| !defaults.capture.audio_source_ids.contains(&source.id))
-            {
-                changes.push(RecordingChange::AudioSource { id: source.id.clone(), enabled: true });
-            }
+        for source in capabilities
+            .audio_sources
+            .iter()
+            .filter(|source| source.kind == AudioSourceKind::DefaultOutput)
+            .filter(|source| !defaults.capture.audio_source_ids.contains(&source.id))
+        {
+            changes.push(RecordingChange::AudioSource { id: source.id.clone(), enabled: true });
         }
         self.change_recording_many(changes);
     }
 
-    /// Derives the starting mode from the saved explicit source selection. Runs once, when both
+    /// Derives the starting layout from the saved explicit source selection. Runs once, when both
     /// the defaults and the capabilities are first available; later capability refreshes never
-    /// override a mode the user chose.
+    /// override a layout the user chose.
     fn initialize_audio_mode(&mut self) {
         if self.audio_mode_initialized {
             return;
@@ -1352,33 +1367,20 @@ impl State {
             return;
         };
         let selected = &defaults.capture.audio_source_ids;
-        let kinds = selected.iter().filter_map(|id| {
-            capabilities.audio_sources.iter().find(|source| source.id == *id).map(|s| s.kind)
+        let separate = selected.iter().any(|id| {
+            capabilities.audio_sources.iter().find(|source| source.id == *id).is_some_and(
+                |source| {
+                    !is_microphone(source.kind) && source.kind != AudioSourceKind::DefaultOutput
+                },
+            )
         });
-        let mut any_app = false;
-        let mut any_device = false;
-        for kind in kinds {
-            if kind == AudioSourceKind::Application {
-                any_app = true;
-            } else if matches!(kind, AudioSourceKind::OutputMonitor | AudioSourceKind::Output) {
-                any_device = true;
-            }
-        }
-        self.audio_mode = if any_app {
-            AudioMode::Apps
-        } else if any_device {
-            AudioMode::Devices
-        } else {
-            AudioMode::AllPcAudio
-        };
+        self.audio_mode = if separate { AudioMode::Separate } else { AudioMode::AllPcAudio };
         self.audio_mode_initialized = true;
     }
 
-    /// Toggles one source without changing the recording mode.
+    /// Toggles one source without changing the Audio page layout.
     ///
-    /// The mode is authoritative for hidden system/application sources, but a source that is
-    /// visible in the active mode list can always be toggled. Microphone changes are independent
-    /// of the mode and use their own controls.
+    /// Microphone changes are independent of the layout and use their own controls.
     pub fn toggle_audio_source(&mut self, id: String, enabled: bool, _kind: AudioSourceKind) {
         if !self.can_change_capture() {
             return;
@@ -1875,7 +1877,8 @@ impl State {
                 self.viewer_waker.clone(),
             ));
         }
-        // Trim editing only needs the tiny saved edit model; no editor media preparation.
+        // Trim edits stay tiny; the viewer reads the saved model first and requests cached
+        // playback tracks on first play, so browsing clips never extracts audio.
         // Offline viewers still play the file and show the filmstrip.
         if self.connection == Connection::Ready
             && self.actions.is_some()
@@ -1885,8 +1888,26 @@ impl State {
         }
     }
 
+    /// Asks for the viewer's playback tracks when playback first needs them. The native player
+    /// keeps using the default audio track until the mixer is ready.
+    fn request_viewer_playback(&mut self) {
+        if self.viewer_prepared.is_some()
+            || self.viewer_playback_requested
+            || self.viewer_audio_error.is_some()
+        {
+            return;
+        }
+        if self.connection == Connection::Ready
+            && self.actions.is_some()
+            && let Some(id) = self.selected_clip.clone()
+        {
+            self.viewer_playback_requested = true;
+            self.send(Action::PrepareViewerPlayback(id), None);
+        }
+    }
+
     /// Opens the saved file in Rune's native player. Audio starts at the viewer's volume and
-    /// uses the clip's default mix track.
+    /// uses the clip's default mix track until the viewer track mixer is ready.
     fn open_native_viewer(&mut self) {
         self.viewer_media = None;
         self.viewer_media_state = None;
@@ -1899,6 +1920,88 @@ impl State {
         }
         self.viewer_media_state = Some(player.state());
         self.viewer_media = Some(player);
+    }
+
+    fn reset_viewer_track_playback(&mut self) {
+        self.viewer_prepared = None;
+        self.viewer_audio = None;
+        self.viewer_audio_active = false;
+        self.viewer_audio_playing = false;
+        self.viewer_audio_error = None;
+        self.viewer_playback_requested = false;
+        self.viewer_saved_edits = None;
+    }
+
+    /// Creates the viewer's track mixer from prepared playback tracks.
+    fn attach_viewer_audio(&mut self, clip: PreparedClip) {
+        let tracks = self
+            .edits
+            .as_ref()
+            .filter(|edits| edits.clip_id == clip.clip_id)
+            .map(|edits| edits.tracks.clone())
+            .unwrap_or_default();
+        let volume = if self.preview_muted { 0.0 } else { f32::from(self.viewer_volume) / 100.0 };
+        let has_tracks = !clip.tracks.is_empty();
+        self.viewer_prepared = Some(clip.clone());
+        self.viewer_audio = None;
+        self.viewer_audio_active = false;
+        self.viewer_audio_playing = false;
+        self.viewer_audio_error = None;
+        self.viewer_playback_requested = true;
+        if has_tracks {
+            self.viewer_audio = Some(ViewerAudio::open(clip, tracks, volume));
+        }
+    }
+
+    /// Applies the viewer's current volume and mute state to the native player and track mixer.
+    fn sync_viewer_audio_volume(&mut self) {
+        let volume = if self.preview_muted { 0.0 } else { f32::from(self.viewer_volume) / 100.0 };
+        if let Some(audio) = &self.viewer_audio {
+            audio.set_volume(volume);
+        }
+        if let Some(player) = &self.viewer_media {
+            if self.viewer_audio_active {
+                // The mixer owns audible playback; the native player keeps its video clock.
+                player.set_muted(true);
+            } else {
+                player.set_volume(f32::from(self.viewer_volume) / 100.0);
+                player.set_muted(self.preview_muted);
+            }
+        }
+    }
+
+    /// Starts the track mixer at a playhead position, applying the current edits first.
+    fn start_viewer_audio_at(&mut self, seconds: f64) {
+        if !self.viewer_audio_active {
+            return;
+        }
+        let tracks = self
+            .edits
+            .as_ref()
+            .filter(|edits| self.selected_clip.as_deref() == Some(edits.clip_id.as_str()))
+            .map(|edits| edits.tracks.clone());
+        if let Some(audio) = &self.viewer_audio {
+            if let Some(tracks) = tracks.as_deref() {
+                audio.mix(tracks);
+            }
+            audio.play_at(seconds.max(0.0));
+        }
+        self.viewer_audio_playing = true;
+    }
+
+    fn pause_viewer_audio(&mut self) {
+        if let Some(audio) = &self.viewer_audio {
+            audio.pause();
+        }
+        self.viewer_audio_playing = false;
+    }
+
+    fn seek_viewer_audio(&mut self, seconds: f64) {
+        if self.viewer_audio_active
+            && let Some(audio) = &self.viewer_audio
+        {
+            audio.seek(seconds);
+        }
     }
 
     pub fn back_to_library(&mut self, tx: &mut rune::Tx) {
@@ -1921,6 +2024,7 @@ impl State {
 
     pub fn toggle_viewer_fullscreen(&mut self, tx: &mut rune::Tx) {
         self.viewer_fullscreen = !self.viewer_fullscreen;
+        self.viewer_audio_menu = false;
         self.viewer_trim_edge = None;
         self.viewer_scrub = None;
         self.close_recording_menu();
@@ -1930,18 +2034,28 @@ impl State {
         tx.focus("viewer-fullscreen", false);
     }
 
+    pub fn toggle_viewer_audio_menu(&mut self) {
+        self.viewer_audio_menu = !self.viewer_audio_menu;
+    }
+
+    pub fn close_viewer_audio_menu(&mut self) {
+        self.viewer_audio_menu = false;
+    }
+
     pub fn edit_clip(&mut self) {
         if let Some(id) = self.selected_clip.clone() {
             self.preview_generation = 0;
             self.preview_muted = false;
             self.persist_edits = true;
+            self.viewer_audio_menu = false;
             self.viewer_media = None;
             self.viewer_media_state = None;
+            self.reset_viewer_track_playback();
             self.viewer_strip = None;
             self.viewer_strip_generation = 0;
             self.view = View::Editor;
-            // The viewer already prepared the tracks when it opened; reuse them instead of
-            // extracting the same audio a second time.
+            // The editor request computes waveforms and reuses the cached WAV tracks the
+            // viewer prepared for per-track playback.
             if self.prepared.is_none() {
                 self.preview = None;
                 self.send(Action::OpenClip(id), self.pending);
@@ -1959,7 +2073,15 @@ impl State {
     pub fn retry_viewer(&mut self) {
         if self.selected().is_some() {
             self.viewer_scrub = None;
+            self.viewer_audio = None;
+            self.viewer_audio_active = false;
+            self.viewer_audio_playing = false;
+            self.viewer_audio_error = None;
+            self.viewer_playback_requested = self.viewer_prepared.is_some();
             self.open_native_viewer();
+            if let Some(prepared) = self.viewer_prepared.clone() {
+                self.attach_viewer_audio(prepared);
+            }
         }
     }
 
@@ -1992,10 +2114,20 @@ impl State {
         let Some(edits) = &self.edits else { return };
         let edge = if start { edits.trim_start } else { edits.trim_end };
         self.viewer_scrub = Some(edge);
+        // Trimming is a still-frame operation: pause so the playhead stays on the handle.
+        self.pause_viewer_audio();
+        self.seek_viewer_audio(edge);
         if let Some(player) = &self.viewer_media {
-            // Trimming is a still-frame operation: pause so the playhead stays on the handle.
             player.pause();
             player.seek_fast(edge);
+        }
+    }
+
+    /// Seeks the still frame and track mixer while dragging the viewer scrubber.
+    pub fn scrub_viewer_fast(&mut self, seconds: f64) {
+        self.seek_viewer_audio(seconds);
+        if let Some(player) = &self.viewer_media {
+            player.seek_fast(seconds);
         }
     }
 
@@ -2081,6 +2213,7 @@ impl State {
             if let Some(player) = &self.viewer_media {
                 player.pause();
             }
+            self.pause_viewer_audio();
         } else {
             self.show_toast(tx, "Could not start updating the clip.", true);
         }
@@ -2103,6 +2236,7 @@ impl State {
             if let Some(player) = &self.viewer_media {
                 player.pause();
             }
+            self.pause_viewer_audio();
         } else {
             self.show_toast(tx, "Could not start creating the new clip.", true);
         }
@@ -2112,10 +2246,7 @@ impl State {
         self.viewer_volume = volume.min(100);
         // Zero volume is muted; raising it again unmutes so the slider and icon stay in sync.
         self.preview_muted = self.viewer_volume == 0;
-        if let Some(player) = &self.viewer_media {
-            player.set_volume(f32::from(self.viewer_volume) / 100.0);
-            player.set_muted(self.preview_muted);
-        }
+        self.sync_viewer_audio_volume();
         self.update_preview_mix();
     }
 
@@ -2182,9 +2313,11 @@ impl State {
         self.stop_hover_preview();
         self.viewer_details = false;
         self.viewer_fullscreen = false;
+        self.viewer_audio_menu = false;
         self.viewer_scrub = None;
         self.viewer_media = None;
         self.viewer_media_state = None;
+        self.reset_viewer_track_playback();
         self.viewer_strip = None;
         self.viewer_strip_generation = 0;
         self.open_on_load = false;
@@ -2208,26 +2341,36 @@ impl State {
 
     /// Starts or stops the preview.
     pub fn toggle_play(&mut self) {
-        if self.view == View::Viewer {
+        if self.view == View::Viewer && self.viewer_media.is_some() {
             let bounds = self.viewer_trim_bounds();
             let position = self.playhead();
-            if let Some(player) = &self.viewer_media {
-                if player.is_playing() {
+            let playing = self.viewer_media.as_ref().is_some_and(|player| player.is_playing());
+            if playing {
+                if let Some(player) = &self.viewer_media {
                     player.pause();
-                } else {
-                    if let Some((start, end)) = bounds
-                        && (position < start - 0.01 || position >= end - 0.01)
-                    {
-                        self.viewer_scrub = Some(start);
-                        player.seek(start);
+                }
+                self.pause_viewer_audio();
+            } else {
+                let mut start = position;
+                if let Some((start_bound, end_bound)) = bounds
+                    && (position < start_bound - 0.01 || position >= end_bound - 0.01)
+                {
+                    self.viewer_scrub = Some(start_bound);
+                    start = start_bound;
+                    if let Some(player) = &self.viewer_media {
+                        player.seek(start_bound);
                     }
+                }
+                if let Some(player) = &self.viewer_media {
                     player.play();
                 }
-                self.viewer_media_state = Some(player.state());
-                self.viewer_controls_shown = true;
-                self.viewer_controls_deadline = None;
-                return;
+                self.request_viewer_playback();
+                self.start_viewer_audio_at(start);
             }
+            self.viewer_media_state = self.viewer_media.as_ref().map(|player| player.state());
+            self.viewer_controls_shown = true;
+            self.viewer_controls_deadline = None;
+            return;
         }
         let Some(preview) = &self.preview else { return };
         if preview.playing() {
@@ -2241,12 +2384,13 @@ impl State {
     pub fn seek(&mut self, seconds: f64) {
         let seconds =
             if self.view == View::Viewer { self.clamp_viewer_position(seconds) } else { seconds };
-        if self.view == View::Viewer
-            && let Some(player) = &self.viewer_media
-        {
+        if self.view == View::Viewer && self.viewer_media.is_some() {
             // Keep the requested position visible until the native player reports the seek.
             self.viewer_scrub = Some(seconds);
-            player.seek(seconds);
+            if let Some(player) = &self.viewer_media {
+                player.seek(seconds);
+            }
+            self.seek_viewer_audio(seconds);
             return;
         }
         if let Some(preview) = &self.preview {
@@ -2288,6 +2432,47 @@ impl State {
         });
     }
 
+    /// Toggles one track in the viewer and persists the track mute without committing any
+    /// pending viewer trim handles. The clip keeps playing with the new mix immediately.
+    pub fn toggle_viewer_track_mute(&mut self, stream_index: u32) {
+        if self.view != View::Viewer {
+            return;
+        }
+        let Some(current) = self.edits.clone() else { return };
+        if self.selected_clip.as_deref() != Some(current.clip_id.as_str()) {
+            return;
+        }
+        let Some(position) = current.tracks.iter().position(|t| t.stream_index == stream_index)
+        else {
+            return;
+        };
+        let mut next = current.clone();
+        next.tracks[position].muted = !next.tracks[position].muted;
+        next.version = current.version.saturating_add(1);
+
+        let mut saved =
+            self.viewer_saved_edits.clone().filter(|saved| saved.clip_id == current.clip_id);
+        if let Some(saved) = saved.as_mut() {
+            if let Some(track) = saved.tracks.iter_mut().find(|t| t.stream_index == stream_index) {
+                track.muted = next.tracks[position].muted;
+            } else {
+                saved.tracks = next.tracks.clone();
+            }
+            saved.version = saved.version.saturating_add(1);
+        } else {
+            saved = Some(next.clone());
+        }
+        if let Some(saved) = &saved
+            && let Some(video) = self.current_video_path()
+            && let Err(error) = edit_helpers::save(saved, &video)
+        {
+            self.notice = Some(Notice::error(format!("Could not save edits: {error:#}")));
+        }
+        self.viewer_saved_edits = saved;
+        self.edits = Some(next);
+        self.update_preview_mix();
+    }
+
     pub fn adjust_gain(&mut self, stream_index: u32, delta: f64) {
         self.change_edits(|edits| {
             if let Some(track) = edits.tracks.iter_mut().find(|t| t.stream_index == stream_index) {
@@ -2305,10 +2490,7 @@ impl State {
         } else {
             self.preview_muted = true;
         }
-        if let Some(player) = &self.viewer_media {
-            player.set_muted(self.preview_muted);
-            player.set_volume(f32::from(self.viewer_volume) / 100.0);
-        }
+        self.sync_viewer_audio_volume();
         self.update_preview_mix();
     }
 
@@ -2361,8 +2543,14 @@ impl State {
 
     fn update_preview_mix(&self) {
         if self.view == View::Viewer {
-            // The native viewer player owns audio. The custom preview stays paused and only
-            // supplies the timeline frames.
+            // The viewer mixer plays the independent tracks while Rune's video keeps its own
+            // clock; the custom preview stays paused and only supplies timeline frames.
+            if let Some(edits) = &self.edits
+                && self.selected_clip.as_deref() == Some(edits.clip_id.as_str())
+                && let Some(audio) = &self.viewer_audio
+            {
+                audio.mix(&edits.tracks);
+            }
             if self.viewer_media.is_some() {
                 return;
             }
@@ -2518,15 +2706,25 @@ impl State {
                 self.viewer_controls_deadline = None;
             }
         }
-        if let Some((_, end)) = self.viewer_trim_bounds()
-            && let Some(player) = &self.viewer_media
-            && player.is_playing()
-            && player.time() >= end
-        {
-            player.pause();
-            player.seek(end);
+        let trim_end = self.viewer_trim_bounds().map(|(_, end)| end).filter(|end| {
+            self.viewer_media
+                .as_ref()
+                .is_some_and(|player| player.is_playing() && player.time() >= *end)
+        });
+        if let Some(end) = trim_end {
+            if let Some(player) = &self.viewer_media {
+                player.pause();
+                player.seek(end);
+            }
+            self.viewer_media_state = self.viewer_media.as_ref().map(|player| player.state());
+            if self.viewer_audio_active
+                && let Some(audio) = &self.viewer_audio
+            {
+                audio.pause();
+                audio.seek(end);
+            }
+            self.viewer_audio_playing = false;
             self.viewer_scrub = Some(end);
-            self.viewer_media_state = Some(player.state());
         }
         if self.viewer_media.as_ref().is_some_and(|player| !player.is_seeking())
             && let Some(target) = self.viewer_scrub
@@ -2535,6 +2733,7 @@ impl State {
         {
             self.viewer_scrub = None;
         }
+        let viewer_audio_changed = self.tick_viewer_audio();
         let strip_generation = self.viewer_strip.as_ref().map_or(0, Filmstrip::generation);
         let strip_changed = strip_generation != self.viewer_strip_generation;
         self.viewer_strip_generation = strip_generation;
@@ -2546,6 +2745,7 @@ impl State {
             || hover_changed
             || native_changed
             || native_playing
+            || viewer_audio_changed
             || strip_changed;
         let Some(preview) = &self.preview else { return base };
         let generation = preview.generation();
@@ -2554,6 +2754,67 @@ impl State {
         }
         self.preview_generation = generation;
         true
+    }
+
+    /// Activates the track mixer once its output stream opens and keeps it in step with Rune's
+    /// native video clock. If the mixer stopped, the native player's default audio takes over.
+    fn tick_viewer_audio(&mut self) -> bool {
+        if self.view != View::Viewer || self.viewer_media.is_none() {
+            return false;
+        }
+        if let Some(error) = self.viewer_audio.as_ref().and_then(ViewerAudio::error) {
+            if self.viewer_audio_error.as_deref() != Some(error.as_str()) {
+                self.viewer_audio_error = Some(error);
+            }
+            self.viewer_audio = None;
+            self.viewer_audio_active = false;
+            self.viewer_audio_playing = false;
+            if let Some(player) = &self.viewer_media {
+                player.set_volume(f32::from(self.viewer_volume) / 100.0);
+                player.set_muted(self.preview_muted);
+            }
+            return true;
+        }
+        let mut changed = false;
+        if !self.viewer_audio_active && self.viewer_audio.as_ref().is_some_and(ViewerAudio::ready) {
+            self.viewer_audio_active = true;
+            if let Some(player) = &self.viewer_media {
+                player.set_muted(true);
+            }
+            changed = true;
+            let start = self
+                .viewer_media
+                .as_ref()
+                .filter(|player| player.is_playing() && !player.is_seeking())
+                .map(|player| player.time());
+            if let Some(seconds) = start {
+                self.start_viewer_audio_at(seconds);
+            }
+        }
+        if !self.viewer_audio_active {
+            return changed;
+        }
+        let native_playing = self.viewer_media.as_ref().is_some_and(|player| player.is_playing());
+        let seeking = self.viewer_media.as_ref().is_some_and(|player| player.is_seeking());
+        let native_time = self.viewer_media.as_ref().map(|player| player.time()).unwrap_or(0.0);
+        if native_playing && !seeking {
+            if !self.viewer_audio_playing {
+                self.start_viewer_audio_at(native_time);
+                changed = true;
+            } else if let Some(position) =
+                self.viewer_audio.as_ref().and_then(ViewerAudio::position)
+                && (position - native_time).abs() > 0.25
+            {
+                if let Some(audio) = &self.viewer_audio {
+                    audio.seek(native_time);
+                }
+                changed = true;
+            }
+        } else if !native_playing && self.viewer_audio_playing {
+            self.pause_viewer_audio();
+            changed = true;
+        }
+        changed
     }
 
     /// Applies one controller update. Returns whether the view needs a new frame.
@@ -2741,9 +3002,11 @@ impl State {
                 if self.view != View::Viewer || self.selected_clip.as_deref() != Some(&clip_id) {
                     return false;
                 }
-                self.edits = Some(edits);
+                self.edits = Some(edits.clone());
+                self.viewer_saved_edits = Some(edits);
                 self.persist_edits = false;
                 self.viewer_trim_dirty = false;
+                self.update_preview_mix();
                 true
             }
             Update::Prepared(clip) => {
@@ -2757,6 +3020,22 @@ impl State {
                 self.prepared = Some(clip);
                 self.preview_generation = 0;
                 self.update_preview_mix();
+                true
+            }
+            Update::ViewerPrepared(clip) => {
+                if self.view != View::Viewer || self.selected_clip.as_deref() != Some(&clip.clip_id)
+                {
+                    return false;
+                }
+                self.attach_viewer_audio(clip);
+                self.update_preview_mix();
+                true
+            }
+            Update::ViewerPrepareFailed { clip_id, message } => {
+                if self.view != View::Viewer || self.selected_clip.as_deref() != Some(&clip_id) {
+                    return false;
+                }
+                self.viewer_audio_error = Some(message);
                 true
             }
             Update::PrepareFailed { clip_id, message } => {
@@ -3212,6 +3491,12 @@ pub enum Update {
         edits: EditModel,
     },
     Prepared(PreparedClip),
+    /// Independent playback tracks for the viewer, without waveform peaks.
+    ViewerPrepared(PreparedClip),
+    ViewerPrepareFailed {
+        clip_id: String,
+        message: String,
+    },
     /// A still of a clip, as a path the view loads.
     Thumbnail {
         clip_id: String,
@@ -3252,6 +3537,7 @@ impl Update {
             Reply::SessionSaved { result } => Some(Update::Saved(result)),
             Reply::ClipEdits { clip_id, edits } => Some(Update::ClipEdits { clip_id, edits }),
             Reply::ClipPrepared { clip } => Some(Update::Prepared(clip)),
+            Reply::ClipPlayback { clip } => Some(Update::ViewerPrepared(clip)),
             Reply::Thumbnail { clip_id, path } => Some(Update::Thumbnail { clip_id, path }),
             Reply::Error { message } => Some(Update::Error(message)),
             Reply::Stopped => None,

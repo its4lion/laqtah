@@ -11,8 +11,8 @@ use crate::state::{
     relative_time,
 };
 use laqtah_contract::{
-    CaptureMode, CaptureStatus, ClipSummary, EditModel, MemoryInfo, PreparedClip, PreparedTrack,
-    Quality, RecordingChange, ReplayStorage, VideoCodec, VideoEncoder,
+    CaptureStatus, ClipSummary, EditModel, MemoryInfo, PreparedClip, PreparedTrack, Quality,
+    RecordingChange, ReplayStorage, VideoCodec, VideoEncoder,
 };
 use laqtah_media::edits::MIN_TRIM_SECONDS;
 use laqtah_storage::appearance::{AppearanceMode, MotionChoice, PalettePreset, ThemeChoice};
@@ -32,6 +32,9 @@ const DISPLAY: TextStyle = TextStyle::new(27.0, 700.0);
 const HEADING: TextStyle = TextStyle::new(19.0, 650.0);
 const SUBTITLE: TextStyle = TextStyle::new(13.5, 450.0);
 const CAPTION: TextStyle = TextStyle::new(11.5, 500.0);
+const SETTINGS_HINT: TextStyle = TextStyle::new(12.0, 450.0);
+const SETTINGS_STAT: TextStyle = TextStyle::new(14.0, 550.0);
+const SETTINGS_MEMORY: TextStyle = TextStyle::new(20.0, 650.0);
 const NAV_WIDTH: f32 = 64.0;
 const MONO: TextStyle = TextStyle::new(12.0, 550.0);
 static ICON_PLAY: Icon = Icon {
@@ -56,6 +59,11 @@ static ICON_MUTED: Icon = Icon {
 };
 const VIEWER_SCRIM: f32 = 112.0;
 const VIEWER_TIMELINE_HEIGHT: f32 = 52.0;
+/// Side breathing room for the ruler, filmstrip and its outside trim caps.
+const VIEWER_TIMELINE_PADDING: f32 = 28.0;
+const VIEWER_RULER_HEIGHT: f32 = 25.0;
+const VIEWER_RULER_GAP: f32 = 4.0;
+const VIEWER_PLAYHEAD_WIDTH: f32 = 4.0;
 const VIEWER_TRIM_RAIL: f32 = 4.0;
 const VIEWER_TRIM_CAP: f32 = 14.0;
 const VIEWER_SCRIM_STOPS: [(f32, f32); 16] = [
@@ -98,6 +106,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = *assets.page;
     let kit = assets.kit;
     let compact = cx.window_layout_with("workspace", |rect| rect[2] < 860.0).unwrap_or(false);
+    let wide_settings =
+        cx.window_layout_with("workspace", |rect| rect[2] >= 1020.0).unwrap_or(false);
     let columns = cx.window_layout_with("workspace", |rect| library_columns(rect[2])).unwrap_or(3);
     let mut overlays = Vec::new();
     let body = if let Some(step) = s.onboarding {
@@ -108,7 +118,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 library(&t, kit, s, columns, &mut overlays, reduced_motion)
             }
             View::Editor => editor(&t, kit, s),
-            View::Settings => settings(&t, kit, s, &mut overlays),
+            View::Settings => settings(&t, kit, s, &mut overlays, wide_settings),
         }
     };
     let mut workspace = el().key("workspace").grow(1.0).min_w(0.0).h_full().child(body);
@@ -158,6 +168,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         overlays.push(region.build(kit));
     }
     if s.view == View::Viewer {
+        if !s.viewer_fullscreen
+            && s.viewer_audio_menu
+            && let Some(clip) = s.selected()
+        {
+            viewer_audio_dropdown(&t, kit, s, clip, &mut overlays);
+        }
         if s.viewer_save_dialog {
             viewer_save_trim_dialog(kit, &mut overlays);
         }
@@ -534,6 +550,167 @@ fn inspector_location_fact(t: &tok::Theme, kit: &Kit, clip: &ClipSummary) -> El 
         ))
 }
 
+fn viewer_audio_tracks(s: &State, clip: &ClipSummary) -> Vec<(Option<u32>, String)> {
+    let edits = s.edits.as_ref().filter(|edits| edits.clip_id == clip.clip_id);
+    let prepared = s.viewer_prepared.as_ref().filter(|prepared| prepared.clip_id == clip.clip_id);
+    if let Some(edits) = edits {
+        return edits
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(position, track)| {
+                let label = prepared
+                    .and_then(|prepared| {
+                        prepared.tracks.iter().find(|t| t.stream_index == track.stream_index)
+                    })
+                    .map(|track| track.label.clone())
+                    .or_else(|| clip.audio_labels.get(position).cloned())
+                    .unwrap_or_else(|| format!("Audio {}", track.stream_index));
+                (Some(track.stream_index), label)
+            })
+            .collect();
+    }
+    if let Some(prepared) = prepared {
+        return prepared.tracks.iter().map(|track| (None, track.label.clone())).collect();
+    }
+    clip.audio_labels.iter().map(|label| (None, label.clone())).collect()
+}
+
+fn viewer_audio_menu_panel(t: &tok::Theme, s: &State, clip: &ClipSummary) -> El {
+    let tracks = viewer_audio_tracks(s, clip);
+    let edits = s.edits.as_ref().filter(|edits| edits.clip_id == clip.clip_id);
+    let mut panel = col()
+        .key("viewer-audio-menu")
+        .w_full()
+        .gap(2.0)
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_viewer_audio_menu())
+        .child(
+            row()
+                .w_full()
+                .px(6.0)
+                .pb(3.0)
+                .child(text("AUDIO").font(CAPTION).color(t.text_secondary)),
+        );
+    for (position, (stream_index, label)) in tracks.into_iter().enumerate() {
+        let mute = stream_index.and_then(|index| {
+            edits
+                .and_then(|edits| edits.tracks.iter().find(|track| track.stream_index == index))
+                .map(|track| (index, track.muted))
+        });
+        let muted = mute.is_some_and(|(_, muted)| muted);
+        let key = match mute {
+            Some((index, _)) => format!("viewer-track-mute-{index}"),
+            None => format!("viewer-track-mute-label-{position}"),
+        };
+        let action_index = mute.map(|(index, _)| index).unwrap_or_default();
+        let help = if mute.is_some() {
+            format!("{} {label}", if muted { "Unmute" } else { "Mute" })
+        } else {
+            "Audio tracks load from the recorder".into()
+        };
+        let mut row_el =
+            row().key(key).w_full().gap(8.0).center_y().px(6.0).py(5.0).radius(tok::radius::SM);
+        if mute.is_some() {
+            row_el = row_el
+                .role("button")
+                .label(help.clone())
+                .help(help)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .hover(t.hover)
+                .press(t.press)
+                .on_press(move |s: &mut State| s.toggle_viewer_track_mute(action_index));
+        } else {
+            row_el = row_el.opacity(0.55);
+        }
+        let mut badge = el().size(26.0, 26.0).center().radius(tok::radius::SM);
+        if muted {
+            badge = badge
+                .fill(t.control_off)
+                .child(rune::icon(&ICON_MUTED, 16.0).color(t.text_secondary).a11y_hidden());
+        } else {
+            badge = badge.child(rune::icon(&ICON_VOLUME, 16.0).color(t.text).a11y_hidden());
+        }
+        panel = panel.child(
+            row_el.child(badge).child(
+                text(label)
+                    .font(type_::BODY)
+                    .color(if muted { t.text_secondary } else { t.text })
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            ),
+        );
+    }
+    if s.viewer_audio_error.is_some() {
+        panel = panel.child(
+            text("Direct track playback is unavailable; using default audio.")
+                .font(CAPTION)
+                .color(t.text_secondary)
+                .wrap()
+                .key("viewer-audio-error")
+                .px(6.0)
+                .pt(4.0),
+        );
+    } else if edits.is_none() {
+        let message = if s.connection == Connection::Ready {
+            "Loading audio tracks…"
+        } else {
+            "Connect to the recorder to change audio tracks."
+        };
+        panel = panel.child(
+            text(message)
+                .font(CAPTION)
+                .color(t.text_secondary)
+                .wrap()
+                .key("viewer-audio-hint")
+                .px(6.0)
+                .pt(4.0),
+        );
+    }
+    panel
+}
+
+fn viewer_audio_trigger(kit: &Kit, s: &State, clip: &ClipSummary) -> El {
+    if viewer_audio_tracks(s, clip).is_empty() {
+        return el();
+    }
+    Button::new("Audio tracks")
+        .help("Mute audio tracks")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Regular)
+        .leading_with(|ink| rune::icon(&ICON_VOLUME, 16.0).color(ink).a11y_hidden())
+        .label_with(|font, ink| text("Audio").font(font).color(ink))
+        .trailing_with(|ink| {
+            rune::icon(&rune_kit::glyphs::CHEVRON_DOWN, 12.0).color(ink).a11y_hidden()
+        })
+        .expanded(s.viewer_audio_menu)
+        .on_press(State::toggle_viewer_audio_menu)
+        .build(kit)
+        .key("viewer-audio-trigger")
+}
+
+fn viewer_audio_dropdown(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    clip: &ClipSummary,
+    overlays: &mut Vec<El>,
+) {
+    let panel = viewer_audio_menu_panel(t, s, clip);
+    rune_kit::Popover::new("viewer-audio-menu")
+        .anchor_key("viewer-audio-trigger")
+        .label("Audio tracks")
+        .placement(rune_kit::Placement::TopStart)
+        .gutter(6.0)
+        .padding(8.0)
+        .width(280.0)
+        .open(true)
+        .on_close(State::close_viewer_audio_menu)
+        .child(panel)
+        .build_overlay(kit, overlays);
+}
+
 fn inspector_delete_row(t: &tok::Theme, kit: &Kit, s: &State) -> El {
     let mut content = col().w_full().px(14.0).pt(10.0).pb(12.0).gap(8.0);
     if s.viewer_delete_confirm {
@@ -704,14 +881,33 @@ fn viewer_player(
     let mut panel = col()
         .key("viewer-trim-panel")
         .w_full()
-        .px(14.0)
+        .px(VIEWER_TIMELINE_PADDING)
         .pt(8.0)
         .pb(10.0)
         .gap(4.0)
         .fill(t.card)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.card_border)
         .on_press(|_: &mut State| {});
-    panel = panel.child(viewer_timeline(t, kit, s, cx, clip, position, ready));
+    let mut toolbar = row()
+        .key("viewer-timeline-toolbar")
+        .w_full()
+        .h(34.0)
+        .center_y()
+        .gap(8.0)
+        .child(viewer_audio_trigger(kit, s, clip));
+    if !trimming {
+        toolbar = toolbar.child(viewer_footer_actions(kit, s));
+    }
+    panel = panel
+        .child(toolbar)
+        .child(
+            el().key("viewer-timeline-divider")
+                .w_full()
+                .h(1.0)
+                .fill(t.text.alpha(0.14))
+                .a11y_hidden(),
+        )
+        .child(viewer_timeline(t, kit, s, cx, clip, position, ready));
     if trimming {
         let (edge, fraction, is_start) = match (s.viewer_trim_edge, s.edits.as_ref()) {
             (Some(is_start), Some(edits)) => {
@@ -722,8 +918,6 @@ fn viewer_player(
             _ => (position, 0.0, true),
         };
         panel = panel.child(viewer_trim_time(kit, edge, fraction, is_start));
-    } else {
-        panel = panel.child(viewer_footer_actions(kit, s));
     }
     let footer = col().key("viewer-player-footer").w_full().child(panel);
     col()
@@ -763,7 +957,7 @@ fn trim_time_label(seconds: f64) -> String {
 
 fn viewer_footer_actions(kit: &Kit, s: &State) -> El {
     let mut actions =
-        row().key("viewer-footer-actions").w_full().h(34.0).gap(8.0).center_y().child(
+        row().key("viewer-footer-actions").grow(1.0).justify_end().gap(8.0).center_y().child(
             Button::new("Open in Editor")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
@@ -773,7 +967,6 @@ fn viewer_footer_actions(kit: &Kit, s: &State) -> El {
                 .build(kit)
                 .key("viewer-edit"),
         );
-    actions = actions.child(el().grow(1.0));
     if s.viewer_trim_dirty {
         actions = actions.child(
             Button::new("Save trim")
@@ -2311,14 +2504,35 @@ fn viewer_timeline(
             );
         }
     }
-    let marker = row()
+    let playhead_x = fraction * lane_width;
+    let line_x = (playhead_x - VIEWER_PLAYHEAD_WIDTH / 2.0)
+        .clamp(0.0, (lane_width - VIEWER_PLAYHEAD_WIDTH).max(0.0));
+    let knob_width = 10.0;
+    let knob_x = (playhead_x - knob_width / 2.0).clamp(0.0, (lane_width - knob_width).max(0.0));
+    let playhead_offset = -VIEWER_RULER_GAP;
+    let playhead_height = VIEWER_RULER_GAP + VIEWER_TIMELINE_HEIGHT;
+    // The timeline playhead is a thick accent line with a top handle over the filmstrip.
+    let marker = el()
         .key("viewer-playhead")
-        .absolute(0.0, 0.0)
+        .absolute(0.0, playhead_offset)
         .w_full()
-        .h_full()
-        .child(el().grow(fraction))
-        .child(el().key("timeline-playhead").w(2.0).h_full().fill(kit.c.text_accent))
-        .child(el().grow(1.0 - fraction));
+        .h(playhead_height)
+        .child(
+            el().key("timeline-playhead")
+                .absolute(line_x, 0.0)
+                .w(VIEWER_PLAYHEAD_WIDTH)
+                .h_full()
+                .radius(VIEWER_PLAYHEAD_WIDTH / 2.0)
+                .fill(kit.c.text_accent),
+        )
+        .child(
+            el().key("timeline-playhead-knob")
+                .absolute(knob_x, 0.0)
+                .w(knob_width)
+                .h(10.0)
+                .radius(3.0)
+                .fill(kit.c.text_accent),
+        );
     // White rails run outside the filmstrip (top and bottom) between the two end caps,
     // forming a rounded casing around the selected image instead of drawing over it.
     let trim_frame = if s.edits.is_some() && duration > 0.0 && selection_px > 0.0 {
@@ -2432,9 +2646,9 @@ fn viewer_timeline(
     let ruler = el()
         .key("viewer-timeline-ruler")
         .w_full()
-        .h(25.0)
+        .h(VIEWER_RULER_HEIGHT)
         .child(col().w_full().h_full().gap(3.0).child(labels).child(ticks));
-    col().key("viewer-timeline").w_full().gap(4.0).child(ruler).child(strip)
+    col().key("viewer-timeline").w_full().gap(VIEWER_RULER_GAP).child(ruler).child(strip)
 }
 
 /// Number of aspect-matched filmstrip cells that fit across the lane. A 16:9 clip in the
@@ -2618,10 +2832,8 @@ fn viewer_scrubber(
                     }
                 } else {
                     s.viewer_scrub = Some(seconds);
-                    if s.view == View::Viewer
-                        && let Some(player) = &s.viewer_media
-                    {
-                        player.seek_fast(seconds);
+                    if s.view == View::Viewer && s.viewer_media.is_some() {
+                        s.scrub_viewer_fast(seconds);
                     }
                 }
             });
@@ -3439,6 +3651,10 @@ fn settings_group(t: &tok::Theme, title: &str, rows: impl IntoIterator<Item = El
         }
         card = card.child(setting);
     }
+    settings_group_card(t, title, card)
+}
+
+fn settings_group_card(t: &tok::Theme, title: &str, card: El) -> El {
     col()
         .gap(6.0)
         .child(text(title).font(type_::SECTION).color(t.text_secondary).px(12.0))
@@ -3465,7 +3681,13 @@ fn settings_message(message: &str, color: Color) -> El {
     text(message).font(type_::BODY).color(color).wrap().padding(12.0)
 }
 
-fn recording_settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+fn recording_settings(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    overlays: &mut Vec<El>,
+    wide: bool,
+) -> El {
     let (Some(defaults), Some(caps)) = (&s.defaults, &s.capabilities) else {
         let message = if s.connection == Connection::Offline {
             "Connect to the recorder to change recording settings."
@@ -3476,80 +3698,34 @@ fn recording_settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<E
     };
     let capture = &defaults.capture;
     let session = capture.mode.is_session();
-    let mut rows = Vec::new();
-    if s.running() {
-        rows.push(settings_message("Stop recording to change capture options.", t.text_secondary));
-        if let Some(active) = s.capture.as_ref().and_then(|capture| capture.settings.as_ref()) {
-            rows.push(settings_value(t, "Active recording mode", active.mode.label()));
-            if !active.mode.is_session() {
-                rows.push(settings_value(
-                    t,
-                    "Active replay storage",
-                    active.replay_storage.label(),
-                ));
-            }
-        }
-    }
-
-    let session_supported = caps.supports_session_recording;
-    let modes = CaptureMode::ALL
-        .into_iter()
-        .filter(|mode| !mode.is_session() || session_supported)
-        .map(|mode| (mode.label().to_string(), RecordingChange::CaptureMode(mode)))
-        .collect();
-    rows.push(settings_row(
-        t,
-        "Recording mode",
-        recording_select(
-            kit,
-            s,
-            ("recording-mode", "Recording mode", SelectAppearance::Field),
-            modes,
-            RecordingChange::CaptureMode(capture.mode),
-            capture.mode.label().to_string(),
-            overlays,
-        ),
-    ));
-    if !session_supported {
-        rows.push(settings_message(
-            "Full session recording is not available with this capture engine yet.",
-            t.text_secondary,
-        ));
-    }
-
-    let targets = caps
-        .capture_targets
-        .iter()
-        .map(|target| {
-            let duplicate = caps
-                .capture_targets
-                .iter()
-                .any(|other| other.id != target.id && other.label == target.label);
-            let label = if duplicate {
-                format!("{} ({})", target.label, target.id)
-            } else {
-                target.label.clone()
-            };
-            (label, RecordingChange::Target(target.id.clone()))
-        })
-        .collect();
-    rows.push(settings_row(
-        t,
-        "Capture target",
-        recording_select(
-            kit,
-            s,
-            ("target", "Capture target", SelectAppearance::Field),
-            targets,
-            RecordingChange::Target(capture.target_id.clone()),
-            if capture.target_id.is_empty() {
-                "Choose a target".into()
-            } else {
-                capture.target_id.clone()
+    let running = s.running();
+    let subtitle = if running {
+        s.capture.as_ref().and_then(|capture| capture.settings.as_ref()).map_or_else(
+            || "Stop recording to change capture settings".to_string(),
+            |active| {
+                if active.mode.is_session() {
+                    "Full session · Stop recording to change capture settings".to_string()
+                } else {
+                    format!(
+                        "Replay buffer · {} · Stop recording to change capture settings",
+                        active.replay_storage.label()
+                    )
+                }
             },
-            overlays,
-        ),
-    ));
+        )
+    } else if session {
+        "Full session".to_string()
+    } else {
+        "Replay buffer".to_string()
+    };
+    let header = row().w_full().items_start().gap(12.0).child(
+        col()
+            .gap(3.0)
+            .min_w(0.0)
+            .child(text("Recording").font(HEADING).color(t.text))
+            .child(text(subtitle).font(SETTINGS_HINT).color(t.text_secondary).wrap()),
+    );
+
     let [resolution, fps] = quality_selects(
         kit,
         s,
@@ -3557,54 +3733,45 @@ fn recording_settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<E
         capture.quality,
         overlays,
     );
-    rows.extend([
-        settings_row(
-            t,
-            "Quality preset",
-            quality_preset_select(
-                kit,
-                s,
-                "quality-preset",
-                capture,
-                SelectAppearance::Field,
-                overlays,
-            ),
-        ),
-        settings_row(t, "Resolution", resolution),
-        settings_row(t, "Frame rate", fps),
-        settings_row(
-            t,
-            "Codec",
-            codec_select(kit, s, "codec", SelectAppearance::Field, capture.codec, overlays),
-        ),
-        settings_row(
-            t,
-            "Encoder",
-            encoder_select(kit, s, "encoder", SelectAppearance::Field, capture.encoder, overlays),
-        ),
-    ]);
-    rows.push(settings_row(
+    let preset =
+        quality_preset_select(kit, s, "quality-preset", capture, SelectAppearance::Field, overlays);
+    let capture_group = settings_group(
         t,
-        "Video bitrate",
-        bitrate_select(
-            kit,
-            s,
-            "bitrate",
-            SelectAppearance::Field,
-            capture.video_bitrate_kbps,
-            overlays,
-        ),
-    ));
+        "Capture",
+        [
+            settings_row(t, "Quality preset", preset),
+            settings_row(t, "Resolution", resolution),
+            settings_row(t, "Frame rate", fps),
+        ],
+    )
+    .key("settings-recording-capture")
+    .grow(1.0)
+    .min_w(0.0);
+
+    let auto = defaults.auto_record;
+    let label = "Record detected games automatically";
+    let auto_row = settings_row(
+        t,
+        label,
+        Switch::new(auto)
+            .standard()
+            .label(label)
+            .hide_label()
+            .disabled(s.connection != Connection::Ready || s.settings_saving)
+            .on_toggle(move |s: &mut State| s.change_recording(RecordingChange::AutoRecord(!auto)))
+            .build(kit)
+            .key("settings-auto-record"),
+    );
+    let mut replay_rows = Vec::new();
     if session {
-        rows.push(settings_value(
+        replay_rows.push(settings_value(
             t,
             "Replay storage",
             "Disk (full session files are written continuously)",
         ));
-        rows.push(session_disk_note(t, capture, caps.memory.as_ref()));
     } else {
         let durations = replay_options(caps);
-        rows.push(settings_row(
+        replay_rows.push(settings_row(
             t,
             "Replay length",
             recording_select(
@@ -3624,7 +3791,7 @@ fn recording_settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<E
             .filter(|storage| *storage != ReplayStorage::Disk || disk_supported)
             .map(|storage| (storage.label().to_string(), RecordingChange::ReplayStorage(storage)))
             .collect();
-        rows.push(settings_row(
+        replay_rows.push(settings_row(
             t,
             "Replay storage",
             recording_select(
@@ -3638,28 +3805,85 @@ fn recording_settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<E
             ),
         ));
         if !disk_supported {
-            rows.push(settings_message(
+            replay_rows.push(settings_message(
                 "This capture engine has no Disk replay support; the ring stays in RAM.",
                 t.text_secondary,
             ));
         }
-        rows.push(buffer_budget(t, capture, caps.memory.as_ref()));
     }
-    let auto = defaults.auto_record;
-    let label = "Record detected games automatically";
-    rows.push(settings_row(
-        t,
-        label,
-        Switch::new(auto)
-            .standard()
-            .label(label)
-            .hide_label()
-            .disabled(s.connection != Connection::Ready || s.settings_saving)
-            .on_toggle(move |s: &mut State| s.change_recording(RecordingChange::AutoRecord(!auto)))
-            .build(kit)
-            .key("settings-auto-record"),
-    ));
-    settings_group(t, "Recording", rows)
+    replay_rows.push(auto_row);
+    let replay_group =
+        settings_group(t, if session { "Full session" } else { "Replay buffer" }, replay_rows)
+            .key("settings-recording-replay")
+            .grow(1.0)
+            .min_w(0.0);
+
+    let columns = if wide {
+        row().w_full().gap(14.0).items_start().child(capture_group).child(replay_group)
+    } else {
+        col().w_full().gap(14.0).child(capture_group).child(replay_group)
+    };
+
+    let codec = codec_select(kit, s, "codec", SelectAppearance::Field, capture.codec, overlays);
+    let encoder =
+        encoder_select(kit, s, "encoder", SelectAppearance::Field, capture.encoder, overlays);
+    let bitrate = bitrate_select(
+        kit,
+        s,
+        "bitrate",
+        SelectAppearance::Field,
+        capture.video_bitrate_kbps,
+        overlays,
+    );
+    let encoding = if wide {
+        let field = |label: &'static str, control: El| {
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .padding(10.0)
+                .child(text(label).font(CAPTION).color(t.text_secondary))
+                .child(control)
+        };
+        let card = row()
+            .w_full()
+            .gap(4.0)
+            .padding(4.0)
+            .fill(t.card)
+            .radius(tok::radius::LG)
+            .border(1.0, t.card_border)
+            .child(field("Codec", codec))
+            .child(field("Encoder", encoder))
+            .child(field("Video bitrate", bitrate));
+        settings_group_card(t, "Encoding", card)
+    } else {
+        settings_group(
+            t,
+            "Encoding",
+            [
+                settings_row(t, "Codec", codec),
+                settings_row(t, "Encoder", encoder),
+                settings_row(t, "Video bitrate", bitrate),
+            ],
+        )
+    }
+    .key("settings-recording-encoding");
+
+    let mut page = col()
+        .key("settings-recording-page")
+        .w_full()
+        .gap(14.0)
+        .child(header)
+        .child(columns)
+        .child(encoding);
+    if session {
+        page = page.child(session_disk_note(t, capture, caps.memory.as_ref()));
+    } else {
+        let memory_card = replay_memory_card(t, kit, capture, caps.memory.as_ref())
+            .key("settings-recording-budget");
+        page = page.child(settings_group_card(t, "Replay memory", memory_card));
+    }
+    page
 }
 
 /// The replay budget line in Settings → Recording. It uses the contract's pure storage policy,
@@ -3733,26 +3957,157 @@ pub(crate) fn buffer_budget_copy(
     copy
 }
 
-fn buffer_budget(
+fn memory_size_label(megabytes: f64) -> String {
+    if megabytes >= 1024.0 {
+        format!("{:.1} GB", megabytes / 1024.0)
+    } else {
+        format!("{megabytes:.0} MB")
+    }
+}
+
+fn replay_memory_card(
     t: &tok::Theme,
+    kit: &Kit,
     capture: &laqtah_contract::CaptureSettings,
     memory: Option<&MemoryInfo>,
 ) -> El {
-    let failed = memory.is_some_and(|memory| {
-        capture.replay_policy(memory).resolve(capture.replay_storage).is_err()
-    });
-    col()
-        .key("settings-recording-budget")
-        .w_full()
-        .gap(3.0)
-        .padding(12.0)
-        .child(text("Estimated replay RAM").font(type_::BODY).color(t.text).wrap())
+    let guarded = capture.estimated_guarded_megabytes();
+    let Some(memory) = memory else {
+        return row()
+            .w_full()
+            .padding(16.0)
+            .gap(16.0)
+            .center_y()
+            .fill(t.card)
+            .radius(tok::radius::LG)
+            .border(1.0, t.card_border)
+            .child(
+                ProgressCircle::new(0.0)
+                    .size(96.0)
+                    .thickness(9.0)
+                    .color(t.text_secondary)
+                    .label("Replay memory use")
+                    .build(kit),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(5.0)
+                    .child(text("Estimated replay RAM").font(type_::BODY).color(t.text))
+                    .child(
+                        text(format!("~ {}", memory_size_label(guarded)))
+                            .font(SETTINGS_MEMORY)
+                            .color(t.text),
+                    )
+                    .child(
+                        text("Connect to the recorder to see this machine's RAM budget.")
+                            .font(CAPTION)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    ),
+            )
+            .help("Replay RAM depends on the configured length, bitrate and audio tracks.");
+    };
+    let policy = capture.replay_policy(memory);
+    let estimated = memory_size_label(policy.guarded_mb);
+    let budget = memory_size_label(policy.ram_budget_mb);
+    let fraction = if policy.ram_budget_mb > 0.0 {
+        (policy.guarded_mb / policy.ram_budget_mb).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let resolution = policy.resolve(capture.replay_storage);
+    let storage = match (&resolution, capture.replay_storage) {
+        (Ok(ReplayStorage::Ram), ReplayStorage::Auto) => "Auto selects RAM",
+        (Ok(ReplayStorage::Disk), ReplayStorage::Auto) => "Auto selects Disk",
+        (Ok(ReplayStorage::Ram), _) => "RAM storage",
+        (Ok(ReplayStorage::Disk), _) => "Disk storage",
+        _ => "Storage unavailable",
+    };
+    let tracks = capture.audio_track_count();
+    let meta = format!(
+        "{storage} · {} at {} · {} audio track{}",
+        duration_label(f64::from(capture.replay_seconds)),
+        bitrate_label(capture.video_bitrate_kbps),
+        tracks,
+        if tracks == 1 { "" } else { "s" },
+    );
+    let headroom = (policy.ram_budget_mb - policy.guarded_mb).max(0.0);
+    let max_seconds = capture.max_ram_replay_seconds(memory);
+    let stat = |label: &'static str, value: String| {
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(text(label).font(CAPTION).color(t.text_secondary))
+            .child(text(value).font(SETTINGS_STAT).color(t.text))
+    };
+    let ring_size = 112.0;
+    let ring = el()
+        .key("settings-recording-ring")
+        .w(ring_size)
+        .h(ring_size)
         .child(
-            text(buffer_budget_copy(capture, memory))
-                .font(CAPTION)
-                .color(if failed { tok::accent(3, true) } else { t.text_secondary })
-                .wrap(),
+            ProgressCircle::new(fraction)
+                .size(ring_size)
+                .thickness(10.0)
+                .color(tok::accent(0, true))
+                .label("Replay memory use")
+                .value_text(format!("{estimated} of {budget}"))
+                .build(kit),
         )
+        .child(
+            col()
+                .absolute(0.0, 0.0)
+                .w(ring_size)
+                .h(ring_size)
+                .items_center()
+                .justify_center()
+                .gap(1.0)
+                .child(text(estimated.clone()).font(SETTINGS_MEMORY).color(t.text))
+                .child(text(format!("of {budget}")).font(CAPTION).color(t.text_secondary)),
+        );
+    let copy = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .child(text("Estimated replay RAM").font(type_::BODY).color(t.text))
+        .child(
+            col()
+                .w_full()
+                .gap(9.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(18.0)
+                        .child(stat(
+                            "Replay length",
+                            duration_label(f64::from(capture.replay_seconds)),
+                        ))
+                        .child(stat("Max at this bitrate", duration_label(f64::from(max_seconds)))),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(18.0)
+                        .child(stat("RAM budget", budget.clone()))
+                        .child(stat("Headroom", memory_size_label(headroom))),
+                ),
+        )
+        .child(text(meta).font(CAPTION).color(t.text_secondary).wrap());
+    let help = buffer_budget_copy(capture, Some(memory));
+    row()
+        .w_full()
+        .padding(16.0)
+        .gap(20.0)
+        .center_y()
+        .fill(t.card)
+        .radius(tok::radius::LG)
+        .border(1.0, t.card_border)
+        .child(ring)
+        .child(copy)
+        .help(help)
 }
 
 /// The disk note for a full session. Unlike a replay buffer, the session length is chosen by
@@ -3821,8 +4176,11 @@ fn session_disk_note(
     col()
         .key("settings-session-disk")
         .w_full()
-        .gap(3.0)
-        .padding(12.0)
+        .gap(4.0)
+        .padding(16.0)
+        .fill(t.card)
+        .radius(tok::radius::LG)
+        .border(1.0, t.card_border)
         .child(text("Full session disk use").font(type_::BODY).color(t.text).wrap())
         .child(
             text(session_disk_copy(capture, memory))
@@ -4162,22 +4520,15 @@ fn audio_settings(
     capture: &laqtah_contract::CaptureSettings,
     overlays: &mut Vec<El>,
 ) -> El {
-    // The card layout is the shipping layout. LAQTAH_AUDIO_VARIANT=2 or 3 previews the
-    // alternative two-pane and step-card layouts; no env var is needed for the default.
-    let variant = std::env::var("LAQTAH_AUDIO_VARIANT")
-        .ok()
-        .and_then(|value| value.trim().parse::<u8>().ok())
-        .unwrap_or(1);
-    crate::audio_design::audio_settings_variant(
-        variant,
+    crate::audio_design::audio_settings(
         t,
         kit,
         caps,
         capture,
         s.audio_mode,
-        s.settings_menu.as_deref() == Some("settings-audio-mode"),
-        s.settings_menu.as_deref() == Some("settings-audio-microphone"),
         s.audio_sources_expanded,
+        s.settings_menu.as_deref() == Some("settings-audio-bitrate"),
+        s.settings_menu.as_deref() == Some("settings-audio-microphone"),
         s.mic_level,
         s.mic_level_reason.as_deref(),
         s.connection != Connection::Ready || s.settings_saving,
@@ -4228,7 +4579,7 @@ fn storage_limit_select(kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
         .build(kit, overlays)
 }
 
-fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>, wide: bool) -> El {
     use SettingsSection::*;
     use rune_theme_opencode::icons;
 
@@ -4262,8 +4613,6 @@ fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El 
             &icons::OUTLINE_VIDEO,
             "settings-recording",
             &[
-                ("Recording mode", "replay buffer full session continuous"),
-                ("Capture target", "screen game window monitor"),
                 ("Quality preset", "preset quality low standard high smooth qhd 4k custom"),
                 ("Resolution", "quality"),
                 ("Frame rate", "fps hz"),
@@ -4282,13 +4631,12 @@ fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El 
             &icons::WAVEFORM,
             "settings-audio",
             &[
-                (
-                    "Recording audio",
-                    "recording mode all pc audio devices apps application device output speaker",
-                ),
+                ("Audio layout", "recording mode all pc audio separate sources devices apps"),
+                ("Audio sources", "recording audio application device output speaker system"),
                 ("Microphone", "device input mic level test mono"),
                 ("Mono input", "microphone single channel downmix"),
-                ("Separate audio tracks", "mix combined playback track"),
+                ("Combined stereo mix", "separate audio tracks mix combined playback track"),
+                ("Audio bitrate", "quality kbps per track"),
             ],
         ),
         (
@@ -4388,7 +4736,7 @@ fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El 
         }
     } else {
         match s.settings_section {
-            Recording => recording_settings(t, kit, s, overlays),
+            Recording => recording_settings(t, kit, s, overlays, wide),
             Audio => settings_audio_section(t, kit, s, overlays),
             Library => settings_library(t, kit, s, overlays),
             Desktop => settings_desktop(t, kit, s, overlays),

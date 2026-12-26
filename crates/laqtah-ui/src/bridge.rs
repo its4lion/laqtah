@@ -82,6 +82,8 @@ pub enum Action {
     LoadClipEdits(String),
     /// Opens a clip in the editor: the controller prepares its tracks and peaks.
     OpenClip(String),
+    /// Prepares a clip's saved audio tracks for per-track viewer playback.
+    PrepareViewerPlayback(String),
     DeleteClip(String),
     OpenFolder(std::path::PathBuf),
     /// Asks for a still of a clip, for the library's grid.
@@ -301,6 +303,9 @@ fn worker(handle: AppHandle<State>, actions: Receiver<Action>) {
                         }
                     }
                     Action::OpenClip(clip_id) => open_clip(&handle, &mut link, clip_id),
+                    Action::PrepareViewerPlayback(clip_id) => {
+                        prepare_viewer_playback(&handle, &mut link, clip_id)
+                    }
                     Action::DeleteClip(clip_id) => match request(Command::DeleteClip { clip_id }) {
                         Ok(Reply::Deleted { clip_id }) => {
                             send(&handle, Update::ClipDeleted { clip_id });
@@ -895,6 +900,23 @@ fn open_clip(handle: &AppHandle<State>, link: &mut Link, clip_id: String) {
         }
     };
     send(handle, Update::PrepareFailed { clip_id, message });
+}
+
+/// Asks the controller for the viewer's saved audio tracks without editor waveforms.
+fn prepare_viewer_playback(handle: &AppHandle<State>, link: &mut Link, clip_id: String) {
+    let message = match request(Command::PrepareClipPlayback { clip_id: clip_id.clone() }) {
+        Ok(Reply::ClipPlayback { clip }) => {
+            send(handle, Update::ViewerPrepared(clip));
+            return;
+        }
+        Ok(_) => "Unexpected reply while preparing playback.".into(),
+        Err(Failure::Command(message)) => message,
+        Err(Failure::Transport(message)) => {
+            link.lost(handle, &message);
+            message
+        }
+    };
+    send(handle, Update::ViewerPrepareFailed { clip_id, message });
 }
 
 #[cfg(test)]

@@ -37,7 +37,7 @@ pub fn probe_summary(path: &Path) -> Result<ProbeSummary> {
         audio_labels: info
             .audio_streams()
             .iter()
-            .map(|s| s.title.clone().unwrap_or_else(|| "Audio".into()))
+            .map(|s| library::audio_track_label(s.title.as_deref().unwrap_or("Audio")).to_string())
             .collect(),
     })
 }
@@ -253,7 +253,12 @@ fn prepare_media(
         };
         tracks.push(PreparedTrack {
             stream_index: audio.index,
-            label: audio.title.clone().unwrap_or_else(|| format!("Audio {}", audio.index)),
+            label: audio
+                .title
+                .as_deref()
+                .map(library::audio_track_label)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Audio {}", audio.index)),
             audio_path: wav.to_string_lossy().into(),
             peaks: values,
             peaks_per_second: peak_rate,
@@ -622,7 +627,7 @@ pub fn montage(
         for (track, source) in metadata.audio_tracks.iter_mut().zip(&original.audio_tracks) {
             track.is_combined = source.is_combined;
             track.source_id = source.source_id.clone();
-            track.label = source.label.clone();
+            track.label = library::audio_track_label(&source.label).to_string();
         }
         if let Some(root) = library::catalog_root_for(&clips[0]) {
             library::Library::new(root).write_metadata(dest, &metadata)?;

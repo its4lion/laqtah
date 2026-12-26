@@ -561,6 +561,7 @@ impl Controller {
                                 .any(|source| source.id == *id)
                     }
                     MicMono(_) => true,
+                    AudioBitrate(kbps) => (64..=320).contains(kbps),
                     _ => true,
                 };
                 if !supported {
@@ -593,6 +594,7 @@ impl Controller {
                     AudioVolume { id, percent } => defaults.set_audio_volume(&id, percent),
                     MicMono(enabled) => defaults.mic_mono = enabled,
                     CompatibilityMix(enabled) => defaults.audio_mix_first = enabled,
+                    AudioBitrate(kbps) => defaults.audio_bitrate_kbps = kbps,
                     AutoRecord(enabled) => defaults.auto_record = enabled,
                     SaveSeconds(seconds) => defaults.save_seconds = seconds,
                 })?;
@@ -725,6 +727,13 @@ impl Controller {
                 let path = self.library()?.find(&clip_id)?;
                 Ok(Reply::ClipPrepared {
                     clip: editor::prepare_cancellable(&path, &clip_id, &sources, &self.cancel)?,
+                })
+            }
+            Command::PrepareClipPlayback { clip_id } => {
+                let _guard = self.begin_media(MEDIA_WAIT, "A media job is already running")?;
+                let path = self.library()?.find(&clip_id)?;
+                Ok(Reply::ClipPlayback {
+                    clip: editor::prepare_playback(&path, &clip_id, &self.cancel)?,
                 })
             }
             Command::ExportClip { edits } => {

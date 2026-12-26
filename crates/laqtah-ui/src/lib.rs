@@ -12,6 +12,7 @@ pub mod preview;
 pub mod state;
 pub mod theme;
 pub mod view;
+mod viewer_audio;
 
 use anyhow::{Context, Result};
 use bridge::Bridge;
@@ -80,6 +81,10 @@ pub fn run(startup: Startup, argv: Vec<String>) -> Result<()> {
                 }
                 if state.viewer_trim_job_running() {
                     return event.key == rune::Key::Escape;
+                }
+                if state.viewer_audio_menu && event.key == rune::Key::Escape {
+                    state.close_viewer_audio_menu();
+                    return true;
                 }
             }
             if state.view == state::View::Viewer && event.key == rune::Key::Escape {
@@ -244,6 +249,17 @@ const SCENES: &[Scene] = &[
     }),
     ("editor", |s| *s = sample_editor()),
     ("viewer", |s| *s = sample_viewer()),
+    ("viewer-audio-menu", |s| {
+        *s = sample_viewer();
+        if let Some(clip) = s.clips.first().cloned() {
+            let prepared = sample_prepared(&clip);
+            let mut edits = laqtah_media::edits::initial(&prepared);
+            edits.tracks[0].muted = true;
+            let clip_id = clip.clip_id.clone();
+            s.apply(state::Update::ClipEdits { clip_id, edits });
+            s.viewer_audio_menu = true;
+        }
+    }),
     ("viewer-trim", |s| {
         *s = sample_viewer();
         if let Some(clip) = s.clips.first().cloned() {
@@ -264,16 +280,10 @@ const SCENES: &[Scene] = &[
         *s = sample_settings();
         s.audio_mode = state::AudioMode::AllPcAudio;
     }),
-    ("settings-audio-devices", |s| {
+    ("settings-audio-separate", |s| {
         *s = sample_settings();
-        s.audio_mode = state::AudioMode::Devices;
-    }),
-    ("settings-audio-apps", |s| {
-        *s = sample_settings();
-        s.audio_mode = state::AudioMode::Apps;
-        if let Some(defaults) = &mut s.defaults {
-            defaults.capture.audio_source_ids.push("firefox".into());
-        }
+        s.audio_mode = state::AudioMode::Separate;
+        s.audio_sources_expanded = true;
     }),
     ("settings-saved", |s| {
         *s = sample_settings();
@@ -1617,44 +1627,73 @@ mod tests {
     }
 
     #[test]
-    fn recording_mode_select_offers_full_session_and_sends_the_change() {
-        let (mut state, actions) = connected(CaptureStatus::Stopped);
-        let sample = sample_settings();
-        state.view = state::View::Settings;
-        state.settings_section = state::SettingsSection::Recording;
-        state.defaults = sample.defaults;
-        state.capabilities = sample.capabilities;
-        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        assert!(rt.find("settings-recording-mode-trigger").is_some());
-        click(&mut rt, "settings-recording-mode-trigger");
-        assert!(rt.find("option1").is_some());
-        click(&mut rt, "option1");
-        assert_eq!(
-            actions.try_recv(),
-            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::CaptureMode(
-                laqtah_contract::CaptureMode::Session
-            )))
-        );
-        assert!(actions.try_recv().is_err(), "one choice sends exactly one change");
-    }
-
-    #[test]
-    fn a_platform_without_session_support_offers_only_the_replay_buffer() {
+    fn recording_settings_use_a_split_grouped_layout_without_a_mode_selector() {
         let (mut state, _actions) = connected(CaptureStatus::Stopped);
         let sample = sample_settings();
         state.view = state::View::Settings;
         state.settings_section = state::SettingsSection::Recording;
         state.defaults = sample.defaults;
         state.capabilities = sample.capabilities;
-        if let Some(capabilities) = state.capabilities.as_mut() {
-            capabilities.supports_session_recording = false;
-        }
-        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(state, view::view, (1320.0, 900.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        click(&mut rt, "settings-recording-mode-trigger");
-        assert!(rt.find("option0").is_some(), "Replay is still offered");
-        assert!(rt.find("option1").is_none(), "Session is hidden without engine support");
+        assert!(rt.find("settings-recording-capture").is_some());
+        assert!(rt.find("settings-recording-replay").is_some());
+        assert!(rt.find("settings-recording-encoding").is_some());
+        assert!(rt.find("settings-recording-budget").is_some());
+        assert!(rt.find("settings-recording-ring").is_some());
+        assert!(
+            rt.find("settings-recording-mode-trigger").is_none(),
+            "the recording mode selector is gone from the page"
+        );
+        assert!(
+            rt.find("settings-target-trigger").is_none(),
+            "capture target stays in the Recording menu"
+        );
+        assert!(rt.find("settings-quality-preset-trigger").is_some());
+        assert!(rt.find("settings-replay-trigger").is_some());
+        assert!(rt.find("settings-codec-trigger").is_some());
+    }
+
+    #[test]
+    fn recording_settings_stack_cleanly_on_narrow_windows() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        let sample = sample_settings();
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Recording;
+        state.defaults = sample.defaults;
+        state.capabilities = sample.capabilities;
+        let mut rt = Runtime::new(state, view::view, view::MIN_WINDOW, Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("settings-recording-capture").is_some());
+        assert!(rt.find("settings-recording-replay").is_some());
+        assert!(rt.find("settings-recording-encoding").is_some());
+        assert!(rt.find("settings-recording-budget").is_some());
+        assert!(rt.find("settings-recording-mode-trigger").is_none());
+        assert!(rt.find("settings-target-trigger").is_none());
+        assert!(rt.find("settings-replay-storage-trigger").is_some());
+        assert!(rt.find("settings-bitrate-trigger").is_some());
+    }
+
+    #[test]
+    fn recording_settings_replace_duplicate_active_rows_with_a_compact_status() {
+        let (mut state, _actions) = connected(CaptureStatus::Ready);
+        let sample = sample_settings();
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Recording;
+        state.defaults = sample.defaults;
+        state.capabilities = sample.capabilities;
+        let mut rt = Runtime::new(state, view::view, (1320.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let texts: Vec<&str> =
+            elements.iter().filter_map(|element| element.text.as_deref()).collect();
+        assert!(!texts.contains(&"Active recording mode"));
+        assert!(!texts.contains(&"Active replay storage"));
+        assert!(
+            texts.iter().any(|text| text.contains("Stop recording to change capture settings")),
+            "the compact header still explains why controls are locked"
+        );
+        assert!(rt.find("settings-recording-budget").is_some());
     }
 
     #[test]
@@ -1669,7 +1708,7 @@ mod tests {
         state.capabilities = sample.capabilities;
         let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(rt.find("settings-recording-mode-trigger").is_some());
+        assert!(rt.find("settings-recording-mode-trigger").is_none());
         assert!(rt.find("settings-replay-storage-trigger").is_none());
         assert!(rt.find("settings-replay-trigger").is_none());
         assert!(rt.find("settings-recording-budget").is_none());
@@ -2225,7 +2264,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_settings_show_selected_sources_and_disclose_other_devices() {
+    fn audio_settings_show_unified_sources_and_keep_source_actions() {
         // The window's app id is the installed desktop entry's name, so the compositor shows the
         // Laqtah icon in its title bar and task switcher instead of a generic fallback.
         rune::set_app_id("laqtah");
@@ -2239,19 +2278,24 @@ mod tests {
         state.defaults = sample.defaults;
         state.capabilities = sample.capabilities;
         state.audio_sources_expanded = true;
-        state.audio_mode = state::AudioMode::Devices;
+        state.audio_mode = state::AudioMode::Separate;
         let mut rt = Runtime::new(state, view::view, (1180.0, 1600.0), Env::new(true, 1.0));
         rt.frame(0.0);
         click(&mut rt, "settings-audio-nav");
         assert_eq!(actions.try_recv(), Ok(Action::RefreshCapabilities));
         assert!(rt.find("settings-replay-trigger").is_none());
+        assert!(rt.find("settings-audio-layout").is_some());
+        assert!(rt.find("settings-audio-separate").is_some());
         assert!(rt.find("settings-audio-microphone-card").is_some(), "microphone section");
         assert!(rt.find("settings-audio-microphone").is_some(), "microphone device select");
         assert!(rt.find("settings-audio-default-input").is_some(), "microphone switch");
-        assert!(rt.find("settings-audio-mode").is_some());
-        assert!(rt.find("settings-audio-hint").is_some());
-        // The add drawer is open in the sample state.
+        assert!(rt.find("settings-audio-combined-mix").is_some());
+        assert!(rt.find("settings-audio-bitrate-trigger").is_some());
+        assert!(rt.find("settings-audio-add-source").is_some());
+        // Devices and applications are shown in one expanded list.
+        assert!(rt.find("settings-audio-default-output").is_some());
         assert!(rt.find("settings-audio-game-bus").is_some());
+        assert!(rt.find("settings-audio-firefox").is_some());
         click(&mut rt, "settings-audio-game-bus");
         assert_eq!(
             actions.try_recv(),
@@ -2281,7 +2325,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_modes_filter_the_lists_and_keep_source_actions() {
+    fn audio_layout_switches_between_default_output_and_unified_sources() {
         rune::set_app_id("laqtah");
         let (bridge, actions) = Bridge::channel();
         let mut state = State::new(bridge, Startup::default(), None);
@@ -2292,41 +2336,26 @@ mod tests {
         state.connection = Connection::Ready;
         state.defaults = sample.defaults;
         state.capabilities = sample.capabilities;
+        state.audio_sources_expanded = true;
         let mut rt = Runtime::new(state, view::view, (1180.0, 1600.0), Env::new(true, 1.0));
         rt.frame(0.0);
         click(&mut rt, "settings-audio-nav");
         assert_eq!(actions.try_recv(), Ok(Action::RefreshCapabilities));
 
-        // All PC audio has no per-source list.
+        // All PC audio has no per-source list; it records the default output.
         assert!(rt.find("settings-audio-all-summary").is_some());
+        assert!(rt.find("settings-audio-use-default-output").is_some());
         assert!(rt.find("settings-audio-game-bus").is_none());
         assert!(rt.find("settings-audio-firefox").is_none());
 
-        // Devices shows device rows only.
-        rt.update(|s, _| s.audio_mode = state::AudioMode::Devices);
-        rt.frame(1.0 / 60.0);
+        // Separate sources shows the unified device + application list.
+        pick_segment(&mut rt, "settings-audio-layout", 1, 2);
+        assert_eq!(rt.state.audio_mode, state::AudioMode::Separate);
+        assert!(rt.find("settings-audio-separate").is_some());
         assert!(rt.find("settings-audio-default-output").is_some());
         assert!(rt.find("settings-audio-game-bus").is_some());
-        assert!(rt.find("settings-audio-firefox").is_none());
-        click(&mut rt, "settings-audio-game-bus");
-        assert_eq!(
-            actions.try_recv(),
-            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::AudioSource {
-                id: "game-bus".into(),
-                enabled: true,
-            }))
-        );
-        assert_eq!(rt.state.audio_mode, state::AudioMode::Devices);
-        rt.state.apply(state::Update::SettingsFinished { toast_until: None });
-        rt.frame(1.0 / 60.0);
-
-        // Apps shows application rows only, with the generic app icon.
-        rt.update(|s, _| s.audio_mode = state::AudioMode::Apps);
-        rt.frame(1.0 / 60.0);
-        assert!(rt.find("settings-audio-default-output").is_none());
         assert!(rt.find("settings-audio-firefox").is_some());
         assert!(rt.find("settings-audio-app-icon-firefox").is_some());
-        assert!(rt.find("settings-audio-game-bus").is_none());
         click(&mut rt, "settings-audio-firefox");
         assert_eq!(
             actions.try_recv(),
@@ -2335,21 +2364,33 @@ mod tests {
                 enabled: true,
             }))
         );
-        assert_eq!(rt.state.audio_mode, state::AudioMode::Apps);
+        rt.state.apply(state::Update::SettingsFinished { toast_until: None });
+        rt.frame(1.0 / 60.0);
+
+        // The add-source button hides unavailable rows without changing the selection.
+        rt.update(|s, _| s.audio_sources_expanded = false);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-audio-firefox").is_none());
+        assert!(rt.find("settings-audio-add-source").is_some());
+        click(&mut rt, "settings-audio-add-source");
+        assert!(rt.state.audio_sources_expanded);
+        assert!(rt.find("settings-audio-firefox").is_some());
     }
 
     #[test]
-    fn apps_mode_without_apps_does_not_substitute_other_sources() {
+    fn separate_layout_without_apps_still_shows_devices() {
         let mut state = sample_settings();
-        state.audio_mode = state::AudioMode::Apps;
+        state.audio_mode = state::AudioMode::Separate;
+        state.audio_sources_expanded = true;
         let mut capabilities = state.capabilities.take().unwrap();
         capabilities.audio_sources.retain(|source| source.kind != AudioSourceKind::Application);
         state.capabilities = Some(capabilities);
         let mut rt = Runtime::new(state, view::view, (1180.0, 1600.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(rt.find("settings-audio-apps-empty").is_some());
+        assert!(rt.find("settings-audio-game-bus").is_some());
+        assert!(rt.find("settings-audio-default-output").is_some());
         assert!(rt.find("settings-audio-firefox").is_none());
-        assert!(rt.find("settings-audio-game-bus").is_none());
+        assert!(rt.find("settings-audio-empty").is_none());
     }
 
     #[test]
@@ -2470,7 +2511,7 @@ mod tests {
         let sample = sample_settings();
         state.view = state::View::Settings;
         state.settings_section = state::SettingsSection::Audio;
-        state.audio_mode = state::AudioMode::Devices;
+        state.audio_mode = state::AudioMode::Separate;
         state.defaults = sample.defaults;
         state.capabilities = sample.capabilities;
         let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
@@ -2527,14 +2568,15 @@ mod tests {
     }
 
     #[test]
-    fn refreshed_audio_sources_keep_the_mode_and_current_selection() {
+    fn refreshed_audio_sources_keep_the_layout_and_current_selection() {
         let (mut state, _actions) = connected(CaptureStatus::Stopped);
         let sample = sample_settings();
         state.view = state::View::Settings;
         state.settings_section = state::SettingsSection::Audio;
         state.defaults = sample.defaults;
         state.capabilities = sample.capabilities;
-        state.audio_mode = state::AudioMode::Apps;
+        state.audio_mode = state::AudioMode::Separate;
+        state.audio_sources_expanded = true;
         if let Some(defaults) = &mut state.defaults {
             defaults.capture.audio_source_ids = vec!["default-input".into(), "music".into()];
         }
@@ -2546,7 +2588,7 @@ mod tests {
         });
         state.apply(state::Update::Capabilities(capabilities));
 
-        assert_eq!(state.audio_mode, state::AudioMode::Apps);
+        assert_eq!(state.audio_mode, state::AudioMode::Separate);
         let selected = &state.defaults.as_ref().unwrap().capture.audio_source_ids;
         assert!(selected.contains(&"music".to_string()));
         assert!(selected.contains(&"default-input".to_string()));
@@ -2559,14 +2601,14 @@ mod tests {
     }
 
     #[test]
-    fn all_pc_audio_mode_enables_the_default_output() {
+    fn all_pc_audio_layout_enables_the_default_output() {
         let (mut state, actions) = connected(CaptureStatus::Stopped);
         let sample = sample_settings();
         let mut defaults = sample.defaults.unwrap();
         defaults.capture.audio_source_ids.clear();
         state.defaults = Some(defaults);
         state.capabilities = sample.capabilities;
-        state.audio_mode = state::AudioMode::Devices;
+        state.audio_mode = state::AudioMode::Separate;
 
         state.set_audio_mode(state::AudioMode::AllPcAudio);
         assert_eq!(state.audio_mode, state::AudioMode::AllPcAudio);
@@ -2577,50 +2619,39 @@ mod tests {
                 enabled: true,
             }))
         );
-        // "All desktop" must not turn the microphone on.
+        // "All PC audio" must not turn any microphone on by itself.
         assert!(actions.try_recv().is_err());
 
-        // Devices leaves the existing selection alone.
+        // Separate sources leaves the existing selection alone when there is nothing to disable.
         state.apply(state::Update::SettingsFinished { toast_until: None });
-        state.set_audio_mode(state::AudioMode::Devices);
-        assert_eq!(state.audio_mode, state::AudioMode::Devices);
+        state.set_audio_mode(state::AudioMode::Separate);
+        assert_eq!(state.audio_mode, state::AudioMode::Separate);
         assert!(actions.try_recv().is_err());
     }
 
     #[test]
-    fn switching_modes_disables_hidden_sources_and_never_the_microphone() {
+    fn switching_to_all_pc_audio_disables_extra_sources_and_keeps_microphones() {
         let cases = [
             (
-                state::AudioMode::Devices,
                 vec!["default-output", "game-bus", "firefox", "default-input"],
-                vec![("firefox", false)],
+                vec![("game-bus", false), ("firefox", false)],
             ),
             (
-                state::AudioMode::Apps,
-                vec!["default-output", "game-bus", "firefox", "default-input"],
-                vec![("default-output", false), ("game-bus", false)],
-            ),
-            (
-                state::AudioMode::AllPcAudio,
                 vec!["game-bus", "firefox", "default-input"],
                 vec![("game-bus", false), ("firefox", false), ("default-output", true)],
             ),
         ];
-        for (mode, selected, expected) in cases {
+        for (selected, expected) in cases {
             let (mut state, actions) = connected(CaptureStatus::Stopped);
             let sample = sample_settings();
             let mut defaults = sample.defaults.unwrap();
             defaults.capture.audio_source_ids = selected.iter().map(|id| (*id).into()).collect();
             state.defaults = Some(defaults);
             state.capabilities = sample.capabilities;
-            state.audio_mode = if mode == state::AudioMode::Devices {
-                state::AudioMode::Apps
-            } else {
-                state::AudioMode::Devices
-            };
+            state.audio_mode = state::AudioMode::Separate;
 
-            state.set_audio_mode(mode);
-            assert_eq!(state.audio_mode, mode);
+            state.set_audio_mode(state::AudioMode::AllPcAudio);
+            assert_eq!(state.audio_mode, state::AudioMode::AllPcAudio);
             let mut changes = Vec::new();
             while let Ok(action) = actions.try_recv() {
                 let Action::ChangeRecording(laqtah_contract::RecordingChange::AudioSource {
@@ -2628,28 +2659,30 @@ mod tests {
                     enabled,
                 }) = action
                 else {
-                    panic!("a mode switch only changes sources");
+                    panic!("a layout switch only changes sources");
                 };
                 changes.push((id, enabled));
             }
             let changed: Vec<(&str, bool)> =
                 changes.iter().map(|(id, enabled)| (id.as_str(), *enabled)).collect();
-            assert_eq!(changed, expected, "{mode:?}");
+            assert_eq!(changed, expected);
             assert!(
                 changes.iter().all(|(id, enabled)| {
                     !(*id == "default-input" || *id == "usb-mic") || *enabled
                 }),
-                "a mode switch must never disable a microphone"
+                "a layout switch must never disable a microphone"
             );
         }
     }
 
     #[test]
-    fn initial_audio_mode_is_derived_from_the_loaded_selection_once() {
+    fn initial_audio_layout_is_derived_from_the_loaded_selection_once() {
         for (selected, expected) in [
             (vec!["default-output", "default-input"], state::AudioMode::AllPcAudio),
-            (vec!["game-bus", "default-input"], state::AudioMode::Devices),
-            (vec!["firefox", "default-input"], state::AudioMode::Apps),
+            (vec!["default-input"], state::AudioMode::AllPcAudio),
+            (vec!["game-bus", "default-input"], state::AudioMode::Separate),
+            (vec!["firefox", "default-input"], state::AudioMode::Separate),
+            (vec!["default-output", "game-bus", "default-input"], state::AudioMode::Separate),
         ] {
             let (mut state, _actions) = connected(CaptureStatus::Stopped);
             let sample = sample_settings();
@@ -2668,22 +2701,23 @@ mod tests {
         let mut defaults = sample.defaults.unwrap();
         defaults.capture.audio_source_ids = vec!["firefox".into(), "default-input".into()];
         state.apply(state::Update::Defaults(defaults));
-        assert_eq!(state.audio_mode, state::AudioMode::Apps);
+        assert_eq!(state.audio_mode, state::AudioMode::Separate);
     }
 
     #[test]
-    fn a_capabilities_refresh_does_not_override_the_user_mode() {
+    fn a_capabilities_refresh_does_not_override_the_user_layout() {
         let (mut state, actions) = connected(CaptureStatus::Stopped);
         let sample = sample_settings();
         let mut defaults = sample.defaults.unwrap();
-        defaults.capture.audio_source_ids = vec!["firefox".into(), "default-input".into()];
+        defaults.capture.audio_source_ids =
+            vec!["default-output".into(), "firefox".into(), "default-input".into()];
         state.defaults = Some(defaults);
         let capabilities = sample.capabilities.unwrap();
         state.apply(state::Update::Capabilities(capabilities.clone()));
-        assert_eq!(state.audio_mode, state::AudioMode::Apps);
+        assert_eq!(state.audio_mode, state::AudioMode::Separate);
 
-        state.set_audio_mode(state::AudioMode::Devices);
-        assert_eq!(state.audio_mode, state::AudioMode::Devices);
+        state.set_audio_mode(state::AudioMode::AllPcAudio);
+        assert_eq!(state.audio_mode, state::AudioMode::AllPcAudio);
         assert_eq!(
             actions.try_recv(),
             Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::AudioSource {
@@ -2694,8 +2728,8 @@ mod tests {
         state.apply(state::Update::Capabilities(capabilities));
         assert_eq!(
             state.audio_mode,
-            state::AudioMode::Devices,
-            "the refresh must not reset the chosen mode"
+            state::AudioMode::AllPcAudio,
+            "the refresh must not reset the chosen layout"
         );
     }
 
@@ -2725,12 +2759,12 @@ mod tests {
             }))
         );
         assert!(actions.try_recv().is_err());
-        // Microphone choice is independent of the system/app recording mode.
+        // Microphone choice is independent of the Audio layout.
         assert_eq!(state.audio_mode, state::AudioMode::AllPcAudio);
     }
 
     #[test]
-    fn separate_tracks_switch_controls_the_combined_track() {
+    fn combined_mix_switch_sends_the_change() {
         rune::set_app_id("laqtah");
         let (bridge, actions) = Bridge::channel();
         let mut state = State::new(bridge, Startup::default(), None);
@@ -2745,11 +2779,38 @@ mod tests {
         click(&mut rt, "settings-audio-nav");
         assert_eq!(actions.try_recv(), Ok(Action::RefreshCapabilities));
         assert!(!rt.state.defaults.as_ref().unwrap().capture.audio_mix_first);
-        click(&mut rt, "settings-compatibility-mix");
+        click(&mut rt, "settings-audio-combined-mix");
         assert_eq!(
             actions.try_recv(),
             Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::CompatibilityMix(true)))
         );
+        assert!(actions.try_recv().is_err(), "one switch sends exactly one change");
+    }
+
+    #[test]
+    fn audio_bitrate_select_sends_the_change() {
+        rune::set_app_id("laqtah");
+        let (bridge, actions) = Bridge::channel();
+        let mut state = State::new(bridge, Startup::default(), None);
+        let sample = sample_settings();
+        state.view = state::View::Settings;
+        state.capture = sample.capture;
+        state.connection = Connection::Ready;
+        state.defaults = sample.defaults;
+        state.capabilities = sample.capabilities;
+        let mut rt = Runtime::new(state, view::view, (1180.0, 1600.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click(&mut rt, "settings-audio-nav");
+        assert_eq!(actions.try_recv(), Ok(Action::RefreshCapabilities));
+        assert_eq!(rt.state.defaults.as_ref().unwrap().capture.audio_bitrate_kbps, 160);
+        click(&mut rt, "settings-audio-bitrate-trigger");
+        assert!(rt.find("option3").is_some());
+        click(&mut rt, "option4");
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::AudioBitrate(192)))
+        );
+        assert!(actions.try_recv().is_err(), "one choice sends exactly one change");
     }
 
     #[test]
@@ -2784,11 +2845,17 @@ mod tests {
         assert!(rt.find("clip-details").is_some());
         assert!(rt.find("viewer-native-video").is_some());
         assert!(rt.find("clip-grid").is_some(), "the library stays behind the viewer overlay");
+        assert!(rt.find("viewer-audio-trigger").is_some(), "the toolbar owns the audio menu");
+        assert!(rt.find("inspector-audio").is_none(), "the inspector stays facts-only");
         assert!(rt.state.prepared.is_none());
         assert_eq!(
             actions.try_recv(),
             Ok(Action::LoadClipEdits(clip_id.clone())),
-            "the viewer loads saved trim edits without preparing editor tracks"
+            "the viewer loads saved trim edits without preparing audio yet"
+        );
+        assert!(
+            actions.try_recv().is_err(),
+            "opening the viewer does not extract playback audio before play"
         );
         assert!(!rt.state.playing(), "the viewer opens paused");
         click(&mut rt, "viewer-open-folder");
@@ -2796,6 +2863,89 @@ mod tests {
         click(&mut rt, "viewer-edit");
         assert_eq!(rt.state.view, state::View::Editor);
         assert_eq!(actions.try_recv(), Ok(Action::OpenClip(clip_id)));
+    }
+
+    #[test]
+    fn starting_viewer_playback_prepares_track_audio_once() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.clips = sample_clips();
+        state.clips_loaded = true;
+        state.open_viewer("sample-0".into());
+        assert_eq!(actions.try_recv(), Ok(Action::LoadClipEdits("sample-0".into())));
+        assert!(actions.try_recv().is_err(), "opening alone does not extract audio");
+
+        state.toggle_play();
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::PrepareViewerPlayback("sample-0".into())),
+            "the first play prepares the viewer's cached playback tracks"
+        );
+        state.toggle_play();
+        state.toggle_play();
+        assert!(actions.try_recv().is_err(), "one preparation per opened clip");
+    }
+
+    #[test]
+    fn viewer_audio_mutes_tracks_and_persists_without_trim() {
+        let root = std::env::temp_dir()
+            .join(format!("laqtah-viewer-audio-{}", laqtah_storage::storage::new_clip_id()));
+        let folder = root.join("A Short Hike");
+        std::fs::create_dir_all(&folder).unwrap();
+        let video = folder.join("clip.mp4");
+        std::fs::write(&video, b"video bytes").unwrap();
+        laqtah_media::catalog::Catalog::default().save(&root).unwrap();
+
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.clips = sample_clips();
+        state.clips_loaded = true;
+        let clip = &mut state.clips[0];
+        clip.path = video.to_string_lossy().into_owned();
+        clip.audio_labels = vec!["Game".into(), "Microphone".into()];
+        let clip_id = clip.clip_id.clone();
+        state.selected_clip = Some(clip_id.clone());
+        state.view = state::View::Viewer;
+        let prepared = sample_prepared(&state.clips[0]);
+        let edits = laqtah_media::edits::initial(&prepared);
+        assert!(state.apply(state::Update::ClipEdits { clip_id: clip_id.clone(), edits }));
+        state.set_viewer_trim(1.0, 4.0);
+
+        let mut rt = Runtime::new(state, view::view, (1180.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("viewer-audio-trigger").is_some());
+        assert!(rt.find("viewer-audio-menu").is_none());
+        assert!(rt.find("viewer-track-mute-1").is_none());
+        click(&mut rt, "viewer-audio-trigger");
+        assert!(rt.state.viewer_audio_menu);
+        assert!(rt.find("viewer-audio-menu").is_some());
+        assert!(rt.find("viewer-track-mute-1").is_some());
+        assert!(rt.find("viewer-track-mute-2").is_some());
+        assert!(rt.find("viewer-audio-hint").is_none());
+        assert!(rt.find("viewer-audio-error").is_none());
+
+        click(&mut rt, "viewer-track-mute-1");
+        assert!(rt.state.edits.as_ref().unwrap().tracks[0].muted);
+        assert_eq!(
+            rt.state.edits.as_ref().unwrap().trim_start,
+            1.0,
+            "the pending trim stays in memory"
+        );
+        assert!(actions.try_recv().is_err(), "saving the edit model needs no controller action");
+        let saved = laqtah_media::edits::load_for(&video, &clip_id, 48.0, &[1, 2]);
+        assert!(saved.tracks[0].muted, "the mute is saved in the clip's edit model");
+        assert_eq!(saved.trim_start, 0.0, "uncommitted trim is not persisted by a mute");
+        assert_eq!(saved.trim_end, 48.0);
+
+        click(&mut rt, "viewer-track-mute-1");
+        assert!(!rt.state.edits.as_ref().unwrap().tracks[0].muted);
+        let saved = laqtah_media::edits::load_for(&video, &clip_id, 48.0, &[1, 2]);
+        assert!(!saved.tracks[0].muted);
+        assert_eq!(saved.trim_start, 0.0);
+        assert!(rt.state.viewer_audio_menu, "the dropdown stays open for more mutes");
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: Default::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.viewer_audio_menu, "Escape closes the dropdown first");
+        assert_eq!(rt.state.view, state::View::Viewer, "the viewer stays open");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

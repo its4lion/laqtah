@@ -560,7 +560,7 @@ fn fallback_metadata(root: &Path, video: &Path) -> ClipMetadata {
         .map(|(index, label)| AudioTrack {
             stream_index: index as u32 + 1,
             source_id: None,
-            label: label.clone(),
+            label: audio_track_label(label).to_string(),
             codec: String::new(),
             channels: 0,
             sample_rate: 0,
@@ -668,6 +668,26 @@ pub fn free_bytes(root: &Path) -> Option<u64> {
     }
 }
 
+/// Removes the capture engine's source-kind prefix from a track label for display.
+///
+/// GSR names audio streams `Devices: …` or `Applications: …` in the container; the kind is
+/// already obvious from the track and its mute icon, so labels keep only the source name.
+pub fn audio_track_label(label: &str) -> &str {
+    let trimmed = label.trim();
+    for prefix in ["Devices:", "Applications:"] {
+        if trimmed.len() >= prefix.len()
+            && trimmed.is_char_boundary(prefix.len())
+            && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            let rest = trimmed[prefix.len()..].trim_start();
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    trimmed
+}
+
 /// Builds the summary of a clip from its catalog record.
 fn summary_from(record: &ClipRecord, path: &Path) -> ClipSummary {
     let metadata = &record.metadata;
@@ -686,7 +706,7 @@ fn summary_from(record: &ClipRecord, path: &Path) -> ClipSummary {
             .audio_tracks
             .iter()
             .filter(|track| !track.is_combined)
-            .map(|track| track.label.clone())
+            .map(|track| audio_track_label(&track.label).to_string())
             .collect(),
         game: metadata.game.clone(),
         favorite: record.favorite,
@@ -750,7 +770,8 @@ pub fn metadata_with_mix(
         .iter()
         .enumerate()
         .map(|(position, stream)| {
-            let label = stream.title.clone().unwrap_or_else(|| "Audio".to_string());
+            let label =
+                stream.title.as_deref().map(audio_track_label).unwrap_or("Audio").to_string();
             // The engine names a track after the device, with a prefix. The source id is the
             // stable identity, so it is looked up instead of guessed from the label.
             let is_combined = mix_first && position == 0;
@@ -1148,6 +1169,18 @@ mod tests {
         let still_there = library.scan().expect("scan again").pop().expect("one is left");
         assert_eq!(still_there.clip_id, "clip-starred");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audio_labels_drop_engine_source_prefixes() {
+        assert_eq!(
+            audio_track_label("Devices: Monitor of Crossfade: Voice Chat"),
+            "Monitor of Crossfade: Voice Chat"
+        );
+        assert_eq!(audio_track_label("Applications: Firefox"), "Firefox");
+        assert_eq!(audio_track_label("devices:Default output"), "Default output");
+        assert_eq!(audio_track_label("Game"), "Game");
+        assert_eq!(audio_track_label("Devices: "), "Devices:");
     }
 
     #[test]

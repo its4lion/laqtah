@@ -1,58 +1,35 @@
-//! Three structurally different Audio settings pages, built around two common patterns:
-//! a recording-audio card with a mode selector and source faders, and a separate-audio-tracks
-//! row with a switch.
+//! The Audio settings page.
 //!
-//! The controller contract has no recording-mode or separate-tracks flag. The mode is UI state
-//! (`State::audio_mode`) that rewrites the explicit source selection when the user switches:
-//! "All PC audio" keeps only the default output plus microphones, "Devices" keeps device/monitor
-//! plus microphones, and "Apps" keeps application plus microphone sources. The loaded selection
-//! derives the initial mode. The separate-tracks switch is the inverse of the contract's
-//! combined-track flag: on means no combined track, off adds one.
-//!
-//! `LAQTAH_AUDIO_VARIANT` picks a layout at render time (default: 1).
+//! Two layouts share one page: "All PC audio" records the default system output, while
+//! "Separate sources" presents one unified list of system outputs, device monitors and
+//! applications. Each selected source becomes its own track. The microphone stays in its own
+//! card with its device picker, input level, test meter and mono downmix. Track 1 can also be a
+//! combined stereo mix for players that only read the first track.
 
-use crate::state::{AudioMode, State, duration_label};
+use crate::state::{AudioMode, State};
 use laqtah_contract::AudioSourceKind::{self, *};
 use laqtah_contract::{Capabilities, CaptureSettings, RecordingChange};
-use rune::tok;
+use rune::tok::{self, type_};
 use rune::{El, TextStyle, col, el, icon, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, DescriptionList, IconButton,
-    IconButtonVariant, Kit, Progress, SegmentedControl, Select, SelectAppearance, Slider, Switch,
+    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, Kit, Progress, SegmentedControl, Select,
+    SelectAppearance, Slider, Switch,
 };
 use rune_theme_opencode::icons;
 
+const PAGE_TITLE: TextStyle = TextStyle::new(19.0, 650.0);
 const CARD_TITLE: TextStyle = TextStyle::new(17.0, 650.0);
 const TITLE: TextStyle = TextStyle::new(15.0, 600.0);
-
-const MODE_LABELS: [&str; 3] = ["All PC audio", "Devices", "Apps"];
-
-#[derive(Clone, Copy)]
-struct Group {
-    title: &'static str,
-    icon: &'static rune::Icon,
-    kinds: &'static [AudioSourceKind],
-}
-
-const GROUPS: [Group; 4] = [
-    Group { title: "System audio", icon: &icons::WAVEFORM, kinds: &[DefaultOutput, OutputMonitor] },
-    Group { title: "Microphones", icon: &icons::OUTLINE_WAVE_AUDIO, kinds: &[DefaultInput, Input] },
-    Group { title: "Applications", icon: &icons::WORKSPACE, kinds: &[Application] },
-    Group { title: "Other sources", icon: &icons::OUTLINE_DOTS, kinds: &[Output, Unknown] },
-];
+const HINT: TextStyle = TextStyle::new(12.0, 450.0);
+const AUDIO_BITRATES: [u32; 7] = [64, 96, 128, 160, 192, 256, 320];
 
 #[derive(Clone)]
 struct Source {
     id: String,
     label: String,
     kind: AudioSourceKind,
-    group: usize,
     percent: u8,
     selected: bool,
-}
-
-fn group_of(kind: AudioSourceKind) -> usize {
-    GROUPS.iter().position(|group| group.kinds.contains(&kind)).unwrap_or(3)
 }
 
 fn is_microphone(kind: AudioSourceKind) -> bool {
@@ -68,6 +45,17 @@ fn source_icon(kind: AudioSourceKind) -> &'static rune::Icon {
     }
 }
 
+fn source_kind_label(kind: AudioSourceKind) -> &'static str {
+    match kind {
+        DefaultOutput => "Default system output",
+        OutputMonitor => "Device monitor",
+        Output => "Output device",
+        Application => "Application",
+        DefaultInput | Input => "Microphone",
+        Unknown => "Audio source",
+    }
+}
+
 fn collect_sources(caps: &Capabilities, capture: &CaptureSettings) -> Vec<Source> {
     let mut sources = Vec::new();
     for id in &capture.audio_source_ids {
@@ -79,7 +67,6 @@ fn collect_sources(caps: &Capabilities, capture: &CaptureSettings) -> Vec<Source
             id: id.clone(),
             label,
             kind,
-            group: group_of(kind),
             percent: capture.audio_volume(id).min(laqtah_contract::AudioVolume::MAX_PERCENT),
             selected: true,
         });
@@ -92,7 +79,6 @@ fn collect_sources(caps: &Capabilities, capture: &CaptureSettings) -> Vec<Source
             id: source.id.clone(),
             label: source.label.clone(),
             kind: source.kind,
-            group: group_of(source.kind),
             percent: capture
                 .audio_volume(&source.id)
                 .min(laqtah_contract::AudioVolume::MAX_PERCENT),
@@ -100,14 +86,6 @@ fn collect_sources(caps: &Capabilities, capture: &CaptureSettings) -> Vec<Source
         });
     }
     sources
-}
-
-fn selected_sources(sources: &[Source]) -> Vec<&Source> {
-    sources.iter().filter(|source| source.selected).collect()
-}
-
-fn available_sources(sources: &[Source]) -> Vec<&Source> {
-    sources.iter().filter(|source| !source.selected).collect()
 }
 
 fn source_checkbox(
@@ -178,139 +156,59 @@ fn icon_tile(kit: &Kit, glyph: &'static rune::Icon, size: f32, tint: rune::Color
         .a11y_hidden()
 }
 
-fn mode_from_label(label: &str) -> AudioMode {
-    if label.eq_ignore_ascii_case("all pc audio")
-        || label.eq_ignore_ascii_case("all desktop")
-        || label.eq_ignore_ascii_case("desktop")
-    {
-        AudioMode::AllPcAudio
-    } else if label.eq_ignore_ascii_case("devices") {
-        AudioMode::Devices
-    } else {
-        AudioMode::Apps
-    }
+fn section_label(t: &tok::Theme, title: &str) -> El {
+    text(title).font(type_::SECTION).color(t.text_secondary).px(12.0)
 }
 
-fn mode_index(labels: &[&str], mode: AudioMode) -> usize {
-    labels.iter().position(|label| mode_from_label(label) == mode).unwrap_or(0)
+fn settings_section(t: &tok::Theme, title: &str, card: El) -> El {
+    col().w_full().gap(6.0).child(section_label(t, title)).child(card)
 }
 
-/// The dropdown shape used by V1's "Recording mode" control.
-fn mode_select(
-    kit: &Kit,
-    mode: AudioMode,
-    open: bool,
-    disabled: bool,
-    locked: bool,
-    overlays: &mut Vec<El>,
-) -> El {
-    const KEY: &str = "settings-audio-mode";
-    let select = Select::new(KEY, &MODE_LABELS)
-        .appearance(SelectAppearance::Field)
-        .width(176.0)
-        .label("Recording mode")
-        .current(Some(mode.label()))
-        .disabled(disabled || locked)
-        .open(open)
-        .on_toggle(|s: &mut State| {
-            s.settings_menu = (s.settings_menu.as_deref() != Some(KEY)).then(|| KEY.to_string());
-        })
-        .on_close(|s: &mut State| s.settings_menu = None)
-        .on_choose(|s: &mut State, choice, _| {
-            s.settings_menu = None;
-            s.set_audio_mode(mode_from_label(choice));
-        })
-        .build(kit, overlays);
-    el().key(KEY).child(select)
-}
-
-/// The segmented shape used by V2's summary and V3's first step.
-fn mode_segmented(
-    kit: &Kit,
-    labels: &[&'static str],
-    mode: AudioMode,
-    disabled: bool,
-    locked: bool,
-) -> El {
-    let mut control = SegmentedControl::new(labels, Some(mode_index(labels, mode)))
-        .label("Recording mode")
+fn layout_picker(kit: &Kit, mode: AudioMode, disabled: bool, locked: bool) -> El {
+    let mut control = SegmentedControl::new(&AudioMode::LABELS, Some(mode.index()))
+        .label("Audio layout")
         .fit()
-        .on_pick({
-            let labels = labels.to_vec();
-            move |s: &mut State, index, _| {
-                s.set_audio_mode(mode_from_label(labels[index]));
-            }
+        .on_pick(|s: &mut State, index, _| {
+            s.set_audio_mode(if index == 0 { AudioMode::AllPcAudio } else { AudioMode::Separate });
         });
     if disabled || locked {
-        for index in 0..labels.len() {
+        for index in 0..AudioMode::ALL.len() {
             control = control.segment_state(index, rune_kit::State::Disabled);
         }
     }
-    control.build(kit).key("settings-audio-mode")
+    control.build(kit).key("settings-audio-layout")
 }
 
-/// "Separate audio tracks" is the inverse of the contract's combined-track flag
-/// (`CaptureSettings::audio_mix_first`), which is the only output-shape option the controller
-/// stores. The switch's current value is the *new* combined value: turning separate tracks off
-/// (`separate == false`) adds the combined track, turning it on removes it.
-fn separate_tracks_switch(
-    kit: &Kit,
-    capture: &CaptureSettings,
-    disabled: bool,
-    locked: bool,
-) -> El {
-    let separate = !capture.audio_mix_first;
-    Switch::new(separate)
-        .standard()
-        .label("Separate audio tracks")
-        .hide_label()
-        .disabled(disabled || locked)
-        .on_toggle(move |s: &mut State| {
-            s.change_recording(RecordingChange::CompatibilityMix(separate));
-        })
-        .build(kit)
-        .key("settings-compatibility-mix")
-}
-
-fn mode_description(mode: AudioMode) -> &'static str {
-    match mode {
-        AudioMode::AllPcAudio => {
-            "Captures everything playing on your PC — your game, Discord, Spotify and browsers."
-        }
-        AudioMode::Devices => {
-            "Only system and device sources are shown. Each selected device becomes its own track."
-        }
-        AudioMode::Apps => {
-            "Only application sources are shown. Each selected app becomes its own track."
-        }
+fn selected_summary(selected: &[Source]) -> String {
+    if selected.is_empty() {
+        return "No sources selected".to_string();
+    }
+    let apps = selected.iter().filter(|source| source.kind == Application).count();
+    let devices = selected.len().saturating_sub(apps);
+    let mut parts = Vec::new();
+    if devices > 0 {
+        parts.push(format!("{devices} device{}", if devices == 1 { "" } else { "s" }));
+    }
+    if apps > 0 {
+        parts.push(format!("{apps} app{}", if apps == 1 { "" } else { "s" }));
+    }
+    if parts.is_empty() {
+        format!("{} selected", selected.len())
+    } else {
+        format!("{} selected · {}", selected.len(), parts.join(", "))
     }
 }
 
-fn track_audio_megabytes(capture: &CaptureSettings) -> f64 {
-    f64::from(capture.audio_bitrate_kbps)
-        * capture.audio_track_count() as f64
-        * f64::from(capture.replay_seconds)
-        / 8000.0
-}
-
-fn source_count_badge(kit: &Kit, count: usize, singular: &str, plural: &str) -> El {
-    Badge::new(format!("{count} {}", if count == 1 { singular } else { plural }))
-        .variant(BadgeVariant::Subtle)
-        .mono()
-        .build(kit)
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn audio_settings_variant(
-    index: u8,
+pub(crate) fn audio_settings(
     t: &tok::Theme,
     kit: &Kit,
     caps: &Capabilities,
     capture: &CaptureSettings,
     mode: AudioMode,
-    mode_menu_open: bool,
-    mic_menu_open: bool,
     sources_expanded: bool,
+    bitrate_menu_open: bool,
+    mic_menu_open: bool,
     mic_level: u8,
     mic_level_reason: Option<&str>,
     disabled: bool,
@@ -318,174 +216,34 @@ pub(crate) fn audio_settings_variant(
     overlays: &mut Vec<El>,
 ) -> El {
     let sources = collect_sources(caps, capture);
-    match index {
-        2 => two_pane_mixer(t, kit, capture, &sources, mode, sources_expanded, disabled, locked),
-        3 => step_cards(t, kit, capture, &sources, mode, disabled, locked),
-        _ => audio_card(
-            t,
-            kit,
-            caps,
-            capture,
-            &sources,
-            mode,
-            mode_menu_open,
-            mic_menu_open,
-            mic_level,
-            mic_level_reason,
-            disabled,
-            locked,
-            overlays,
-        ),
-    }
-}
-
-// ------------------------------------------------------------------ 1: Card layout
-
-fn is_device_source(kind: AudioSourceKind) -> bool {
-    matches!(kind, DefaultOutput | OutputMonitor | Output)
-}
-
-fn is_app_source(kind: AudioSourceKind) -> bool {
-    kind == Application
-}
-
-/// V2/V3 show every source in All PC audio, and only the matching kind in the other modes.
-/// V1 uses its own body builder because All PC audio intentionally has no source list there.
-fn source_in_mode(kind: AudioSourceKind, mode: AudioMode) -> bool {
-    match mode {
-        AudioMode::AllPcAudio => true,
-        AudioMode::Devices => is_device_source(kind),
-        AudioMode::Apps => is_app_source(kind),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn audio_card(
-    t: &tok::Theme,
-    kit: &Kit,
-    caps: &Capabilities,
-    capture: &CaptureSettings,
-    sources: &[Source],
-    mode: AudioMode,
-    mode_menu_open: bool,
-    mic_menu_open: bool,
-    mic_level: u8,
-    mic_level_reason: Option<&str>,
-    disabled: bool,
-    locked: bool,
-    overlays: &mut Vec<El>,
-) -> El {
-    let mut scoped: Vec<Source> = sources
-        .iter()
-        .filter(|source| match mode {
-            AudioMode::AllPcAudio => false,
-            AudioMode::Devices => is_device_source(source.kind),
-            AudioMode::Apps => is_app_source(source.kind),
-        })
-        .cloned()
-        .collect();
-    scoped.sort_by_key(|source| !source.selected);
-    let selected = scoped.iter().filter(|source| source.selected).count();
-    let total = scoped.len();
-    let summary = match mode {
-        AudioMode::AllPcAudio => {
-            "System audio and the microphone are controlled separately.".to_owned()
-        }
-        AudioMode::Devices => format!("{selected} of {total} device sources selected."),
-        AudioMode::Apps => format!("{selected} of {total} apps selected."),
-    };
-
     let header = row()
         .w_full()
-        .gap(16.0)
         .items_start()
+        .gap(16.0)
+        .key("settings-audio-header")
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(3.0)
-                .child(text("Recording audio").font(CARD_TITLE).color(t.text))
-                .child(text(summary).font(kit.ty.small).color(t.text_secondary).wrap()),
-        )
-        .child(
-            row().gap(8.0).items_end().child(
-                col()
-                    .gap(4.0)
-                    .items_end()
-                    .child(text("Recording mode").font(kit.ty.small).color(t.text_secondary))
-                    .child(mode_select(kit, mode, mode_menu_open, disabled, locked, overlays)),
-            ),
-        );
-
-    let body = match mode {
-        AudioMode::AllPcAudio => all_pc_audio_body(t, kit, sources, disabled, locked),
-        AudioMode::Devices => {
-            if scoped.is_empty() {
-                empty_mode_body(
-                    t,
-                    kit,
-                    "No device audio sources detected.",
-                    "settings-audio-devices-empty",
-                )
-            } else {
-                let mut rows = col().w_full().gap(0.0);
-                for (index, source) in scoped.iter().enumerate() {
-                    if index > 0 {
-                        rows = rows.child(el().h(1.0).w_full().fill(t.separator).a11y_hidden());
-                    }
-                    rows = rows.child(device_row(t, kit, source, disabled, locked));
-                }
-                rows
-            }
-        }
-        AudioMode::Apps => {
-            if scoped.is_empty() {
-                apps_empty_state(t, kit, disabled, locked)
-            } else {
-                let mut rows = col().w_full().gap(0.0);
-                for (index, source) in scoped.iter().enumerate() {
-                    if index > 0 {
-                        rows = rows.child(el().h(1.0).w_full().fill(t.separator).a11y_hidden());
-                    }
-                    rows = rows.child(app_row(t, kit, source, disabled, locked));
-                }
-                rows
-            }
-        }
-    };
-
-    let mut card = col()
-        .w_full()
-        .padding(18.0)
-        .gap(12.0)
-        .fill(t.card)
-        .radius(kit.radius.lg)
-        .border(1.0, t.card_border)
-        .child(header)
-        .child(el().h(1.0).w_full().fill(t.separator).a11y_hidden())
-        .child(body);
-    if mode != AudioMode::AllPcAudio {
-        card = card.child(
-            row()
-                .w_full()
-                .gap(7.0)
-                .center_y()
-                .child(icon(&icons::INFO, 14.0).color(t.text_secondary).a11y_hidden())
+                .child(text("Audio").font(PAGE_TITLE).color(t.text))
                 .child(
-                    text("Additional apps will appear here when they start playing audio.")
-                        .font(kit.ty.small)
+                    text("Choose what gets recorded and how each source is saved.")
+                        .font(HINT)
                         .color(t.text_secondary)
                         .wrap(),
-                )
-                .key("settings-audio-hint"),
-        );
-    }
+                ),
+        )
+        .child(layout_picker(kit, mode, disabled, locked));
 
-    card = card
-        .child(el().h(1.0).w_full().fill(t.separator).a11y_hidden())
-        .child(separate_tracks_card(t, kit, capture, disabled, locked));
-
-    col().w_full().gap(12.0).child(card).child(microphone_card(
+    let output = match mode {
+        AudioMode::AllPcAudio => all_pc_section(t, kit, &sources, disabled, locked),
+        AudioMode::Separate => {
+            separate_sources_section(t, kit, &sources, sources_expanded, disabled, locked)
+        }
+    };
+    let tracking = tracking_section(t, kit, capture, disabled, locked, bitrate_menu_open, overlays);
+    let microphone = microphone_card(
         t,
         kit,
         caps,
@@ -496,10 +254,20 @@ fn audio_card(
         disabled,
         locked,
         overlays,
-    ))
+    );
+    col()
+        .key("settings-audio-page")
+        .w_full()
+        .gap(14.0)
+        .child(header)
+        .child(output)
+        .child(tracking)
+        .child(microphone)
 }
 
-fn all_pc_audio_body(
+// ------------------------------------------------------------------ All PC audio
+
+fn all_pc_section(
     t: &tok::Theme,
     kit: &Kit,
     sources: &[Source],
@@ -508,20 +276,14 @@ fn all_pc_audio_body(
 ) -> El {
     let default = sources.iter().find(|source| source.kind == DefaultOutput);
     let selected = default.is_some_and(|source| source.selected);
-    let mut confirmation = row()
+    let mut row = row()
         .w_full()
+        .min_h(56.0)
         .padding(12.0)
         .gap(12.0)
         .center_y()
-        .fill(kit.c.layer_02)
-        .radius(kit.radius.md)
-        .border(1.0, t.card_border)
         .key("settings-audio-use-default-output")
-        .child(
-            icon(&icons::MONITOR, 18.0)
-                .color(if selected { t.text } else { t.text_secondary })
-                .a11y_hidden(),
-        )
+        .child(icon_tile(kit, &icons::MONITOR, 30.0, t.text_secondary))
         .child(
             col()
                 .grow(1.0)
@@ -539,13 +301,13 @@ fn all_pc_audio_body(
                     .wrap(),
                 ),
         );
-    confirmation = match default {
+    row = match default {
         Some(_) if selected => {
-            confirmation.child(Badge::new("Selected").variant(BadgeVariant::Subtle).build(kit))
+            row.child(Badge::new("Selected").variant(BadgeVariant::Subtle).build(kit))
         }
         Some(source) => {
             let id = source.id.clone();
-            confirmation.child(
+            row.child(
                 Button::new("Use default output")
                     .variant(ButtonVariant::Outline)
                     .disabled(disabled || locked)
@@ -556,122 +318,301 @@ fn all_pc_audio_body(
                     .key("settings-audio-use-default-output-button"),
             )
         }
-        None => {
-            confirmation.child(Badge::new("Not detected").variant(BadgeVariant::Warning).build(kit))
-        }
+        None => row.child(Badge::new("Not detected").variant(BadgeVariant::Warning).build(kit)),
     };
-    col()
+    let card = col()
         .w_full()
-        .gap(12.0)
+        .fill(t.card)
+        .radius(kit.radius.lg)
+        .border(1.0, t.card_border)
+        .child(row)
+        .child(el().h(1.0).w_full().fill(t.separator).a11y_hidden())
         .child(
             text("System output is captured; the microphone follows its own card.")
-                .font(kit.ty.ui)
-                .color(t.text)
+                .font(kit.ty.small)
+                .color(t.text_secondary)
                 .wrap()
+                .padding(12.0)
                 .key("settings-audio-all-summary"),
-        )
-        .child(confirmation)
+        );
+    settings_section(t, "Output", card).key("settings-audio-all")
 }
 
-fn empty_mode_body(t: &tok::Theme, kit: &Kit, message: &str, key: &'static str) -> El {
-    row()
+// ------------------------------------------------------------------ Separate sources
+
+fn separate_sources_section(
+    t: &tok::Theme,
+    kit: &Kit,
+    sources: &[Source],
+    expanded: bool,
+    disabled: bool,
+    locked: bool,
+) -> El {
+    let selected: Vec<Source> = sources
+        .iter()
+        .filter(|source| source.selected && !is_microphone(source.kind))
+        .cloned()
+        .collect();
+    let available: Vec<Source> = sources
+        .iter()
+        .filter(|source| !source.selected && !is_microphone(source.kind))
+        .cloned()
+        .collect();
+    let visible: Vec<&Source> = if expanded {
+        selected.iter().chain(available.iter()).collect()
+    } else {
+        selected.iter().collect()
+    };
+
+    let mut rows = col().w_full().gap(0.0);
+    if visible.is_empty() {
+        rows = rows.child(
+            text("No audio sources selected. Add a device or application to start recording.")
+                .font(kit.ty.small)
+                .color(t.text_secondary)
+                .wrap()
+                .padding(12.0)
+                .key("settings-audio-empty"),
+        );
+    } else {
+        for (index, source) in visible.iter().enumerate() {
+            if index > 0 {
+                rows = rows.child(el().h(1.0).w_full().fill(t.separator).a11y_hidden());
+            }
+            rows = rows.child(separate_source_row(t, kit, source, disabled, locked));
+        }
+    }
+    let has_available = !available.is_empty();
+    let button_label = if expanded { "Hide available" } else { "Add source" };
+    let footer = row()
         .w_full()
-        .padding(8.0)
-        .gap(8.0)
-        .center_y()
-        .key(key)
-        .child(icon(&icons::INFO, 15.0).color(t.text_secondary).a11y_hidden())
-        .child(text(message).font(kit.ty.small).color(t.text_secondary).wrap())
-}
-
-fn apps_empty_state(t: &tok::Theme, kit: &Kit, disabled: bool, locked: bool) -> El {
-    col()
-        .w_full()
-        .padding(8.0)
-        .gap(10.0)
-        .key("settings-audio-apps-empty")
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(icon(&icons::INFO, 15.0).color(t.text_secondary).a11y_hidden())
-                .child(
-                    text("No application audio detected. Switch to Devices or All PC audio.")
-                        .font(kit.ty.ui)
-                        .color(t.text)
-                        .wrap(),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    Button::new("Devices")
-                        .variant(ButtonVariant::Outline)
-                        .disabled(disabled || locked)
-                        .on_press(|s: &mut State| s.set_audio_mode(AudioMode::Devices))
-                        .build(kit)
-                        .key("settings-audio-empty-devices"),
-                )
-                .child(
-                    Button::new("All PC audio")
-                        .variant(ButtonVariant::Outline)
-                        .disabled(disabled || locked)
-                        .on_press(|s: &mut State| s.set_audio_mode(AudioMode::AllPcAudio))
-                        .build(kit)
-                        .key("settings-audio-empty-all-pc"),
-                ),
-        )
-}
-
-// Deferred on purpose: real desktop-entry icons need a validated icon id or path in the capture
-// contract. Today an application source is an audio-server label (`app:Firefox`), not a
-// desktop-entry basename, and `AudioSource` exposes only id/label/kind. Guessing an icon from the
-// label would show the wrong artwork for some applications, so every app keeps this generic
-// window glyph until discovery can provide a validated icon identity.
-fn app_icon(kit: &Kit, source: &Source) -> El {
-    el().key(format!("settings-audio-app-icon-{}", source.id))
-        .size(30.0, 30.0)
-        .radius(kit.radius.md)
-        .fill(kit.c.layer_03)
-        .center()
-        .opacity(if source.selected { 1.0 } else { 0.62 })
-        .child(
-            icon(&icons::WORKSPACE, 17.0)
-                .color(if source.selected { kit.c.text_base } else { kit.c.text_muted })
-                .a11y_hidden(),
-        )
-        .a11y_hidden()
-}
-
-fn app_row(t: &tok::Theme, kit: &Kit, source: &Source, disabled: bool, locked: bool) -> El {
-    let dim = !source.selected;
-    row()
-        .w_full()
-        .min_h(58.0)
-        .px(2.0)
-        .py(8.0)
+        .padding(10.0)
         .gap(12.0)
         .center_y()
-        .child(source_checkbox(kit, source, false, disabled, locked))
-        .child(app_icon(kit, source))
         .child(
-            text(&source.label)
-                .font(kit.ty.ui)
-                .color(if dim { t.text_secondary.alpha(0.72) } else { t.text })
+            text(selected_summary(&selected))
+                .font(kit.ty.small)
+                .color(t.text_secondary)
                 .grow(1.0)
                 .min_w(0.0)
                 .wrap(),
         )
-        .child(volume_slider(kit, source, disabled, Some(176.0)).opacity(if dim {
+        .child(
+            Button::new(button_label)
+                .variant(ButtonVariant::Outline)
+                .disabled(disabled || locked || (!has_available && !expanded))
+                .on_press(move |s: &mut State| {
+                    s.audio_sources_expanded = !expanded;
+                })
+                .build(kit)
+                .key("settings-audio-add-source"),
+        );
+    let card = col()
+        .w_full()
+        .fill(t.card)
+        .radius(kit.radius.lg)
+        .border(1.0, t.card_border)
+        .child(rows)
+        .child(el().h(1.0).w_full().fill(t.separator).a11y_hidden())
+        .child(footer);
+    settings_section(t, "Sources", card).key("settings-audio-separate")
+}
+
+fn separate_source_row(
+    t: &tok::Theme,
+    kit: &Kit,
+    source: &Source,
+    disabled: bool,
+    locked: bool,
+) -> El {
+    let dim = !source.selected;
+    let icon_key = if source.kind == Application {
+        format!("settings-audio-app-icon-{}", source.id)
+    } else {
+        format!("settings-audio-icon-{}", source.id)
+    };
+    row()
+        .w_full()
+        .min_h(56.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(12.0)
+        .center_y()
+        .child(source_checkbox(kit, source, false, disabled, locked))
+        .child(
+            icon_tile(
+                kit,
+                source_icon(source.kind),
+                30.0,
+                if dim { t.text_secondary.alpha(0.55) } else { t.text_secondary },
+            )
+            .key(icon_key),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(&source.label)
+                        .font(kit.ty.ui)
+                        .color(if dim { t.text_secondary.alpha(0.72) } else { t.text })
+                        .wrap(),
+                )
+                .child(
+                    text(source_kind_label(source.kind))
+                        .font(kit.ty.small)
+                        .color(t.text_secondary.alpha(0.8)),
+                ),
+        )
+        .child(volume_slider(kit, source, disabled, Some(150.0)).opacity(if dim {
             0.5
         } else {
             1.0
         }))
         .child(percent_text(t, source.percent, dim))
 }
+
+// ------------------------------------------------------------------ Tracking
+
+fn combined_mix_row(
+    t: &tok::Theme,
+    kit: &Kit,
+    capture: &CaptureSettings,
+    disabled: bool,
+    locked: bool,
+) -> El {
+    let mixed = capture.audio_mix_first;
+    row()
+        .w_full()
+        .min_h(56.0)
+        .gap(16.0)
+        .padding(12.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(text("Combined stereo mix").font(TITLE).color(t.text))
+                .child(
+                    text("Also save track 1 with everything mixed; individual tracks stay below it. App levels also affect their playback while this is on.")
+                        .font(kit.ty.small)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        )
+        .child(
+            Switch::new(mixed)
+                .standard()
+                .label("Combined stereo mix")
+                .hide_label()
+                .disabled(disabled || locked)
+                .on_toggle(move |s: &mut State| {
+                    s.change_recording(RecordingChange::CompatibilityMix(!mixed));
+                })
+                .build(kit)
+                .key("settings-audio-combined-mix"),
+        )
+}
+
+fn audio_bitrate_select(
+    kit: &Kit,
+    current: u32,
+    open: bool,
+    disabled: bool,
+    locked: bool,
+    overlays: &mut Vec<El>,
+) -> El {
+    const KEY: &str = "settings-audio-bitrate";
+    let mut options: Vec<u32> = AUDIO_BITRATES.to_vec();
+    if !options.contains(&current) {
+        options.push(current);
+        options.sort_unstable();
+    }
+    let items: Vec<(String, u32)> =
+        options.into_iter().map(|kbps| (format!("{kbps} kbps"), kbps)).collect();
+    let labels: Vec<&str> = items.iter().map(|(label, _)| label.as_str()).collect();
+    let selected = items.iter().position(|(_, kbps)| *kbps == current);
+    let current_label = format!("{current} kbps");
+    Select::new(KEY, &labels)
+        .appearance(SelectAppearance::Field)
+        .width(160.0)
+        .label("Audio bitrate")
+        .current(selected.map(|index| labels[index]))
+        .placeholder(current_label)
+        .disabled(disabled || locked)
+        .open(open)
+        .on_toggle(|s: &mut State| {
+            s.settings_menu = (s.settings_menu.as_deref() != Some(KEY)).then(|| KEY.to_string());
+        })
+        .on_close(|s: &mut State| s.settings_menu = None)
+        .on_choose(move |s: &mut State, choice, _| {
+            s.settings_menu = None;
+            if let Some((_, kbps)) = items.iter().find(|(label, _)| label == choice)
+                && *kbps != current
+            {
+                s.change_recording(RecordingChange::AudioBitrate(*kbps));
+            }
+        })
+        .build(kit, overlays)
+}
+
+fn bitrate_row(
+    t: &tok::Theme,
+    kit: &Kit,
+    capture: &CaptureSettings,
+    disabled: bool,
+    locked: bool,
+    open: bool,
+    overlays: &mut Vec<El>,
+) -> El {
+    let select =
+        audio_bitrate_select(kit, capture.audio_bitrate_kbps, open, disabled, locked, overlays);
+    row()
+        .w_full()
+        .min_h(56.0)
+        .gap(16.0)
+        .padding(12.0)
+        .center_y()
+        .key("settings-audio-bitrate-row")
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(text("Audio bitrate").font(TITLE).color(t.text))
+                .child(
+                    text("Per track, for new recordings.")
+                        .font(kit.ty.small)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        )
+        .child(select)
+}
+
+fn tracking_section(
+    t: &tok::Theme,
+    kit: &Kit,
+    capture: &CaptureSettings,
+    disabled: bool,
+    locked: bool,
+    bitrate_menu_open: bool,
+    overlays: &mut Vec<El>,
+) -> El {
+    let card = col()
+        .w_full()
+        .fill(t.card)
+        .radius(kit.radius.lg)
+        .border(1.0, t.card_border)
+        .child(combined_mix_row(t, kit, capture, disabled, locked))
+        .child(el().h(1.0).w_full().fill(t.separator).a11y_hidden())
+        .child(bitrate_row(t, kit, capture, disabled, locked, bitrate_menu_open, overlays));
+    settings_section(t, "Tracking", card).key("settings-audio-tracking")
+}
+
+// ------------------------------------------------------------------ Microphone
 
 #[allow(clippy::too_many_arguments)]
 fn microphone_card(
@@ -761,7 +702,6 @@ fn microphone_card(
         id: chosen.id.clone(),
         label: chosen.label.clone(),
         kind: chosen.kind,
-        group: group_of(chosen.kind),
         percent: capture.audio_volume(&chosen.id).min(laqtah_contract::AudioVolume::MAX_PERCENT),
         selected: enabled,
     };
@@ -931,561 +871,4 @@ fn mic_test_row(
                 .key("settings-audio-mic-level"),
         );
     row
-}
-
-fn device_row(t: &tok::Theme, kit: &Kit, source: &Source, disabled: bool, locked: bool) -> El {
-    let dim = !source.selected;
-    row()
-        .w_full()
-        .min_h(54.0)
-        .px(2.0)
-        .py(8.0)
-        .gap(12.0)
-        .center_y()
-        .child(source_checkbox(kit, source, false, disabled, locked))
-        .child(
-            icon(source_icon(source.kind), 18.0)
-                .color(if dim { t.text_secondary.alpha(0.55) } else { t.text_secondary })
-                .a11y_hidden(),
-        )
-        .child(
-            text(&source.label)
-                .font(kit.ty.ui)
-                .color(if dim { t.text_secondary.alpha(0.72) } else { t.text })
-                .grow(1.0)
-                .min_w(0.0)
-                .wrap(),
-        )
-        .child(volume_slider(kit, source, disabled, Some(176.0)).opacity(if dim {
-            0.5
-        } else {
-            1.0
-        }))
-        .child(percent_text(t, source.percent, dim))
-}
-
-fn separate_tracks_card(
-    t: &tok::Theme,
-    kit: &Kit,
-    capture: &CaptureSettings,
-    disabled: bool,
-    locked: bool,
-) -> El {
-    // With the mixed track, app levels are applied live so the mix matches the separate tracks;
-    // that also changes the app's playback for the session. Separate tracks defer the level to
-    // the saved file and never touch playback.
-    let description = if capture.audio_mix_first {
-        "A combined first track is added for players that only read one. App levels also change their playback while this is on."
-    } else {
-        "Save your audio tracks separately so you can mute specific tracks in the editor."
-    };
-    row()
-        .w_full()
-        .gap(16.0)
-        .center_y()
-        .key("settings-audio-separate-tracks")
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(text("Separate audio tracks").font(TITLE).color(t.text))
-                .child(text(description).font(kit.ty.small).color(t.text_secondary).wrap()),
-        )
-        .child(separate_tracks_switch(kit, capture, disabled, locked))
-}
-
-// ------------------------------------------------------------------ 2: two-pane mixer
-
-#[allow(clippy::too_many_arguments)]
-fn two_pane_mixer(
-    t: &tok::Theme,
-    kit: &Kit,
-    capture: &CaptureSettings,
-    sources: &[Source],
-    mode: AudioMode,
-    sources_expanded: bool,
-    disabled: bool,
-    locked: bool,
-) -> El {
-    let visible: Vec<Source> =
-        sources.iter().filter(|source| source_in_mode(source.kind, mode)).cloned().collect();
-    let selected = selected_sources(&visible);
-    let available = available_sources(&visible);
-    let track_count = capture.audio_track_count();
-    let audio_mb = track_audio_megabytes(capture);
-
-    let mut left = col()
-        .w_full()
-        .padding(16.0)
-        .gap(12.0)
-        .fill(t.card)
-        .radius(kit.radius.lg)
-        .border(1.0, t.card_border)
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .items_start()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(3.0)
-                        .child(text("Selected sources").font(CARD_TITLE).color(t.text))
-                        .child(
-                            text("Each channel becomes its own editable track.")
-                                .font(kit.ty.small)
-                                .color(t.text_secondary)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    Button::new(if sources_expanded { "Hide sources" } else { "Add sources" })
-                        .variant(ButtonVariant::Outline)
-                        .disabled(disabled || locked || (available.is_empty() && !sources_expanded))
-                        .on_press(move |s: &mut State| {
-                            s.audio_sources_expanded = !sources_expanded;
-                        })
-                        .build(kit)
-                        .key("settings-audio-add-toggle"),
-                ),
-        );
-
-    if selected.is_empty() {
-        left = left.child(
-            text("No sources selected yet. Add one to start recording audio.")
-                .font(kit.ty.small)
-                .color(t.text_secondary)
-                .wrap()
-                .padding(8.0),
-        );
-    } else {
-        let mut channels = col().w_full().gap(8.0);
-        for source in selected {
-            channels = channels.child(mixer_channel(t, kit, source, disabled, locked));
-        }
-        left = left.child(channels);
-    }
-
-    if sources_expanded {
-        left = left.child(mixer_add_drawer(t, kit, &visible, &available, disabled, locked));
-    }
-
-    let mut right = col()
-        .w_full()
-        .padding(16.0)
-        .gap(12.0)
-        .fill(t.card)
-        .radius(kit.radius.lg)
-        .border(1.0, t.card_border)
-        .key("settings-audio-summary")
-        .child(text("What will be recorded").font(CARD_TITLE).color(t.text))
-        .child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(text("Recording mode").font(kit.ty.small_medium).color(t.text_secondary))
-                .child(mode_segmented(kit, &MODE_LABELS, mode, disabled, locked))
-                .child(
-                    text(mode_description(mode))
-                        .font(kit.ty.small)
-                        .color(t.text_secondary)
-                        .wrap(),
-                ),
-        )
-        .child(el().h(1.0).w_full().fill(t.separator).a11y_hidden())
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .items_start()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(3.0)
-                        .child(text("Separate audio tracks").font(TITLE).color(t.text))
-                        .child(
-                            text("Turn this off to also add a combined playback track for editors that expect one stream.")
-                                .font(kit.ty.small)
-                                .color(t.text_secondary)
-                                .wrap(),
-                        ),
-                )
-                .child(separate_tracks_switch(kit, capture, disabled, locked)),
-        )
-        .child(el().h(1.0).w_full().fill(t.separator).a11y_hidden())
-        .child(
-            DescriptionList::new()
-                .label("Recording estimate")
-                .items([
-                    ("Tracks", track_count.to_string()),
-                    ("Per track", format!("{} kbps", capture.audio_bitrate_kbps)),
-                    ("Audio in replay", format!("~{audio_mb:.0} MB")),
-                ])
-                .dividers(true)
-                .build(kit)
-                .key("settings-audio-estimate"),
-        )
-        .child(
-            text("Estimated from the replay length and audio bitrate.")
-                .font(kit.ty.small)
-                .color(t.text_secondary)
-                .wrap(),
-        );
-
-    if locked {
-        right = right.child(Badge::new("Recording").variant(BadgeVariant::Warning).build(kit));
-    }
-
-    el().w_full().auto_fit_columns(320.0).gap(12.0).child(left).child(right)
-}
-
-fn mixer_channel(t: &tok::Theme, kit: &Kit, source: &Source, disabled: bool, locked: bool) -> El {
-    let id = source.id.clone();
-    let label = source.label.clone();
-    let kind = source.kind;
-    col()
-        .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .fill(kit.c.layer_02)
-        .radius(kit.radius.md)
-        .border(1.0, t.card_border)
-        .child(
-            row()
-                .w_full()
-                .gap(9.0)
-                .center_y()
-                .child(icon_tile(kit, source_icon(source.kind), 28.0, kit.c.text_muted))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(
-                            text(GROUPS[source.group].title)
-                                .font(kit.ty.small)
-                                .color(t.text_secondary),
-                        )
-                        .child(text(&source.label).font(kit.ty.ui_medium).color(t.text).wrap()),
-                )
-                .child(
-                    IconButton::new(&icons::CIRCLE_BAN_SIGN)
-                        .variant(IconButtonVariant::Ghost)
-                        .label(format!("Mute {label}"))
-                        .help(format!("Mute {label}; it stops being recorded as its own track"))
-                        .disabled(disabled || locked)
-                        .on_press(move |s: &mut State| {
-                            s.toggle_audio_source(id.clone(), false, kind);
-                        })
-                        .build(kit)
-                        .key(format!("settings-audio-{}", source.id)),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(volume_slider(kit, source, disabled, None))
-                .child(percent_text(t, source.percent, false)),
-        )
-}
-
-fn mixer_add_drawer(
-    t: &tok::Theme,
-    kit: &Kit,
-    sources: &[Source],
-    available: &[&Source],
-    disabled: bool,
-    locked: bool,
-) -> El {
-    let mut drawer = col()
-        .w_full()
-        .padding(12.0)
-        .gap(10.0)
-        .fill(kit.c.layer_02)
-        .radius(kit.radius.md)
-        .border(1.0, t.card_border)
-        .key("settings-audio-add")
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(text("Add sources").font(kit.ty.small_medium).color(t.text))
-                .child(source_count_badge(kit, available.len(), "available", "available")),
-        );
-
-    if available.is_empty() {
-        drawer = drawer.child(
-            text(if sources.is_empty() {
-                "No audio devices detected."
-            } else {
-                "Every detected source is already in the mix."
-            })
-            .font(kit.ty.small)
-            .color(t.text_secondary)
-            .wrap(),
-        );
-        return drawer;
-    }
-
-    for (index, group) in GROUPS.iter().enumerate() {
-        let group_sources = available.iter().filter(|source| source.group == index);
-        let mut section = col().w_full().gap(2.0).child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(icon(group.icon, 13.0).color(t.text_secondary.alpha(0.8)).a11y_hidden())
-                .child(
-                    text(group.title).font(kit.ty.small_medium).color(t.text_secondary.alpha(0.8)),
-                )
-                .pb(2.0),
-        );
-        let mut any = false;
-        for source in group_sources {
-            any = true;
-            section = section.child(mixer_available_row(t, kit, source, disabled, locked));
-        }
-        if any {
-            drawer = drawer.child(section);
-        }
-    }
-    drawer.child(
-        text("Additional apps will appear here when they start playing audio.")
-            .font(kit.ty.small)
-            .color(t.text_secondary)
-            .wrap()
-            .key("settings-audio-hint"),
-    )
-}
-
-fn mixer_available_row(
-    t: &tok::Theme,
-    kit: &Kit,
-    source: &Source,
-    disabled: bool,
-    locked: bool,
-) -> El {
-    row()
-        .w_full()
-        .min_h(30.0)
-        .gap(7.0)
-        .center_y()
-        .child(
-            icon(source_icon(source.kind), 14.0).color(t.text_secondary.alpha(0.6)).a11y_hidden(),
-        )
-        .child(source_checkbox(kit, source, true, disabled, locked).grow(1.0).min_w(0.0))
-}
-
-// ------------------------------------------------------------------ 3: step cards
-
-fn step_cards(
-    t: &tok::Theme,
-    kit: &Kit,
-    capture: &CaptureSettings,
-    sources: &[Source],
-    mode: AudioMode,
-    disabled: bool,
-    locked: bool,
-) -> El {
-    let visible: Vec<Source> =
-        sources.iter().filter(|source| source_in_mode(source.kind, mode)).cloned().collect();
-    let selected = selected_sources(&visible);
-    let track_count = capture.audio_track_count();
-    let audio_mb = track_audio_megabytes(capture);
-    let replay = duration_label(f64::from(capture.replay_seconds));
-
-    let mut tiles = el().w_full().auto_fit_columns(210.0).gap(8.0);
-    for source in &visible {
-        tiles = tiles.child(source_tile(t, kit, source, disabled, locked));
-    }
-    if visible.is_empty() {
-        tiles = tiles.child(
-            text(match mode {
-                AudioMode::AllPcAudio => "No audio devices detected.",
-                AudioMode::Devices => "No device audio sources detected.",
-                AudioMode::Apps => "No application audio detected.",
-            })
-            .font(kit.ty.small)
-            .color(t.text_secondary)
-            .padding(8.0),
-        );
-    }
-
-    let mut source_step = col().w_full().gap(12.0).child(tiles);
-    if !selected.is_empty() {
-        let mut levels = col().w_full().gap(10.0).child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(text("Track levels").font(kit.ty.small_medium).color(t.text_secondary))
-                .child(source_count_badge(kit, selected.len(), "track", "tracks")),
-        );
-        for source in &selected {
-            levels = levels.child(step_level_row(t, kit, source, disabled));
-        }
-        source_step =
-            source_step.child(el().h(1.0).w_full().fill(t.separator).a11y_hidden()).child(levels);
-    }
-    source_step = source_step.child(
-        row()
-            .w_full()
-            .gap(7.0)
-            .center_y()
-            .child(icon(&icons::INFO, 14.0).color(t.text_secondary).a11y_hidden())
-            .child(
-                text("Additional apps will appear here when they start playing audio.")
-                    .font(kit.ty.small)
-                    .color(t.text_secondary)
-                    .wrap(),
-            )
-            .key("settings-audio-hint"),
-    );
-
-    let output_step = col()
-        .w_full()
-        .gap(12.0)
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .items_start()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(3.0)
-                        .child(text("Separate audio tracks").font(TITLE).color(t.text))
-                        .child(
-                            text("Save your audio tracks separately so you can mute specific tracks in the editor. Turning this off also adds a combined playback track.")
-                                .font(kit.ty.small)
-                                .color(t.text_secondary)
-                                .wrap(),
-                        ),
-                )
-                .child(separate_tracks_switch(kit, capture, disabled, locked)),
-        )
-        .child(el().h(1.0).w_full().fill(t.separator).a11y_hidden())
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(source_count_badge(kit, track_count, "track", "tracks"))
-                .child(
-                    text(format!("~{audio_mb:.0} MB of audio in a {replay} replay"))
-                        .font(kit.ty.small)
-                        .color(t.text_secondary)
-                        .wrap(),
-                ),
-        );
-
-    col()
-        .w_full()
-        .gap(12.0)
-        .child(step_card(
-            t,
-            kit,
-            "1",
-            "What to record",
-            "Choose all PC audio, devices, or only apps.",
-            [col()
-                .w_full()
-                .gap(8.0)
-                .child(mode_segmented(kit, &MODE_LABELS, mode, disabled, locked))
-                .child(
-                    text(mode_description(mode)).font(kit.ty.small).color(t.text_secondary).wrap(),
-                )],
-        ))
-        .child(step_card(
-            t,
-            kit,
-            "2",
-            "Sources",
-            "Select apps and devices. Each selected source gets a level and its own track.",
-            [source_step],
-        ))
-        .child(step_card(
-            t,
-            kit,
-            "3",
-            "Output",
-            "Decide how the saved audio tracks should look in your editor.",
-            [output_step],
-        ))
-}
-
-fn step_card(
-    t: &tok::Theme,
-    kit: &Kit,
-    number: &str,
-    title: &str,
-    description: &str,
-    body: impl IntoIterator<Item = El>,
-) -> El {
-    col()
-        .w_full()
-        .padding(18.0)
-        .gap(12.0)
-        .fill(t.card)
-        .radius(kit.radius.lg)
-        .border(1.0, t.card_border)
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .items_start()
-                .child(Badge::new(number).standard().high_contrast().build(kit))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(text(title).font(CARD_TITLE).color(t.text))
-                        .child(text(description).font(kit.ty.small).color(t.text_secondary).wrap()),
-                ),
-        )
-        .children(body)
-}
-
-fn source_tile(t: &tok::Theme, kit: &Kit, source: &Source, disabled: bool, locked: bool) -> El {
-    let selected = source.selected;
-    row()
-        .w_full()
-        .min_h(40.0)
-        .padding(10.0)
-        .gap(8.0)
-        .center_y()
-        .fill(if selected { kit.c.layer_03 } else { kit.c.layer_02 })
-        .radius(kit.radius.md)
-        .border(1.0, if selected { kit.c.border_strong } else { kit.c.border_base })
-        .child(
-            icon(source_icon(source.kind), 16.0)
-                .color(if selected { t.text } else { t.text_secondary.alpha(0.6) })
-                .a11y_hidden(),
-        )
-        .child(source_checkbox(kit, source, true, disabled, locked).grow(1.0).min_w(0.0))
-}
-
-fn step_level_row(t: &tok::Theme, kit: &Kit, source: &Source, disabled: bool) -> El {
-    col()
-        .w_full()
-        .gap(5.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(icon(source_icon(source.kind), 15.0).color(t.text_secondary).a11y_hidden())
-                .child(
-                    text(&source.label).font(kit.ty.ui).color(t.text).grow(1.0).min_w(0.0).wrap(),
-                )
-                .child(percent_text(t, source.percent, false)),
-        )
-        .child(volume_slider(kit, source, disabled, None))
 }
