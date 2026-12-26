@@ -1074,6 +1074,25 @@ mod tests {
     }
 
     #[test]
+    fn the_sidebar_has_no_editor_button() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.clips = sample_clips();
+        state.clips_loaded = true;
+        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("nav-library").is_some());
+        assert!(rt.find("nav-settings").is_some());
+        assert!(rt.find("nav-editor").is_none(), "the editor opens from the viewer");
+
+        rt.state.view = state::View::Editor;
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("nav-editor").is_none());
+        assert!(rt.find("nav-library").is_some());
+        rt.state.view = state::View::Library;
+    }
+
+    #[test]
     fn a_ready_status_turns_into_a_saved_clip_notice() {
         let (mut state, _actions) = connected(CaptureStatus::Stopped);
         assert!(!state.can_save());

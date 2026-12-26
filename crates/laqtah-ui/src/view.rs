@@ -1752,7 +1752,6 @@ fn sidebar(t: &tok::Theme, kit: &Kit, s: &State) -> El {
         .header(el())
         .row_gap(8.0)
         .child(row().w_full().center().child(nav(kit, s, View::Library, &icons::OUTLINE_VIDEO)))
-        .child(row().w_full().center().child(nav(kit, s, View::Editor, &icons::EDIT)))
         .footer(
             col()
                 .w_full()
@@ -1815,7 +1814,8 @@ fn storage_limit_label(bytes: Option<u64>) -> String {
 }
 
 fn nav(kit: &Kit, s: &State, target: View, icon: &'static rune::Icon) -> El {
-    let active = s.view == target || (s.view == View::Viewer && target == View::Library);
+    let active = s.view == target
+        || (matches!(s.view, View::Viewer | View::Editor) && target == View::Library);
     IconButton::new(icon)
         .help(target.label())
         .control_size(ControlSize::ExtraLarge)

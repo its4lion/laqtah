@@ -21,6 +21,8 @@ release.
 
 ### Playback
 
+- The Editor opens from the clip viewer's **Open in Editor** button; the sidebar rail now lists
+  Library and Settings.
 - Clip names are now read-only in the viewer and come from the video filename. The in-app rename
   control and the `.title.json` title sidecar were removed; rename a clip in the file manager and
   Laqtah relinks it automatically.
