@@ -89,7 +89,9 @@ release.
   chosen appearance is remembered across launches.
 - Rune is updated to its current component set: help tooltips follow the active theme, update
   notes render full Markdown, and the viewer facts, scrubbers and media controls use Rune's
-  shared components.
+  shared components. The viewer's trim timeline uses Rune's timeline state for frame math,
+  ruler ticks, playhead and transactional trim drags while keeping Laqtah's filmstrip and
+  outside trim caps.
 - System, Full and Reduced motion choices. Reduced motion keeps controls instant and turns off
   the library's moving hover preview.
 

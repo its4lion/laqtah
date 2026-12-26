@@ -13,6 +13,7 @@ pub mod state;
 pub mod theme;
 pub mod view;
 mod viewer_audio;
+mod viewer_timeline;
 
 use anyhow::{Context, Result};
 use bridge::Bridge;

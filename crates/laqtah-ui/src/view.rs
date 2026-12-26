@@ -10,6 +10,7 @@ use crate::state::{
     Pending, SettingsSection, State, View, bytes_label, clip_game, clip_title, duration_label,
     relative_time,
 };
+use crate::viewer_timeline::frames_to_seconds;
 use laqtah_contract::{
     CaptureStatus, ClipSummary, EditModel, MemoryInfo, PreparedClip, PreparedTrack, Quality,
     RecordingChange, ReplayStorage, VideoCodec, VideoEncoder,
@@ -875,7 +876,7 @@ fn viewer_player(
                 .fill(t.text.alpha(0.14))
                 .a11y_hidden(),
         )
-        .child(viewer_timeline(t, kit, s, cx, clip, position, ready));
+        .child(viewer_timeline(t, kit, s, cx, clip, ready));
     if trimming {
         let (edge, fraction, is_start) = match (s.viewer_trim_edge, s.edits.as_ref()) {
             (Some(is_start), Some(edits)) => {
@@ -2367,11 +2368,11 @@ fn viewer_timeline(
     s: &State,
     cx: &Cx<State>,
     clip: &ClipSummary,
-    position: f64,
     ready: bool,
 ) -> El {
     let duration = clip.duration_seconds;
     let lane_width = cx.layout_size("viewer-timeline-lane").map_or(640.0, |size| size[0]);
+    let readout = s.sync_viewer_timeline_for_clip(clip, lane_width);
     let aspect = if clip.width > 0 && clip.height > 0 {
         clip.width as f32 / clip.height as f32
     } else {
@@ -2379,12 +2380,19 @@ fn viewer_timeline(
     };
     let cell_count = filmstrip_cell_count(lane_width, aspect);
     let face_height = VIEWER_TIMELINE_HEIGHT - VIEWER_TRIM_RAIL * 2.0;
+    let source_frames = readout.source_frames.max(1) as f64;
+    let (visible_start, visible_end) = readout.visible_frames;
+    let visible_start = visible_start.clamp(0, readout.source_frames) as f64;
+    let visible_end = visible_end.clamp(0, readout.source_frames) as f64;
+    let visible_span = (visible_end - visible_start).max(f64::EPSILON);
     // Seamless filmstrip: aspect-matched stills without gaps, tiled across the lane.
     let frames =
         row().key("viewer-frames").w_full().h(face_height).mt(VIEWER_TRIM_RAIL).gap(0.0).children(
             (0..cell_count).map(|cell_index| {
-                let sample = (((cell_index as f32 + 0.5) * VIEWER_FILMSTRIP_SAMPLES as f32
-                    / cell_count as f32) as usize)
+                let frame =
+                    visible_start + (cell_index as f64 + 0.5) / cell_count as f64 * visible_span;
+                let sample = (((frame / source_frames) * VIEWER_FILMSTRIP_SAMPLES as f64).floor()
+                    as usize)
                     .min(VIEWER_FILMSTRIP_SAMPLES - 1);
                 let mut cell = el()
                     .key(format!("timeline-frame-{cell_index}"))
@@ -2400,13 +2408,10 @@ fn viewer_timeline(
                 cell
             }),
         );
-    let fraction = (position / duration.max(f64::EPSILON)).clamp(0.0, 1.0) as f32;
     let (trim_start, trim_end) =
         s.edits.as_ref().map_or((0.0, duration), |edits| (edits.trim_start, edits.trim_end));
-    let start_frac = (trim_start / duration.max(f64::EPSILON)).clamp(0.0, 1.0) as f32;
-    let end_frac = (trim_end / duration.max(f64::EPSILON)).clamp(0.0, 1.0) as f32;
-    let start_px = start_frac * lane_width;
-    let end_px = end_frac * lane_width;
+    let start_px = readout.start_x;
+    let end_px = readout.end_x;
     let selection_px = (end_px - start_px).max(0.0);
     // The white end caps sit outside the selected filmstrip, not on top of it.
     let trim_cap = VIEWER_TRIM_CAP.min(selection_px * 0.5);
@@ -2419,21 +2424,15 @@ fn viewer_timeline(
         trim_dims = trim_dims
             .child(
                 el().absolute(0.0, VIEWER_TRIM_RAIL)
-                    .w_frac(start_frac)
-                    .h(VIEWER_TIMELINE_HEIGHT - VIEWER_TRIM_RAIL * 2.0)
+                    .w(start_px)
+                    .h(face_height)
                     .fill(Color::BLACK.alpha(0.52)),
             )
             .child(
-                row()
-                    .absolute(0.0, VIEWER_TRIM_RAIL)
-                    .w_full()
-                    .h(VIEWER_TIMELINE_HEIGHT - VIEWER_TRIM_RAIL * 2.0)
-                    .justify_end()
-                    .child(
-                        el().w_frac((1.0 - end_frac).max(0.0))
-                            .h_full()
-                            .fill(Color::BLACK.alpha(0.52)),
-                    ),
+                el().absolute(end_px, VIEWER_TRIM_RAIL)
+                    .w((lane_width - end_px).max(0.0))
+                    .h(face_height)
+                    .fill(Color::BLACK.alpha(0.52)),
             );
         // The start cap hangs off the start edge, outside the selected image; the end cap
         // hangs off the end edge. Their hit targets reach inward so they stay easy to grab.
@@ -2472,7 +2471,7 @@ fn viewer_timeline(
             );
         }
     }
-    let playhead_x = fraction * lane_width;
+    let playhead_x = readout.playhead_x;
     let line_x = (playhead_x - VIEWER_PLAYHEAD_WIDTH / 2.0)
         .clamp(0.0, (lane_width - VIEWER_PLAYHEAD_WIDTH).max(0.0));
     let knob_width = 10.0;
@@ -2545,66 +2544,67 @@ fn viewer_timeline(
         strip = strip
             .role("slider")
             .label("Playback position")
-            .range_value(position, 0.0, duration)
+            .range_value(s.playhead(), 0.0, duration)
             .range_step(5.0)
             .focusable(true)
             .cursor(Cursor::ResizeColumn)
             .on_step(|s: &mut State, steps, _| s.seek(s.playhead() + f64::from(steps) * 5.0))
             .on_step_limit(move |s: &mut State, end, _| s.seek(if end { duration } else { 0.0 }))
             .on_drag(move |s: &mut State, drag, _| {
-                let at = s.clamp_viewer_position(
-                    f64::from((drag.x / drag.w.max(1.0)).clamp(0.0, 1.0)) * duration,
-                );
+                let lane_width = drag.w.max(1.0);
+                let at = s.viewer_position_at_lane_x(drag.x, lane_width);
                 if drag.phase == Phase::Up {
                     s.viewer_scrub = None;
                     if !drag.cancelled() {
                         s.seek(at);
+                    } else {
+                        let _ = s.sync_viewer_timeline(lane_width);
                     }
                 } else {
                     s.viewer_scrub = Some(at);
                     if let Some(player) = &s.viewer_media {
                         player.seek_fast(at);
                     }
+                    let _ = s.sync_viewer_timeline(lane_width);
                 }
             });
     }
-    let ruler_step = nice_ruler_step(duration, lane_width);
-    let label_times = ruler_label_times(duration, ruler_step);
-    let minor = if ruler_step >= 5.0 {
-        ruler_step / 5.0
-    } else if ruler_step >= 2.0 {
-        1.0
-    } else {
-        0.5
-    };
-    let tick_count = if duration > 0.0 { ((duration / minor).round() as usize).max(1) } else { 0 };
     let mut labels = el().key("viewer-timeline-labels").w_full().h(15.0);
-    for seconds in label_times.iter().copied() {
-        let label = duration_label(seconds.floor());
+    let mut last_label_right: f32 = 0.0;
+    let mut has_end_tick = false;
+    for tick in readout.ticks.iter().filter(|tick| tick.major) {
+        if tick.x < -8.0 || tick.x > lane_width + 8.0 {
+            continue;
+        }
+        let label = ruler_time_label(frames_to_seconds(tick.frame));
         let approx = label.chars().count() as f32 * 7.2;
-        let at = if seconds <= 0.0 {
-            0.0
-        } else if (duration - seconds).abs() < 0.01 {
-            (lane_width - approx).max(0.0)
-        } else {
-            ((seconds / duration.max(f64::EPSILON)) as f32 * lane_width - approx / 2.0)
-                .clamp(0.0, (lane_width - approx).max(0.0))
-        };
+        let at = (tick.x - approx / 2.0).clamp(0.0, (lane_width - approx).max(0.0));
+        last_label_right = last_label_right.max(at + approx);
+        if tick.frame == readout.source_frames {
+            has_end_tick = true;
+        }
         labels = labels.child(
             el().absolute(at, 0.0)
                 .child(text(label).font(MONO).color(t.text_secondary).a11y_hidden()),
         );
     }
+    if !has_end_tick && duration.is_finite() && duration > 0.0 {
+        let label = ruler_time_label(duration);
+        let approx = label.chars().count() as f32 * 7.2;
+        let at = (lane_width - approx).max(0.0);
+        if at >= last_label_right + 6.0 {
+            labels = labels.child(
+                el().absolute(at, 0.0)
+                    .child(text(label).font(MONO).color(t.text_secondary).a11y_hidden()),
+            );
+        }
+    }
     let mut ticks = el().key("viewer-timeline-ticks").w_full().h(7.0);
-    for index in 0..=tick_count {
-        let seconds =
-            if tick_count > 0 { duration * index as f64 / tick_count as f64 } else { 0.0 };
-        let x = ((seconds / duration.max(f64::EPSILON)) as f32 * lane_width)
-            .clamp(0.0, (lane_width - 1.0).max(0.0));
-        let major = label_times.iter().any(|label| (label - seconds).abs() < minor * 0.35);
-        let h = if major { 7.0 } else { 3.5 };
+    for tick in &readout.ticks {
+        let x = tick.x.clamp(0.0, (lane_width - 1.0).max(0.0));
+        let h = if tick.major { 7.0 } else { 3.5 };
         ticks = ticks.child(
-            el().absolute(x, 7.0 - h).w(1.0).h(h).fill(t.text_secondary.alpha(if major {
+            el().absolute(x, 7.0 - h).w(1.0).h(h).fill(t.text_secondary.alpha(if tick.major {
                 0.66
             } else {
                 0.32
@@ -2617,6 +2617,13 @@ fn viewer_timeline(
         .h(VIEWER_RULER_HEIGHT)
         .child(col().w_full().h_full().gap(3.0).child(labels).child(ticks));
     col().key("viewer-timeline").w_full().gap(VIEWER_RULER_GAP).child(ruler).child(strip)
+}
+
+/// Formats a ruler tick as whole seconds when possible, otherwise with one decimal.
+fn ruler_time_label(seconds: f64) -> String {
+    let total = seconds.max(0.0);
+    let rounded = total.round();
+    if (total - rounded).abs() < 0.005 { duration_label(rounded) } else { trim_time_label(total) }
 }
 
 /// Number of aspect-matched filmstrip cells that fit across the lane. A 16:9 clip in the
@@ -2633,43 +2640,9 @@ fn filmstrip_cell_count(lane_width: f32, aspect: f32) -> usize {
     ((lane_width / ideal_width).round() as usize).clamp(1, MAX_CELLS)
 }
 
-/// Picks a round time interval so ruler labels stay roughly 78px apart at any clip length.
-fn nice_ruler_step(duration: f64, width: f32) -> f64 {
-    const STEPS: [f64; 16] = [
-        1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0, 7200.0,
-        14400.0, 28800.0,
-    ];
-    if !duration.is_finite() || duration <= 0.0 || !width.is_finite() || width <= 0.0 {
-        return 1.0;
-    }
-    let intervals = (width / 78.0).floor().max(1.0) as f64;
-    let raw = duration / intervals;
-    STEPS.into_iter().find(|step| *step >= raw).unwrap_or(28800.0)
-}
-
-/// Label times at the ruler step, always ending with the exact clip duration.
-fn ruler_label_times(duration: f64, step: f64) -> Vec<f64> {
-    let mut times = Vec::new();
-    if !duration.is_finite() || duration <= 0.0 {
-        times.push(0.0);
-        return times;
-    }
-    let mut at = 0.0;
-    while at < duration - step * 0.65 {
-        times.push(at);
-        at += step;
-    }
-    if times.is_empty() {
-        times.push(0.0);
-    }
-    if times.last().is_none_or(|last| (duration - *last).abs() > 0.01) {
-        times.push(duration);
-    }
-    times
-}
-
 /// One trim edge: a full-height hit target with a white end cap painted outside the image,
-/// its own focus and arrow-key stepping, and a drag that moves only that edge.
+/// its own focus and arrow-key stepping, and a drag that moves only that edge through Rune's
+/// timeline transaction.
 #[allow(clippy::too_many_arguments)]
 fn viewer_trim_handle(
     kit: &Kit,
@@ -2721,41 +2694,10 @@ fn viewer_trim_handle(
             }
             s.show_trim_edge(is_start);
         })
-        .on_drag(move |s: &mut State, drag, _| {
-            if drag.phase == Phase::Down {
-                // Keep the edge from the press: `dx` is cumulative for the whole gesture, so
-                // adding it to a value that already moved would run away while the pointer rests.
-                drag.data = value as f32;
-                s.viewer_trim_edge = Some(is_start);
-                return;
-            }
-            if drag.phase == Phase::Up {
-                s.viewer_trim_edge = None;
-                if drag.cancelled() {
-                    s.viewer_scrub = None;
-                    return;
-                }
-                let edge = match &s.edits {
-                    Some(edits) => {
-                        if is_start {
-                            edits.trim_start
-                        } else {
-                            edits.trim_end
-                        }
-                    }
-                    None => return,
-                };
-                s.seek(edge);
-                return;
-            }
-            let delta = f64::from(drag.dx) / f64::from(lane_width.max(1.0)) * duration;
-            let next = f64::from(drag.data) + delta;
-            if is_start {
-                s.set_viewer_trim(next, trim_end);
-            } else {
-                s.set_viewer_trim(trim_start, next);
-            }
-            s.show_trim_edge(is_start);
+        .on_drag(move |s: &mut State, drag, _| match drag.phase {
+            Phase::Down => s.begin_viewer_trim_drag(is_start, lane_width),
+            Phase::Move => s.drag_viewer_trim(drag.dx, lane_width),
+            Phase::Up => s.end_viewer_trim_drag(drag.cancelled()),
         })
         .child(
             row()

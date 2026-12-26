@@ -37,8 +37,10 @@ circular dependencies or a second binary target for test convenience.
 - Rune is pinned to a git revision in `crates/laqtah-ui/Cargo.toml`. Keep `rune`, `rune-kit` and
   `rune-theme-opencode` on the same `rev`; the workspace no longer carries any crates.io patch
   entries for Rune.
-- Custom rendering is reserved for media-specific surfaces such as video frames and waveform
-  lanes.
+- Custom rendering is reserved for media-specific surfaces such as video frames, waveform
+  lanes and the viewer filmstrip. The viewer timeline keeps Rune's `TimelineState` for frame
+  math, ruler ticks, playhead and transactional trim drags; Laqtah draws the filmstrip, trim
+  caps/rails and its click-to-seek lane.
 - The UI must use the typed contract through `laqtah-client`. It must not launch or talk to the
   capture engine directly. The editor's picture and waveforms come from `laqtah-media`, which
   decodes saved files and never the live capture.

@@ -8,6 +8,9 @@ use crate::bridge::{Action, Bridge};
 use crate::filmstrip::Filmstrip;
 use crate::preview::Preview;
 use crate::viewer_audio::ViewerAudio;
+use crate::viewer_timeline::{
+    TrimCommit, VIEWER_TIMELINE_LANE_HEIGHT, ViewerTimeline, ViewerTimelineReadout,
+};
 use chrono::Datelike;
 use laqtah_contract::{
     AudioSourceKind, Capabilities, CaptureMode, CaptureState, CaptureStatus, ClipSummary,
@@ -655,6 +658,8 @@ pub struct State {
     /// The last edit model persisted for the viewer clip, used to save track mutes
     /// without committing uncommitted trim handles.
     viewer_saved_edits: Option<EditModel>,
+    /// The viewer's Rune timeline model: frame math, playhead, clip trim and drag transactions.
+    pub(crate) viewer_timeline: ViewerTimeline,
     /// The viewer filmstrip, decoded in memory for this open viewer only.
     pub viewer_strip: Option<Filmstrip>,
     viewer_strip_generation: u64,
@@ -783,6 +788,7 @@ impl Default for State {
             viewer_audio_error: None,
             viewer_playback_requested: false,
             viewer_saved_edits: None,
+            viewer_timeline: ViewerTimeline::default(),
             viewer_strip: None,
             viewer_save_dialog: false,
             viewer_copy_progress: None,
@@ -1876,6 +1882,7 @@ impl State {
                 clip.fps,
                 self.viewer_waker.clone(),
             ));
+            let _ = self.sync_viewer_timeline_for_clip(&clip, self.viewer_timeline.lane_width());
         }
         // Trim edits stay tiny; the viewer reads the saved model first and requests cached
         // playback tracks on first play, so browsing clips never extracts audio.
@@ -2023,6 +2030,9 @@ impl State {
     }
 
     pub fn toggle_viewer_fullscreen(&mut self, tx: &mut rune::Tx) {
+        if self.viewer_trim_edge.is_some() {
+            self.end_viewer_trim_drag(true);
+        }
         self.viewer_fullscreen = !self.viewer_fullscreen;
         self.viewer_audio_menu = false;
         self.viewer_trim_edge = None;
@@ -2051,6 +2061,7 @@ impl State {
             self.viewer_media = None;
             self.viewer_media_state = None;
             self.reset_viewer_track_playback();
+            self.viewer_timeline.reset();
             self.viewer_strip = None;
             self.viewer_strip_generation = 0;
             self.view = View::Editor;
@@ -2085,34 +2096,148 @@ impl State {
         }
     }
 
-    /// Moves the viewer's trim handles. The edits stay in memory until Save trim is pressed.
-    pub fn set_viewer_trim(&mut self, start: f64, end: f64) {
-        let Some(edits) = self.edits.clone() else { return };
+    /// Reconciles Rune's timeline model and viewport with one viewer clip for this frame.
+    pub fn sync_viewer_timeline_for_clip(
+        &self,
+        clip: &ClipSummary,
+        lane_width: f32,
+    ) -> ViewerTimelineReadout {
+        let duration = clip.duration_seconds;
+        let trim = self
+            .edits
+            .as_ref()
+            .filter(|edits| edits.clip_id == clip.clip_id)
+            .map_or((0.0, duration), |edits| (edits.trim_start, edits.trim_end));
+        self.viewer_timeline.sync(
+            &clip.clip_id,
+            duration,
+            trim,
+            lane_width,
+            VIEWER_TIMELINE_LANE_HEIGHT,
+            self.playhead(),
+        )
+    }
+
+    /// Reconciles Rune's timeline with the selected viewer clip at the measured lane width.
+    pub fn sync_viewer_timeline(&self, lane_width: f32) -> Option<ViewerTimelineReadout> {
+        let clip = self.selected()?;
+        Some(self.sync_viewer_timeline_for_clip(clip, lane_width))
+    }
+
+    fn sync_viewer_timeline_current(&self) -> Option<ViewerTimelineReadout> {
+        let clip = self.selected()?;
+        let lane_width = self.viewer_timeline.lane_width();
+        Some(self.sync_viewer_timeline_for_clip(clip, lane_width))
+    }
+
+    /// Maps a lane-local pointer x to the viewer's clamped playback position using Rune's
+    /// timeline transform.
+    pub fn viewer_position_at_lane_x(&self, x: f32, lane_width: f32) -> f64 {
+        let _ = self.sync_viewer_timeline(lane_width);
+        let seconds = self.viewer_timeline.x_to_seconds(x);
+        self.clamp_viewer_position(seconds)
+    }
+
+    /// Applies trim bounds to the in-memory viewer edits and bumps the edit version when they
+    /// changed.
+    fn apply_viewer_trim_timing(&mut self, start: f64, end: f64) -> bool {
+        let Some(edits) = self.edits.clone() else { return false };
         let duration = self
             .selected()
             .map(|clip| clip.duration_seconds)
             .filter(|duration| duration.is_finite() && *duration > 0.0)
             .unwrap_or(0.0);
         if duration <= 0.0 {
-            return;
+            return false;
         }
         let mut next = edits.clone();
         next.trim_start = start.clamp(0.0, (duration - edit_helpers::MIN_TRIM_SECONDS).max(0.0));
         next.trim_end = end.clamp(next.trim_start + edit_helpers::MIN_TRIM_SECONDS, duration);
         if next.trim_start == edits.trim_start && next.trim_end == edits.trim_end {
-            return;
+            return false;
         }
         next.version = edits.version.saturating_add(1);
         self.edits = Some(next);
         self.viewer_trim_dirty = true;
         self.update_preview_mix();
+        true
+    }
+
+    /// Moves the viewer's trim handles. The edits stay in memory until Save trim is pressed.
+    pub fn set_viewer_trim(&mut self, start: f64, end: f64) {
+        if self.edits.is_none() {
+            return;
+        }
+        let _ = self.apply_viewer_trim_timing(start, end);
+        let _ = self.sync_viewer_timeline_current();
+    }
+
+    /// Starts a Rune-timeline trim transaction for one viewer handle.
+    pub fn begin_viewer_trim_drag(&mut self, is_start: bool, lane_width: f32) {
+        if self.edits.is_none() {
+            return;
+        }
+        let _ = self.sync_viewer_timeline(lane_width);
+        if self.viewer_timeline.begin_trim(is_start) {
+            self.viewer_trim_edge = Some(is_start);
+        }
+    }
+
+    /// Previews a trim drag from the pointer's cumulative travel using Rune's trim transaction.
+    pub fn drag_viewer_trim(&mut self, delta_px: f32, lane_width: f32) {
+        let Some(is_start) = self.viewer_trim_edge else { return };
+        let _ = self.sync_viewer_timeline(lane_width);
+        let Some(timing) = self.viewer_timeline.preview_trim_pixels(delta_px) else { return };
+        let _ = self.apply_viewer_trim_timing(timing.start, timing.end);
+        self.show_trim_edge(is_start);
+    }
+
+    /// Commits or rolls back the active Rune trim transaction, then settles the playhead on the
+    /// edge that was dragged.
+    pub fn end_viewer_trim_drag(&mut self, cancelled: bool) {
+        let Some(is_start) = self.viewer_trim_edge.take() else { return };
+        if cancelled {
+            if let Some(timing) = self.viewer_timeline.cancel_trim() {
+                let _ = self.apply_viewer_trim_timing(timing.start, timing.end);
+            }
+            let edge = self
+                .edits
+                .as_ref()
+                .map(|edits| if is_start { edits.trim_start } else { edits.trim_end })
+                .unwrap_or(0.0);
+            self.viewer_scrub = None;
+            self.pause_viewer_audio();
+            self.seek_viewer_audio(edge);
+            if let Some(player) = &self.viewer_media {
+                player.pause();
+                player.seek_fast(edge);
+            }
+            let _ = self.sync_viewer_timeline_current();
+            return;
+        }
+        match self.viewer_timeline.commit_trim() {
+            Some(TrimCommit::Committed(timing)) | Some(TrimCommit::Rejected(timing)) => {
+                let _ = self.apply_viewer_trim_timing(timing.start, timing.end);
+            }
+            None => {}
+        }
+        let edge = self
+            .edits
+            .as_ref()
+            .map(|edits| if is_start { edits.trim_start } else { edits.trim_end })
+            .unwrap_or(0.0);
+        self.seek(edge);
+        let _ = self.sync_viewer_timeline_current();
     }
 
     /// Shows the frame at the trim edge that just moved, so the playhead follows the handle
     /// instead of staying where it was.
     pub fn show_trim_edge(&mut self, start: bool) {
-        let Some(edits) = &self.edits else { return };
-        let edge = if start { edits.trim_start } else { edits.trim_end };
+        let Some(edge) =
+            self.edits.as_ref().map(|edits| if start { edits.trim_start } else { edits.trim_end })
+        else {
+            return;
+        };
         self.viewer_scrub = Some(edge);
         // Trimming is a still-frame operation: pause so the playhead stays on the handle.
         self.pause_viewer_audio();
@@ -2121,6 +2246,7 @@ impl State {
             player.pause();
             player.seek_fast(edge);
         }
+        let _ = self.sync_viewer_timeline_current();
     }
 
     /// Seeks the still frame and track mixer while dragging the viewer scrubber.
@@ -2128,6 +2254,9 @@ impl State {
         self.seek_viewer_audio(seconds);
         if let Some(player) = &self.viewer_media {
             player.seek_fast(seconds);
+        }
+        if self.view == View::Viewer {
+            let _ = self.sync_viewer_timeline_current();
         }
     }
 
@@ -2318,6 +2447,7 @@ impl State {
         self.viewer_media = None;
         self.viewer_media_state = None;
         self.reset_viewer_track_playback();
+        self.viewer_timeline.reset();
         self.viewer_strip = None;
         self.viewer_strip_generation = 0;
         self.open_on_load = false;
@@ -2370,6 +2500,7 @@ impl State {
             self.viewer_media_state = self.viewer_media.as_ref().map(|player| player.state());
             self.viewer_controls_shown = true;
             self.viewer_controls_deadline = None;
+            let _ = self.sync_viewer_timeline_current();
             return;
         }
         let Some(preview) = &self.preview else { return };
@@ -2391,10 +2522,14 @@ impl State {
                 player.seek(seconds);
             }
             self.seek_viewer_audio(seconds);
+            let _ = self.sync_viewer_timeline_current();
             return;
         }
         if let Some(preview) = &self.preview {
             preview.seek(seconds);
+        }
+        if self.view == View::Viewer {
+            let _ = self.sync_viewer_timeline_current();
         }
     }
 
@@ -2734,6 +2869,13 @@ impl State {
             self.viewer_scrub = None;
         }
         let viewer_audio_changed = self.tick_viewer_audio();
+        let timeline_changed = if self.view == View::Viewer {
+            let before = self.viewer_timeline.playhead_frame();
+            let _ = self.sync_viewer_timeline_current();
+            self.viewer_timeline.playhead_frame() != before
+        } else {
+            false
+        };
         let strip_generation = self.viewer_strip.as_ref().map_or(0, Filmstrip::generation);
         let strip_changed = strip_generation != self.viewer_strip_generation;
         self.viewer_strip_generation = strip_generation;
@@ -2746,6 +2888,7 @@ impl State {
             || native_changed
             || native_playing
             || viewer_audio_changed
+            || timeline_changed
             || strip_changed;
         let Some(preview) = &self.preview else { return base };
         let generation = preview.generation();
@@ -3007,6 +3150,7 @@ impl State {
                 self.persist_edits = false;
                 self.viewer_trim_dirty = false;
                 self.update_preview_mix();
+                let _ = self.sync_viewer_timeline_current();
                 true
             }
             Update::Prepared(clip) => {
