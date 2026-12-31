@@ -2082,12 +2082,9 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("settings-recording-mode").is_some());
         assert!(
-            rt.elements()
-                .iter()
-                .filter_map(|element| element.text.as_deref())
-                .any(|text| {
-                    text == "Full session recording is not available with this capture engine yet."
-                }),
+            rt.elements().iter().filter_map(|element| element.text.as_deref()).any(|text| {
+                text == "Full session recording is not available with this capture engine yet."
+            }),
             "the hint explains why Full session is unavailable"
         );
         pick_segment(&mut rt, "settings-recording-mode", 1, 2);
@@ -3436,6 +3433,36 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_draft_moves_it_to_trash_and_undo_restores_it() {
+        let root = std::env::temp_dir()
+            .join(format!("laqtah-ui-draft-undo-{}", laqtah_storage::storage::new_clip_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = sample_library();
+        state.library.as_mut().unwrap().root = root.to_string_lossy().into_owned();
+        let draft = sample_drafts(&state.clips).into_iter().next().expect("sample draft");
+        laqtah_media::edits::save_draft(&root, &draft).unwrap();
+        state.drafts = vec![draft.clone()];
+        let mut rt = Runtime::new(state, view::view, (1180.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        click(&mut rt, &format!("draft-delete-{}", draft.draft_id));
+        click(&mut rt, &format!("draft-delete-confirm-{}", draft.draft_id));
+        assert!(rt.state.drafts.is_empty());
+        assert!(laqtah_media::edits::list_drafts(&root).is_empty());
+        assert!(
+            rt.state.notice.as_ref().is_some_and(|notice| notice.message.contains("deleted")),
+            "deleting a draft shows a notice"
+        );
+        assert!(rt.find("notice-undo").is_some(), "the draft notice offers undo");
+
+        click(&mut rt, "notice-undo");
+        assert_eq!(rt.state.drafts, vec![draft.clone()], "undo restores the draft card");
+        assert_eq!(laqtah_media::edits::list_drafts(&root), vec![draft]);
+        assert!(rt.state.notice.as_ref().is_some_and(|notice| notice.message.contains("restored")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn starting_viewer_playback_prepares_track_audio_once() {
         let (mut state, actions) = connected(CaptureStatus::Stopped);
         state.clips = sample_clips();
@@ -3582,7 +3609,21 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.view, state::View::Library);
         assert!(rt.state.clips.iter().all(|clip| clip.clip_id != "sample-0"));
-        assert!(rt.state.notice.as_ref().is_some_and(|notice| notice.message.contains("deleted")));
+        let notice = rt.state.notice.as_ref().expect("delete notice");
+        assert!(notice.message.contains("deleted"));
+        assert!(notice.actions.iter().any(
+            |action| matches!(action, state::NoticeAction::RestoreClip(id) if id == "sample-0")
+        ));
+        assert!(rt.find("notice-undo").is_some(), "the delete notice offers undo");
+        click(&mut rt, "notice-undo");
+        assert_eq!(actions.try_recv(), Ok(Action::RestoreClip("sample-0".into())));
+        assert!(rt.state.notice.is_none(), "sending undo clears the old notice");
+
+        assert!(rt.state.apply(state::Update::ClipRestored { clip: sample_clips()[0].clone() }));
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.clips.iter().any(|clip| clip.clip_id == "sample-0"));
+        assert!(rt.state.notice.as_ref().is_some_and(|notice| notice.message.contains("restored")));
     }
 
     #[test]

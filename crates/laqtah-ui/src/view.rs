@@ -758,7 +758,10 @@ fn inspector_delete_row(t: &tok::Theme, kit: &Kit, s: &State) -> El {
     if s.viewer_delete_confirm {
         content = content
             .child(
-                text("Delete this clip and its file?").font(CAPTION).color(t.text_secondary).wrap(),
+                text("Delete this clip and its edits? You can undo this.")
+                    .font(CAPTION)
+                    .color(t.text_secondary)
+                    .wrap(),
             )
             .child(
                 row()
@@ -2400,7 +2403,9 @@ fn draft_card(
         row().key(format!("draft-footer-{id}")).w_full().min_h(26.0).center_y().gap(6.0);
     if s.draft_delete_confirm.as_deref() == Some(draft.draft_id.as_str()) {
         footer = footer
-            .child(text("Delete this draft?").font(CAPTION).color(t.text_secondary))
+            .child(
+                text("Delete this draft? You can undo this.").font(CAPTION).color(t.text_secondary),
+            )
             .child(el().grow(1.0))
             .child(
                 Button::new("Cancel")
@@ -5693,6 +5698,24 @@ pub(crate) fn notice_bar(kit: &Kit, notice: &crate::state::Notice) -> El {
                         .on_press(move |s: &mut State| s.open_notice_folder(path.clone()))
                         .build(kit)
                         .key("notice-open-folder")
+                }
+                crate::state::NoticeAction::RestoreClip(clip_id) => {
+                    let clip_id = clip_id.clone();
+                    Button::new("Undo")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| s.restore_deleted_clip(clip_id.clone()))
+                        .build(kit)
+                        .key("notice-undo")
+                }
+                crate::state::NoticeAction::RestoreDraft(draft) => {
+                    let draft = draft.clone();
+                    Button::new("Undo")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| s.restore_deleted_draft(draft.clone()))
+                        .build(kit)
+                        .key("notice-undo")
                 }
             });
         }

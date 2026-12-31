@@ -92,6 +92,8 @@ pub enum Action {
         favorite: bool,
     },
     DeleteClip(String),
+    /// Restores a soft-deleted clip from durable trash.
+    RestoreClip(String),
     OpenFolder(std::path::PathBuf),
     /// Asks for a still of a clip, for the library's grid.
     Thumbnail(String),
@@ -348,6 +350,19 @@ fn worker(handle: AppHandle<State>, actions: Receiver<Action>) {
                         Ok(_) => send(&handle, Update::Error("Could not delete the clip.".into())),
                         Err(failure) => fail(&handle, &mut link, failure),
                     },
+                    Action::RestoreClip(clip_id) => {
+                        match request(Command::RestoreClip { clip_id }) {
+                            Ok(Reply::Restored { clip }) => {
+                                clips(&handle, &mut link);
+                                send(&handle, Update::ClipRestored { clip });
+                                library(&handle, &mut link);
+                            }
+                            Ok(_) => {
+                                send(&handle, Update::Error("Could not restore the clip.".into()))
+                            }
+                            Err(failure) => fail(&handle, &mut link, failure),
+                        }
+                    }
                     Action::Thumbnail(clip_id) => thumbnail(&handle, &mut link, clip_id),
                     Action::Export(_)
                     | Action::ExportProject { .. }

@@ -465,6 +465,11 @@ pub fn list_drafts(root: &Path) -> Vec<EditorDraft> {
     drafts
 }
 
+/// Whether a live draft JSON file exists for `draft_id`.
+pub fn draft_exists(root: &Path, draft_id: &str) -> bool {
+    draft_path(root, draft_id).is_file()
+}
+
 /// Moves one standalone draft into durable trash under `.laqtah/trash/drafts/`.
 pub fn trash_draft(root: &Path, draft_id: &str) -> Result<EditorDraft> {
     if draft_id.trim().is_empty() {

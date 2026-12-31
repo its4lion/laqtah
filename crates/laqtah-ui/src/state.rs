@@ -520,6 +520,24 @@ impl Notice {
             actions,
         }
     }
+
+    /// A soft-deleted clip with the undo action that restores it from the trash.
+    pub fn deleted_clip(clip_id: String) -> Self {
+        Self {
+            message: "Clip deleted".into(),
+            error: false,
+            actions: vec![NoticeAction::RestoreClip(clip_id)],
+        }
+    }
+
+    /// A trashed draft together with the snapshot needed to restore it.
+    pub fn deleted_draft(draft: EditorDraft) -> Self {
+        Self {
+            message: "Draft deleted".into(),
+            error: false,
+            actions: vec![NoticeAction::RestoreDraft(draft)],
+        }
+    }
 }
 
 /// A follow-up action offered by a notice.
@@ -527,6 +545,8 @@ impl Notice {
 pub enum NoticeAction {
     ShowClip(String),
     OpenFolder(std::path::PathBuf),
+    RestoreClip(String),
+    RestoreDraft(EditorDraft),
 }
 
 /// Where the current library lives and how much room it has.
@@ -1450,10 +1470,7 @@ impl State {
             }
             RecordingChange::CaptureMode(mode) => {
                 self.can_change_capture()
-                    && self
-                        .defaults
-                        .as_ref()
-                        .is_none_or(|defaults| defaults.capture.mode != mode)
+                    && self.defaults.as_ref().is_none_or(|defaults| defaults.capture.mode != mode)
                     && (!mode.is_session()
                         || self
                             .capabilities
@@ -2225,10 +2242,60 @@ impl State {
         if self.active_draft_id.as_deref() == Some(draft_id.as_str()) {
             return;
         }
-        self.drafts.retain(|draft| draft.draft_id != draft_id);
-        if let Some(root) = self.library_root_dir() {
-            edit_helpers::remove_draft(&root, &draft_id);
+        let Some(index) = self.drafts.iter().position(|draft| draft.draft_id == draft_id) else {
+            return;
+        };
+        let draft = self.drafts.remove(index);
+        if let Some(root) = self.library_root_dir()
+            && edit_helpers::draft_exists(&root, &draft_id)
+            && let Err(error) = edit_helpers::trash_draft(&root, &draft_id)
+        {
+            self.drafts.insert(index, draft);
+            self.notice = Some(Notice::error(format!("Could not delete draft: {error:#}")));
+            return;
         }
+        self.notice = Some(Notice::deleted_draft(draft));
+    }
+
+    /// Restores a draft from the undo notice, preferring the durable trash entry.
+    pub fn restore_deleted_draft(&mut self, draft: EditorDraft) {
+        if self.active_draft_id.as_deref() == Some(draft.draft_id.as_str()) {
+            return;
+        }
+        let restored = if let Some(root) = self.library_root_dir() {
+            match edit_helpers::restore_draft(&root, &draft.draft_id) {
+                Ok(restored) => restored,
+                Err(_) => {
+                    let existing = edit_helpers::list_drafts(&root)
+                        .into_iter()
+                        .find(|saved| saved.draft_id == draft.draft_id);
+                    if let Some(existing) = existing {
+                        existing
+                    } else if let Err(error) = edit_helpers::save_draft(&root, &draft) {
+                        self.notice =
+                            Some(Notice::error(format!("Could not restore draft: {error:#}")));
+                        return;
+                    } else {
+                        draft
+                    }
+                }
+            }
+        } else {
+            draft
+        };
+        if let Some(existing) =
+            self.drafts.iter_mut().find(|current| current.draft_id == restored.draft_id)
+        {
+            *existing = restored;
+        } else {
+            self.drafts.push(restored);
+        }
+        self.drafts.sort_by(|a, b| {
+            b.updated_at_unix
+                .cmp(&a.updated_at_unix)
+                .then_with(|| b.created_at_unix.cmp(&a.created_at_unix))
+        });
+        self.notice = Some(Notice::info("Draft restored"));
     }
 
     /// Opens the saved recording in the Library viewer.
@@ -2833,6 +2900,14 @@ impl State {
         let Some(clip_id) = self.selected_clip.clone() else { return };
         self.viewer_delete_confirm = false;
         self.send(Action::DeleteClip(clip_id), None);
+    }
+
+    /// Undoes a soft delete by asking the controller to restore the clip from trash.
+    pub fn restore_deleted_clip(&mut self, clip_id: String) {
+        if self.connection != Connection::Ready {
+            return;
+        }
+        self.send(Action::RestoreClip(clip_id), None);
     }
 
     /// Follows a save notice: opens the saved clip in the viewer when it is already in the
@@ -3585,8 +3660,21 @@ impl State {
                 if self.selected_clip.as_deref() == Some(clip_id.as_str()) {
                     self.clear_clip();
                     self.view = View::Library;
-                    self.notice = Some(Notice::info("Clip deleted"));
                 }
+                self.notice = Some(Notice::deleted_clip(clip_id));
+                true
+            }
+            Update::ClipRestored { clip } => {
+                if let Some(existing) =
+                    self.clips.iter_mut().find(|current| current.clip_id == clip.clip_id)
+                {
+                    *existing = clip;
+                } else {
+                    self.clips.push(clip);
+                }
+                self.clips_loaded = true;
+                self.reload_drafts();
+                self.notice = Some(Notice::info("Clip restored"));
                 true
             }
             Update::ExportFinished(result) => {
@@ -4346,6 +4434,9 @@ pub enum Update {
     ClipDeleted {
         clip_id: String,
     },
+    ClipRestored {
+        clip: ClipSummary,
+    },
     Connecting,
     Connected,
     Offline(String),
@@ -4425,6 +4516,7 @@ impl Update {
         match reply {
             Reply::Status { state } | Reply::Started { state } => Some(Update::Capture(state)),
             Reply::Clips { clips } => Some(Update::Clips(clips)),
+            Reply::Restored { clip } => Some(Update::ClipRestored { clip }),
             Reply::Capabilities { capabilities } => Some(Update::Capabilities(capabilities)),
             Reply::Desktop { status } => Some(Update::Desktop(status)),
             Reply::UpdateStatus { status } => Some(Update::UpdateStatus(status)),
