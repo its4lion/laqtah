@@ -16,8 +16,8 @@ use crate::state::{
 };
 use crate::viewer_timeline::frames_to_seconds;
 use laqtah_contract::{
-    CaptureStatus, ClipSummary, EditorDraft, MemoryInfo, PreparedTrack, Quality, RecordingChange,
-    ReplayStorage, VideoCodec, VideoEncoder,
+    CaptureMode, CaptureStatus, ClipSummary, EditorDraft, MemoryInfo, PreparedTrack, Quality,
+    RecordingChange, ReplayStorage, VideoCodec, VideoEncoder,
 };
 use laqtah_storage::appearance::{AppearanceMode, MotionChoice, PalettePreset, ThemeChoice};
 use rune::tok::{self, type_};
@@ -3715,6 +3715,35 @@ fn settings_message(message: &str, color: Color) -> El {
     text(message).font(type_::BODY).color(color).wrap().padding(12.0)
 }
 
+/// The Replay buffer / Full session choice at the top of Settings -> Recording.
+fn recording_mode_picker(kit: &Kit, s: &State, mode: CaptureMode, session_supported: bool) -> El {
+    let selected = CaptureMode::ALL.iter().position(|choice| *choice == mode).unwrap_or(0);
+    let mut control = SegmentedControl::new(&["Replay buffer", "Full session"], Some(selected))
+        .label("Recording mode")
+        .fit()
+        .on_pick(|s: &mut State, index, _| {
+            let Some(mode) = CaptureMode::ALL.get(index).copied() else {
+                return;
+            };
+            if s.defaults.as_ref().is_some_and(|defaults| defaults.capture.mode == mode) {
+                return;
+            }
+            if mode.is_session()
+                && s.capabilities.as_ref().is_some_and(|caps| !caps.supports_session_recording)
+            {
+                return;
+            }
+            s.change_recording(RecordingChange::CaptureMode(mode));
+        });
+    if !s.can_change_capture() {
+        control = control.aria_disabled(true);
+    }
+    if !session_supported {
+        control = control.segment_aria_disabled(CaptureMode::ALL.len() - 1, true);
+    }
+    control.build(kit).key("settings-recording-mode")
+}
+
 fn recording_settings(
     t: &tok::Theme,
     kit: &Kit,
@@ -3732,6 +3761,7 @@ fn recording_settings(
     };
     let capture = &defaults.capture;
     let session = capture.mode.is_session();
+    let session_supported = caps.supports_session_recording;
     let running = s.running();
     let subtitle = if running {
         s.capture.as_ref().and_then(|capture| capture.settings.as_ref()).map_or_else(
@@ -3752,13 +3782,19 @@ fn recording_settings(
     } else {
         "Replay buffer".to_string()
     };
-    let header = row().w_full().items_start().gap(12.0).child(
-        col()
-            .gap(3.0)
-            .min_w(0.0)
-            .child(text("Recording").font(HEADING).color(t.text))
-            .child(text(subtitle).font(SETTINGS_HINT).color(t.text_secondary).wrap()),
-    );
+    let header = row()
+        .w_full()
+        .items_start()
+        .gap(12.0)
+        .child(
+            col()
+                .grow(1.0)
+                .gap(3.0)
+                .min_w(0.0)
+                .child(text("Recording").font(HEADING).color(t.text))
+                .child(text(subtitle).font(SETTINGS_HINT).color(t.text_secondary).wrap()),
+        )
+        .child(recording_mode_picker(kit, s, capture.mode, session_supported));
 
     let [resolution, fps] = quality_selects(
         kit,
@@ -3903,13 +3939,17 @@ fn recording_settings(
     }
     .key("settings-recording-encoding");
 
-    let mut page = col()
-        .key("settings-recording-page")
-        .w_full()
-        .gap(14.0)
-        .child(header)
-        .child(columns)
-        .child(encoding);
+    let mut page = col().key("settings-recording-page").w_full().gap(14.0).child(header);
+    if !session_supported {
+        page = page.child(
+            text("Full session recording is not available with this capture engine yet.")
+                .font(SETTINGS_HINT)
+                .color(t.text_secondary)
+                .wrap()
+                .px(2.0),
+        );
+    }
+    page = page.child(columns).child(encoding);
     if session {
         page = page.child(session_disk_note(t, capture, caps.memory.as_ref()));
     } else {
@@ -4648,6 +4688,7 @@ fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>, wide: 
             &icons::OUTLINE_VIDEO,
             "settings-recording",
             &[
+                ("Recording mode", "replay buffer full session continuous"),
                 ("Quality preset", "preset quality low standard high smooth qhd 4k custom"),
                 ("Resolution", "quality"),
                 ("Frame rate", "fps hz"),

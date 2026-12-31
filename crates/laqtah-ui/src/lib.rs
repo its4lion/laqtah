@@ -1891,7 +1891,7 @@ mod tests {
     }
 
     #[test]
-    fn recording_settings_use_a_split_grouped_layout_without_a_mode_selector() {
+    fn recording_settings_use_a_split_grouped_layout_with_a_mode_selector() {
         let (mut state, _actions) = connected(CaptureStatus::Stopped);
         let sample = sample_settings();
         state.view = state::View::Settings;
@@ -1900,15 +1900,12 @@ mod tests {
         state.capabilities = sample.capabilities;
         let mut rt = Runtime::new(state, view::view, (1320.0, 900.0), Env::new(true, 1.0));
         rt.frame(0.0);
+        assert!(rt.find("settings-recording-mode").is_some());
         assert!(rt.find("settings-recording-capture").is_some());
         assert!(rt.find("settings-recording-replay").is_some());
         assert!(rt.find("settings-recording-encoding").is_some());
         assert!(rt.find("settings-recording-budget").is_some());
         assert!(rt.find("settings-recording-ring").is_some());
-        assert!(
-            rt.find("settings-recording-mode-trigger").is_none(),
-            "the recording mode selector is gone from the page"
-        );
         assert!(
             rt.find("settings-target-trigger").is_none(),
             "capture target stays in the Recording menu"
@@ -1928,11 +1925,11 @@ mod tests {
         state.capabilities = sample.capabilities;
         let mut rt = Runtime::new(state, view::view, view::MIN_WINDOW, Env::new(true, 1.0));
         rt.frame(0.0);
+        assert!(rt.find("settings-recording-mode").is_some());
         assert!(rt.find("settings-recording-capture").is_some());
         assert!(rt.find("settings-recording-replay").is_some());
         assert!(rt.find("settings-recording-encoding").is_some());
         assert!(rt.find("settings-recording-budget").is_some());
-        assert!(rt.find("settings-recording-mode-trigger").is_none());
         assert!(rt.find("settings-target-trigger").is_none());
         assert!(rt.find("settings-replay-storage-trigger").is_some());
         assert!(rt.find("settings-bitrate-trigger").is_some());
@@ -1940,7 +1937,7 @@ mod tests {
 
     #[test]
     fn recording_settings_replace_duplicate_active_rows_with_a_compact_status() {
-        let (mut state, _actions) = connected(CaptureStatus::Ready);
+        let (mut state, actions) = connected(CaptureStatus::Ready);
         let sample = sample_settings();
         state.view = state::View::Settings;
         state.settings_section = state::SettingsSection::Recording;
@@ -1958,6 +1955,9 @@ mod tests {
             "the compact header still explains why controls are locked"
         );
         assert!(rt.find("settings-recording-budget").is_some());
+        assert!(rt.find("settings-recording-mode").is_some());
+        pick_segment(&mut rt, "settings-recording-mode", 1, 2);
+        assert!(actions.try_recv().is_err(), "the mode selector is locked while recording");
     }
 
     #[test]
@@ -1972,12 +1972,152 @@ mod tests {
         state.capabilities = sample.capabilities;
         let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(rt.find("settings-recording-mode-trigger").is_none());
+        assert!(rt.find("settings-recording-mode").is_some());
         assert!(rt.find("settings-replay-storage-trigger").is_none());
         assert!(rt.find("settings-replay-trigger").is_none());
         assert!(rt.find("settings-recording-budget").is_none());
         assert!(rt.find("settings-session-disk").is_some());
         assert!(rt.find("bar-replay-trigger").is_none());
+    }
+
+    #[test]
+    fn recording_mode_selector_switches_between_replay_and_full_session() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        let sample = sample_settings();
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Recording;
+        state.defaults = sample.defaults;
+        state.capabilities = sample.capabilities;
+        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("settings-recording-mode").is_some());
+        assert!(rt.find("settings-recording-budget").is_some());
+        assert!(rt.find("settings-replay-storage-trigger").is_some());
+        assert!(rt.find("settings-session-disk").is_none());
+
+        // Picking the already selected mode does not send a duplicate change.
+        pick_segment(&mut rt, "settings-recording-mode", 0, 2);
+        assert!(actions.try_recv().is_err());
+
+        pick_segment(&mut rt, "settings-recording-mode", 1, 2);
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::CaptureMode(
+                laqtah_contract::CaptureMode::Session
+            )))
+        );
+        assert!(actions.try_recv().is_err(), "picking Full session sends exactly one change");
+
+        let mut defaults = rt.state.defaults.clone().unwrap();
+        defaults.capture.mode = laqtah_contract::CaptureMode::Session;
+        rt.state.apply(state::Update::Defaults(defaults));
+        rt.state.apply(state::Update::SettingsFinished { toast_until: None });
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-recording-mode").is_some());
+        assert!(rt.find("settings-replay-storage-trigger").is_none());
+        assert!(rt.find("settings-replay-trigger").is_none());
+        assert!(rt.find("settings-recording-budget").is_none());
+        assert!(rt.find("settings-session-disk").is_some());
+        assert!(rt.find("settings-recording-capture").is_some());
+        assert!(rt.find("settings-recording-encoding").is_some());
+        assert!(rt.find("bar-replay-trigger").is_none());
+        let texts: Vec<&str> =
+            rt.elements().iter().filter_map(|element| element.text.as_deref()).collect();
+        assert!(
+            texts.iter().filter(|text| **text == "Full session").count() >= 2,
+            "header subtitle and replay group label follow the mode"
+        );
+        assert!(texts.contains(&"Full session disk use"));
+
+        // The recording menu switches its primary action to Start session.
+        rt.state.view = state::View::Library;
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "bar-recording-menu");
+        let label = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("quick-start"))
+            .and_then(|element| element.label.or(element.text))
+            .unwrap_or_default();
+        assert_eq!(label, "Start session");
+        rt.state.recording_menu_open = false;
+        rt.state.view = state::View::Settings;
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+
+        pick_segment(&mut rt, "settings-recording-mode", 0, 2);
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::CaptureMode(
+                laqtah_contract::CaptureMode::Replay
+            )))
+        );
+        assert!(actions.try_recv().is_err(), "picking Replay buffer sends exactly one change");
+
+        let mut defaults = rt.state.defaults.clone().unwrap();
+        defaults.capture.mode = laqtah_contract::CaptureMode::Replay;
+        rt.state.apply(state::Update::Defaults(defaults));
+        rt.state.apply(state::Update::SettingsFinished { toast_until: None });
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-replay-storage-trigger").is_some());
+        assert!(rt.find("settings-recording-budget").is_some());
+        assert!(rt.find("settings-session-disk").is_none());
+        assert!(rt.find("bar-replay-trigger").is_some());
+    }
+
+    #[test]
+    fn recording_mode_selector_disables_unavailable_or_locked_choices() {
+        // Unsupported Full session stays visible but disabled with a clear hint.
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        let sample = sample_settings();
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Recording;
+        state.defaults = sample.defaults;
+        state.capabilities = sample.capabilities;
+        state.capabilities.as_mut().unwrap().supports_session_recording = false;
+        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("settings-recording-mode").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .filter_map(|element| element.text.as_deref())
+                .any(|text| {
+                    text == "Full session recording is not available with this capture engine yet."
+                }),
+            "the hint explains why Full session is unavailable"
+        );
+        pick_segment(&mut rt, "settings-recording-mode", 1, 2);
+        assert!(actions.try_recv().is_err(), "unsupported Full session is disabled");
+
+        // Replay stays available from a session default even when Full session is unsupported.
+        rt.state.defaults.as_mut().unwrap().capture.mode = laqtah_contract::CaptureMode::Session;
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        pick_segment(&mut rt, "settings-recording-mode", 0, 2);
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::CaptureMode(
+                laqtah_contract::CaptureMode::Replay
+            )))
+        );
+        assert!(actions.try_recv().is_err());
+
+        // A pending settings write locks the selector even while stopped.
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        let sample = sample_settings();
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Recording;
+        state.defaults = sample.defaults;
+        state.capabilities = sample.capabilities;
+        state.settings_saving = true;
+        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        pick_segment(&mut rt, "settings-recording-mode", 1, 2);
+        assert!(actions.try_recv().is_err(), "saving settings locks the mode selector");
     }
 
     #[test]

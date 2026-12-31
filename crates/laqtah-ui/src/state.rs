@@ -1448,6 +1448,18 @@ impl State {
             | RecordingChange::SaveSeconds(_) => {
                 self.connection == Connection::Ready && !self.settings_saving
             }
+            RecordingChange::CaptureMode(mode) => {
+                self.can_change_capture()
+                    && self
+                        .defaults
+                        .as_ref()
+                        .is_none_or(|defaults| defaults.capture.mode != mode)
+                    && (!mode.is_session()
+                        || self
+                            .capabilities
+                            .as_ref()
+                            .is_some_and(|capabilities| capabilities.supports_session_recording))
+            }
             _ => self.can_change_capture(),
         };
         if permitted {
