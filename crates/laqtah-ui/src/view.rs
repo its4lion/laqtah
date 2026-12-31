@@ -1,21 +1,24 @@
 //! The Rune view: a quiet desktop shell around one live recorder.
 //!
 //! Controls are ordinary Rune elements with stable keys, so the headless runtime can press the
-//! same buttons a person does. Media surfaces, when the editor lands, are the only places that
-//! will draw custom content.
+//! same buttons a person does. Media surfaces (preview frames, filmstrip cells, waveform bars)
+//! are the only places that draw custom content; the timeline editor lives in `editor_view`.
 
+use crate::editor::{
+    audio_waveform_envelope, waveform_display_level, waveform_envelope_points,
+    waveform_ribbon_points,
+};
 use crate::filmstrip::VIEWER_FILMSTRIP_SAMPLES;
 use crate::state::{
-    Connection, GameFilter, HOVER_PREVIEW_DELAY, LibrarySort, NO_GAME_LABEL, OnboardingStep,
-    Pending, SettingsSection, State, View, bytes_label, clip_game, clip_title, duration_label,
-    relative_time,
+    Connection, GameFilter, HOVER_PREVIEW_DELAY, LibraryEntry, LibrarySort, NO_GAME_LABEL,
+    OnboardingStep, Pending, SettingsSection, State, View, bytes_label, clip_game, clip_title,
+    draft_title, duration_label, relative_time,
 };
 use crate::viewer_timeline::frames_to_seconds;
 use laqtah_contract::{
-    CaptureStatus, ClipSummary, EditModel, MemoryInfo, PreparedClip, PreparedTrack, Quality,
-    RecordingChange, ReplayStorage, VideoCodec, VideoEncoder,
+    CaptureStatus, ClipSummary, EditorDraft, MemoryInfo, PreparedTrack, Quality, RecordingChange,
+    ReplayStorage, VideoCodec, VideoEncoder,
 };
-use laqtah_media::edits::MIN_TRIM_SECONDS;
 use laqtah_storage::appearance::{AppearanceMode, MotionChoice, PalettePreset, ThemeChoice};
 use rune::tok::{self, type_};
 use rune::{
@@ -25,8 +28,8 @@ use rune::{
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, DescriptionList,
     DescriptionListLayout, Dialog, IconButton, IconButtonVariant, Keybind, Kit, Markdown, Progress,
-    ProgressCircle, RangeSlider, SegmentedControl, Select, SelectAppearance, SelectOption, Sidebar,
-    SidebarRow, Skeleton, Slider, Switch, TextInput, Toast, ToastRegion, WindowTitlebar,
+    ProgressCircle, SegmentedControl, Select, SelectAppearance, SelectOption, Sidebar, SidebarRow,
+    Skeleton, Slider, Switch, TextInput, Toast, ToastRegion, WindowTitlebar,
 };
 
 const DISPLAY: TextStyle = TextStyle::new(27.0, 700.0);
@@ -121,7 +124,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             View::Library | View::Viewer => {
                 library(&t, kit, s, columns, &mut overlays, reduced_motion)
             }
-            View::Editor => editor(&t, kit, s),
+            View::Editor => crate::editor_view::view(&t, kit, s, cx, &mut overlays),
             View::Settings => settings(&t, kit, s, &mut overlays, wide_settings),
         }
     };
@@ -203,7 +206,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
     }
     let main = row().grow(1.0).min_w(0.0).min_h(0.0);
-    let main = if s.onboarding.is_some() {
+    let main = if s.onboarding.is_some() || s.view == View::Editor {
         main.child(workspace)
     } else {
         main.child(sidebar(&t, kit, s)).child(workspace)
@@ -553,62 +556,128 @@ fn viewer_audio_tracks(s: &State, clip: &ClipSummary) -> Vec<(Option<u32>, Strin
     clip.audio_labels.iter().map(|label| (None, label.clone())).collect()
 }
 
-fn viewer_audio_menu_panel(t: &tok::Theme, s: &State, clip: &ClipSummary) -> El {
+fn viewer_audio_menu_panel(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary) -> El {
     let tracks = viewer_audio_tracks(s, clip);
     let edits = s.edits.as_ref().filter(|edits| edits.clip_id == clip.clip_id);
-    let mut panel = col().key("viewer-audio-menu").w_full().gap(2.0).child(
-        row().w_full().px(6.0).pb(3.0).child(text("AUDIO").font(CAPTION).color(t.text_secondary)),
-    );
+    let mut panel = col()
+        .key("viewer-audio-menu")
+        .w(380.0)
+        .padding(12.0)
+        .gap(8.0)
+        .fill(t.card)
+        .radius(tok::radius::LG)
+        .border(1.0, t.card_border)
+        .child(row().w_full().px(6.0).child(text("Audio").font(type_::TITLE).color(t.text)));
     for (position, (stream_index, label)) in tracks.into_iter().enumerate() {
-        let mute = stream_index.and_then(|index| {
+        let track_edit = stream_index.and_then(|index| {
             edits
                 .and_then(|edits| edits.tracks.iter().find(|track| track.stream_index == index))
-                .map(|track| (index, track.muted))
+                .map(|track| (index, track))
         });
-        let muted = mute.is_some_and(|(_, muted)| muted);
-        let key = match mute {
-            Some((index, _)) => format!("viewer-track-mute-{index}"),
-            None => format!("viewer-track-mute-label-{position}"),
-        };
-        let action_index = mute.map(|(index, _)| index).unwrap_or_default();
-        let help = if mute.is_some() {
-            format!("{} {label}", if muted { "Unmute" } else { "Mute" })
-        } else {
-            "Audio tracks load from the recorder".into()
-        };
-        let mut row_el =
-            row().key(key).w_full().gap(8.0).center_y().px(6.0).py(5.0).radius(tok::radius::SM);
-        if mute.is_some() {
-            row_el = row_el
-                .role("button")
-                .label(help.clone())
-                .help(help)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .hover(t.hover)
-                .press(t.press)
-                .on_press(move |s: &mut State| s.toggle_viewer_track_mute(action_index));
-        } else {
-            row_el = row_el.opacity(0.55);
-        }
-        let mut badge = el().size(26.0, 26.0).center().radius(tok::radius::SM);
-        if muted {
-            badge = badge
-                .fill(t.control_off)
-                .child(rune::icon(&ICON_MUTED, 16.0).color(t.text_secondary).a11y_hidden());
-        } else {
-            badge = badge.child(rune::icon(&ICON_VOLUME, 16.0).color(t.text).a11y_hidden());
-        }
-        panel = panel.child(
-            row_el.child(badge).child(
-                text(label)
+        let muted = track_edit.is_some_and(|(_, track)| track.muted);
+        let mut top = row().w_full().gap(4.0).center_y().px(6.0).pt(5.0).pb(1.0);
+        if let Some(index) = stream_index {
+            let active = s.viewer_show_waveform && s.viewer_waveform_track == Some(index);
+            let help = if active {
+                format!("Hide waveform for {label}")
+            } else {
+                format!("Show waveform for {label}")
+            };
+            top = top.child(
+                text(label.clone())
                     .font(type_::BODY)
                     .color(if muted { t.text_secondary } else { t.text })
                     .grow(1.0)
                     .min_w(0.0)
                     .wrap(),
-            ),
-        );
+            );
+            top = top.child(
+                IconButton::new(&rune_theme_opencode::icons::WAVEFORM)
+                    .variant(if active {
+                        IconButtonVariant::Contrast
+                    } else {
+                        IconButtonVariant::GhostMuted
+                    })
+                    .control_size(ControlSize::Small)
+                    .help(help)
+                    .on_press(move |s: &mut State| s.toggle_viewer_waveform_track(index))
+                    .build(kit)
+                    .key(format!("viewer-waveform-track-{index}")),
+            );
+        } else {
+            let mut badge = el().size(26.0, 26.0).center().radius(tok::radius::SM).opacity(0.55);
+            if muted {
+                badge = badge
+                    .child(rune::icon(&ICON_MUTED, 16.0).color(t.text_secondary).a11y_hidden());
+            } else {
+                badge = badge.child(rune::icon(&ICON_VOLUME, 16.0).color(t.text).a11y_hidden());
+            }
+            top = top
+                .child(badge)
+                .child(
+                    text(label.clone())
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .key(format!("viewer-track-mute-label-{position}"));
+        }
+        let mut block = col().w_full().gap(1.0).radius(tok::radius::SM).hover(t.hover).child(top);
+        if let Some((index, track)) = track_edit {
+            let volume = if track.volume.is_finite() { track.volume.clamp(0.0, 2.0) } else { 1.0 };
+            let mute_help = if muted { format!("Unmute {label}") } else { format!("Mute {label}") };
+            block = block.child(
+                row()
+                    .w_full()
+                    .gap(7.0)
+                    .center_y()
+                    .px(6.0)
+                    .pb(5.0)
+                    .child(
+                        IconButton::new(if muted { &ICON_MUTED } else { &ICON_VOLUME })
+                            .variant(if muted {
+                                IconButtonVariant::Neutral
+                            } else {
+                                IconButtonVariant::GhostMuted
+                            })
+                            .control_size(ControlSize::Small)
+                            .help(mute_help)
+                            .on_press(move |s: &mut State| s.toggle_viewer_track_mute(index))
+                            .build(kit)
+                            .key(format!("viewer-track-mute-{index}")),
+                    )
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .center_y()
+                            .opacity(if muted { 0.55 } else { 1.0 })
+                            .child(
+                                Slider::new(format!("viewer-track-volume-{index}"), volume * 100.0)
+                                    .range(0.0..=200.0)
+                                    .step(1.0)
+                                    .label(format!("{label} volume"))
+                                    .hide_label()
+                                    .fill()
+                                    .on_change(move |s: &mut State, value, done| {
+                                        s.viewer_set_track_volume_live(index, value / 100.0, done);
+                                    })
+                                    .build(kit),
+                            )
+                            .child(
+                                text(format!("{:.0}%", volume * 100.0))
+                                    .font(MONO)
+                                    .color(t.text_secondary)
+                                    .w(36.0)
+                                    .justify_end(),
+                            ),
+                    ),
+            );
+        }
+        panel = panel.child(block);
     }
     if s.viewer_audio_error.is_some() {
         panel = panel.child(
@@ -665,19 +734,18 @@ fn viewer_audio_dropdown(
     clip: &ClipSummary,
     overlays: &mut Vec<El>,
 ) {
-    let panel = viewer_audio_menu_panel(t, s, clip);
-    rune_kit::Popover::new("viewer-audio-menu")
-        .anchor_key("viewer-audio-trigger")
+    let panel = viewer_audio_menu_panel(t, kit, s, clip)
+        .role("dialog")
         .label("Audio tracks")
-        .placement(rune_kit::Placement::TopStart)
-        .gutter(6.0)
-        .padding(8.0)
-        .width(280.0)
-        .open(true)
-        .close_on_escape(true)
-        .on_close(State::close_viewer_audio_menu)
-        .child(panel)
-        .build_overlay(kit, overlays);
+        .focus_return("viewer-audio-trigger")
+        .modal(true, State::close_viewer_audio_menu);
+    overlays.push(rune_kit::popover::anchored(
+        kit,
+        panel,
+        "viewer-audio-trigger",
+        rune_kit::Placement::TopStart,
+        6.0,
+    ));
 }
 
 fn inspector_delete_row(t: &tok::Theme, kit: &Kit, s: &State) -> El {
@@ -1093,6 +1161,131 @@ pub const MIN_WINDOW: (f32, f32) = (760.0, 520.0);
 /// maximizes it, as a title bar does.
 fn title_bar(t: &tok::Theme, kit: &Kit, s: &State, cx: &Cx<State>, overlays: &mut Vec<El>) -> El {
     let insets = cx.chrome_insets();
+    if s.view == View::Editor {
+        let clip = s.selected();
+        let title = clip.map(clip_title).unwrap_or_else(|| "Untitled clip".into());
+        let meta = clip.map_or_else(
+            || "No clip selected".into(),
+            |clip| {
+                let mut parts = Vec::new();
+                if let Some(game) = &clip.game {
+                    parts.push(game.clone());
+                }
+                parts.push(format!("{}×{} @ {} fps", clip.width, clip.height, clip.fps));
+                parts.push(duration_label(clip.duration_seconds));
+                if s.active_draft_id.is_some() {
+                    parts.push("Draft".into());
+                }
+                parts.join(" · ")
+            },
+        );
+        let can_export = s.can_export();
+        let compact_header = s.window.0 > 0.0 && s.window.0 < 980.0;
+        let title_w = if compact_header { 110.0 } else { 280.0 };
+        let leading = row()
+            .key("editor-header")
+            .h_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                Button::new("Library")
+                    .icon(&crate::editor_view::ICON_BACK)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .help("Back to library")
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| s.back_to_library(tx))
+                    .build(kit)
+                    .key("editor-back")
+                    .no_window_drag(),
+            )
+            .child(
+                IconButton::new(&crate::editor_view::ICON_PANEL)
+                    .variant(if s.editor.assets_open {
+                        IconButtonVariant::Ghost
+                    } else {
+                        IconButtonVariant::GhostMuted
+                    })
+                    .control_size(ControlSize::Small)
+                    .help(if s.editor.assets_open {
+                        "Hide assets panel"
+                    } else {
+                        "Show assets panel"
+                    })
+                    .on_press(|s: &mut State| s.editor_toggle_assets())
+                    .build(kit)
+                    .checked(s.editor.assets_open)
+                    .key("editor-toggle-assets")
+                    .no_window_drag(),
+            )
+            .child(el().w(1.0).h(18.0).fill(t.card_border))
+            .child(
+                col()
+                    .min_w(0.0)
+                    .max_w(title_w)
+                    .gap(0.0)
+                    .child(text(title).font(TextStyle::new(13.5, 650.0)).color(t.text).truncate())
+                    .child(
+                        text(meta)
+                            .font(TextStyle::new(10.5, 500.0))
+                            .color(t.text_secondary)
+                            .truncate(),
+                    ),
+            );
+        let actions = row()
+            .key("editor-header-actions")
+            .h_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                IconButton::new(&crate::editor_view::ICON_UNDO)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Undo")
+                    .disabled(!s.history.can_undo())
+                    .on_press(State::undo)
+                    .build(kit)
+                    .key("editor-undo")
+                    .no_window_drag(),
+            )
+            .child(
+                IconButton::new(&crate::editor_view::ICON_REDO)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Redo")
+                    .disabled(!s.history.can_redo())
+                    .on_press(State::redo)
+                    .build(kit)
+                    .key("editor-redo")
+                    .no_window_drag(),
+            )
+            .child(
+                Button::new(if s.exporting { "Exporting…" } else { "Export" })
+                    .icon(&crate::editor_view::ICON_EXPORT)
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .disabled(!can_export)
+                    .on_press(State::editor_open_export)
+                    .build(kit)
+                    .key("editor-export")
+                    .no_window_drag(),
+            );
+        let mut right = row().gap(6.0).center_y().child(actions);
+        if cfg!(target_os = "linux") {
+            right = right.child(window_buttons(kit));
+        }
+        return WindowTitlebar::from_insets(insets)
+            .key("title-bar")
+            .height(TITLEBAR_HEIGHT)
+            .fill(t.bg)
+            .gap(6.0)
+            .leading_padding(12.0)
+            .trailing_padding(10.0)
+            .leading(leading)
+            .center(crate::editor_view::aspect_controls(kit, s))
+            .trailing(right)
+            .build(kit)
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.card_border);
+    }
     let status = status_copy(t, s);
     let capture = if s.running() {
         s.capture_settings()
@@ -1854,10 +2047,30 @@ fn library(
     reduced_motion: bool,
 ) -> El {
     let offline = s.connection == Connection::Offline;
-    let sections = s.date_sections();
-    let visible = sections.iter().map(|(_, clips)| clips.len()).sum::<usize>();
+    let sections = s.library_sections();
+    let clip_count = sections
+        .iter()
+        .flat_map(|(_, entries)| entries.iter())
+        .filter(|entry| !entry.is_draft())
+        .count();
+    let draft_count = sections
+        .iter()
+        .flat_map(|(_, entries)| entries.iter())
+        .filter(|entry| entry.is_draft())
+        .count();
+    let visible = clip_count + draft_count;
     let count = if s.clips_loaded {
-        format!("{} clip{}", visible, if visible == 1 { "" } else { "s" })
+        if draft_count > 0 {
+            format!(
+                "{} clip{} · {} draft{}",
+                clip_count,
+                if clip_count == 1 { "" } else { "s" },
+                draft_count,
+                if draft_count == 1 { "" } else { "s" },
+            )
+        } else {
+            format!("{} clip{}", visible, if visible == 1 { "" } else { "s" })
+        }
     } else if offline {
         "Recorder offline".to_string()
     } else {
@@ -1908,7 +2121,7 @@ fn library(
             page_header(
                 t,
                 "Library",
-                "Every saved replay, filed by the date it was recorded.",
+                "Every saved replay and editor draft, filed by date.",
                 chip(kit, &count, t.text_secondary).key("library-count"),
             )
             .key("library-header"),
@@ -1952,7 +2165,7 @@ fn library(
                 .key("library-no-matches")
                 .grow(1.0)
                 .child(
-                    text("Clear the search or filters to see every clip.")
+                    text("Clear the search or filters to see every clip and draft.")
                         .font(type_::BODY)
                         .color(t.text_secondary)
                         .wrap(),
@@ -1968,7 +2181,7 @@ fn library(
                 ),
         );
     } else {
-        body = body.child(date_grouped_clip_grid(t, kit, s, &sections, columns, reduced_motion));
+        body = body.child(date_grouped_library_grid(t, kit, s, &sections, columns, reduced_motion));
     }
     body
 }
@@ -2052,27 +2265,25 @@ fn grid_scroll(s: &State) -> El {
 }
 
 /// The rows of a card grid, padded to full rows so cards keep their width.
-fn clip_rows(
+fn library_rows(
     t: &tok::Theme,
     kit: &Kit,
     s: &State,
-    clips: &[&ClipSummary],
+    entries: &[LibraryEntry<'_>],
     columns: usize,
     reduced_motion: bool,
 ) -> Vec<El> {
     let mut rows = Vec::new();
-    for row_of_clips in clips.chunks(columns) {
+    for row_of_entries in entries.chunks(columns) {
         let mut row = row().w_full().gap(16.0);
-        for clip in row_of_clips {
-            row = row.child(col().grow(1.0).min_w(0.0).child(clip_card(
-                t,
-                kit,
-                s,
-                clip,
-                reduced_motion,
-            )));
+        for entry in row_of_entries {
+            let card = match *entry {
+                LibraryEntry::Clip(clip) => clip_card(t, kit, s, clip, reduced_motion),
+                LibraryEntry::Draft { draft, source } => draft_card(t, kit, s, draft, source),
+            };
+            row = row.child(col().grow(1.0).min_w(0.0).child(card));
         }
-        for _ in row_of_clips.len()..columns {
+        for _ in row_of_entries.len()..columns {
             row = row.child(el().grow(1.0).min_w(0.0));
         }
         rows.push(row);
@@ -2081,16 +2292,22 @@ fn clip_rows(
 }
 
 /// The library's date sections: a heading and a card grid per section, in viewer order.
-fn date_grouped_clip_grid(
+fn date_grouped_library_grid(
     t: &tok::Theme,
     kit: &Kit,
     s: &State,
-    sections: &[(String, Vec<&ClipSummary>)],
+    sections: &[(String, Vec<LibraryEntry<'_>>)],
     columns: usize,
     reduced_motion: bool,
 ) -> El {
     let mut grid = grid_scroll(s);
-    for (index, (label, clips)) in sections.iter().enumerate() {
+    for (index, (label, entries)) in sections.iter().enumerate() {
+        let has_drafts = entries.iter().any(|entry| entry.is_draft());
+        let count_label = if has_drafts {
+            format!("{} item{}", entries.len(), if entries.len() == 1 { "" } else { "s" })
+        } else {
+            format!("{} clip{}", entries.len(), if entries.len() == 1 { "" } else { "s" })
+        };
         let mut group = col()
             .key(format!("library-date-section-{index}"))
             .w_full()
@@ -2107,17 +2324,13 @@ fn date_grouped_clip_grid(
                             .color(t.text)
                             .truncate(),
                     )
-                    .child(chip(
-                        kit,
-                        &format!("{} clip{}", clips.len(), if clips.len() == 1 { "" } else { "s" }),
-                        t.text_secondary,
-                    )),
+                    .child(chip(kit, &count_label, t.text_secondary)),
             )
-            .child(col().w_full().gap(16.0).children(clip_rows(
+            .child(col().w_full().gap(16.0).children(library_rows(
                 t,
                 kit,
                 s,
-                clips,
+                entries,
                 columns,
                 reduced_motion,
             )));
@@ -2125,6 +2338,116 @@ fn date_grouped_clip_grid(
         grid = grid.child(group);
     }
     grid
+}
+
+/// One standalone editor draft in the library: a dark placeholder, timestamped name, source
+/// details and direct actions, visually separate from the recording it edits.
+fn draft_card(
+    t: &tok::Theme,
+    kit: &Kit,
+    s: &State,
+    draft: &EditorDraft,
+    source: &ClipSummary,
+) -> El {
+    let id = draft.draft_id.clone();
+    let title = draft_title(draft);
+    let source_title = clip_title(source);
+    let mut details = format!("From {source_title}");
+    if let Some(game) = clip_game(source) {
+        details = format!("{game} · {details}");
+    }
+    details = format!("{details} · {}", relative_time(draft.updated_at_unix));
+    let picture = el()
+        .key(format!("draft-picture-{id}"))
+        .w_full()
+        .aspect_ratio(16.0 / 9.0)
+        .radius(tok::radius::MD)
+        .clip_rounded(tok::radius::MD)
+        .border(1.0, t.card_border)
+        .linear_gradient(std::f32::consts::PI, [(0.0, t.card), (1.0, t.bg)])
+        .center()
+        .child(
+            col()
+                .center()
+                .gap(4.0)
+                .child(
+                    rune::icon(&rune_theme_opencode::icons::OUTLINE_VIDEO, 28.0)
+                        .color(kit.c.text_accent)
+                        .a11y_hidden(),
+                )
+                .child(text("Draft").font(SUBTITLE).color(t.text))
+                .child(text("Continue editing in editor").font(CAPTION).color(t.text_secondary)),
+        );
+    let open_id = draft.draft_id.clone();
+    let open = col()
+        .key(format!("draft-open-{id}"))
+        .w_full()
+        .gap(9.0)
+        .role("button")
+        .label(format!("Open {title} in editor"))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut State| s.open_draft(open_id.clone()))
+        .child(picture)
+        .child(text(title).font(type_::TITLE).color(t.text).truncate())
+        .child(text(details).font(CAPTION).color(t.text_secondary).truncate());
+    let mut footer =
+        row().key(format!("draft-footer-{id}")).w_full().min_h(26.0).center_y().gap(6.0);
+    if s.draft_delete_confirm.as_deref() == Some(draft.draft_id.as_str()) {
+        footer = footer
+            .child(text("Delete this draft?").font(CAPTION).color(t.text_secondary))
+            .child(el().grow(1.0))
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(State::cancel_delete_draft)
+                    .build(kit)
+                    .key(format!("draft-delete-cancel-{id}")),
+            )
+            .child(
+                Button::new("Delete")
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .on_press(State::confirm_delete_draft)
+                    .build(kit)
+                    .key(format!("draft-delete-confirm-{id}")),
+            );
+    } else {
+        let open_id = draft.draft_id.clone();
+        let delete_id = draft.draft_id.clone();
+        footer = footer
+            .child(
+                Button::new("Open in Editor")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .icon(&rune_theme_opencode::icons::EDIT)
+                    .on_press(move |s: &mut State| s.open_draft(open_id.clone()))
+                    .build(kit)
+                    .key(format!("draft-open-editor-{id}")),
+            )
+            .child(el().grow(1.0))
+            .child(
+                IconButton::new(&rune_theme_opencode::icons::TRASH)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Delete draft")
+                    .on_press(move |s: &mut State| s.ask_delete_draft(delete_id.clone()))
+                    .build(kit)
+                    .key(format!("draft-delete-{id}")),
+            );
+    }
+    col()
+        .key(format!("draft-card-{id}"))
+        .w_full()
+        .gap(6.0)
+        .padding(10.0)
+        .radius(tok::radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .hover(t.hover)
+        .child(open)
+        .child(footer)
 }
 
 /// One clip in the library's grid: its still, its name and what is in it.
@@ -2220,65 +2543,6 @@ fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary, reduced_m
 }
 
 // ------------------------------------------------------------------ editor
-
-fn editor(t: &tok::Theme, kit: &Kit, s: &State) -> El {
-    let mut body =
-        col().grow(1.0).min_h(0.0).padding(26.0).gap(16.0).fill(t.bg).child(page_header(
-            t,
-            "Editor",
-            "Preview, trim and mix one saved clip without touching the original.",
-            if s.selected_clip.is_some() {
-                Button::new("Back to Library")
-                    .on_press(State::back_to_library)
-                    .build(kit)
-                    .key("back-to-library")
-            } else {
-                el()
-            },
-        ));
-    if let Some(notice) = &s.notice {
-        body = body.child(notice_bar(kit, notice));
-    }
-
-    match s.selected() {
-        Some(clip) => {
-            let mut content = col()
-                .key("editor-content")
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(12.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(picture_area(t, kit, s, clip, Some(236.0)))
-                .child(editor_transport(t, kit, s, clip));
-            if let (Some(edits), Some(prepared)) = (&s.edits, &s.prepared) {
-                content = content
-                    .child(trim_controls(t, kit, s, prepared.duration_seconds, edits))
-                    .child(export_controls(kit, s));
-                if !prepared.tracks.is_empty() {
-                    content = content.child(tracks(t, kit, s, prepared, edits));
-                }
-            }
-            body = body.child(content);
-        }
-        None => {
-            body = body.child(
-                section(t, "Choose a clip")
-                    .grow(1.0)
-                    .child(
-                        text("Open a clip from the library to see its tracks and edit model here.")
-                            .font(type_::BODY)
-                            .color(t.text_secondary)
-                            .wrap(),
-                    )
-                    .child(
-                        text_button(kit, "choose-clip", "Go to library", |s| s.show(View::Library))
-                            .padding(2.0),
-                    ),
-            );
-        }
-    }
-    body
-}
 
 /// The decoded picture of the clip, with a poster frame while the first frame is decoded.
 /// `height` gives the box its size; `None` lets it fill the page.
@@ -2415,6 +2679,11 @@ fn viewer_timeline(
         );
     let (trim_start, trim_end) =
         s.edits.as_ref().map_or((0.0, duration), |edits| (edits.trim_start, edits.trim_end));
+    let waveform = if s.viewer_show_waveform {
+        viewer_waveform_layer(s, clip, duration, lane_width, face_height)
+    } else {
+        None
+    };
     let start_px = readout.start_x;
     let end_px = readout.end_x;
     let selection_px = (end_px - start_px).max(0.0);
@@ -2528,7 +2797,7 @@ fn viewer_timeline(
     } else {
         el()
     };
-    let track = el()
+    let mut track = el()
         .key("viewer-timeline-track")
         .absolute(0.0, 0.0)
         .w_full()
@@ -2537,8 +2806,11 @@ fn viewer_timeline(
         .clip_rounded(13.0)
         .border(1.5, t.text.alpha(0.28))
         .fill(t.control_track)
-        .child(frames)
-        .child(trim_dims);
+        .child(frames);
+    if let Some(waveform) = waveform {
+        track = track.child(waveform);
+    }
+    track = track.child(trim_dims);
     let mut strip =
         el().key("viewer-timeline-lane").w_full().h(VIEWER_TIMELINE_HEIGHT).child(track);
     if s.viewer_trim_edge.is_none() {
@@ -2622,6 +2894,93 @@ fn viewer_timeline(
         .h(VIEWER_RULER_HEIGHT)
         .child(col().w_full().h_full().gap(3.0).child(labels).child(ticks));
     col().key("viewer-timeline").w_full().gap(VIEWER_RULER_GAP).child(ruler).child(strip)
+}
+
+/// The prepared track whose waveform the viewer overlay should draw and whether it is muted.
+fn viewer_waveform_source<'a>(
+    s: &'a State,
+    clip: &ClipSummary,
+) -> Option<(&'a PreparedTrack, bool)> {
+    let prepared =
+        s.viewer_prepared.as_ref().filter(|prepared| prepared.clip_id == clip.clip_id)?;
+    let edits = s.edits.as_ref().filter(|edits| edits.clip_id == clip.clip_id);
+    let muted_for = |stream_index: u32| {
+        edits
+            .and_then(|edits| edits.tracks.iter().find(|track| track.stream_index == stream_index))
+            .is_some_and(|track| track.muted)
+    };
+    if let Some(index) = s.viewer_waveform_track
+        && let Some(track) = prepared
+            .tracks
+            .iter()
+            .find(|track| track.stream_index == index && !track.max.is_empty())
+    {
+        return Some((track, muted_for(index)));
+    }
+    prepared
+        .tracks
+        .iter()
+        .find(|track| !track.max.is_empty() && !muted_for(track.stream_index))
+        .or_else(|| prepared.tracks.iter().find(|track| !track.max.is_empty()))
+        .map(|track| (track, muted_for(track.stream_index)))
+}
+
+fn viewer_waveform_layer(
+    s: &State,
+    clip: &ClipSummary,
+    duration: f64,
+    lane_width: f32,
+    face_height: f32,
+) -> Option<El> {
+    let (track, muted) = viewer_waveform_source(s, clip)?;
+    let bars = (lane_width / 1.5).round().clamp(32.0, 600.0) as usize;
+    let source_duration = track.duration_seconds.max(duration).max(1e-6);
+    let end = duration.max(1e-6);
+    let (min_samples, max_samples, rms_samples) = audio_waveform_envelope(
+        &track.min,
+        &track.max,
+        &track.rms,
+        source_duration,
+        0.0,
+        end,
+        false,
+        bars,
+    );
+    let mut low_levels = Vec::with_capacity(bars);
+    let mut high_levels = Vec::with_capacity(bars);
+    let mut rms_levels = Vec::with_capacity(bars);
+    for index in 0..bars {
+        let low = waveform_display_level(min_samples[index]);
+        let high = waveform_display_level(max_samples[index]);
+        let peak = high.max(-low);
+        low_levels.push(low);
+        high_levels.push(high);
+        rms_levels.push(waveform_display_level(rms_samples[index]).min(peak).max(0.0));
+    }
+    let wave_height = 22.0_f32.min(face_height);
+    let peak_color = Color::WHITE.alpha(0.42);
+    let rms_color = Color::WHITE.alpha(0.92);
+    let center_color = Color::WHITE.alpha(0.18);
+    let canvas = rune::canvas_with(move |[width, height], _scale| {
+        let center_y = height / 2.0;
+        rune::Shape::new()
+            .fill(waveform_envelope_points(&low_levels, &high_levels, width, height), peak_color)
+            .fill(waveform_ribbon_points(&rms_levels, width, height), rms_color)
+            .stroke(vec![[0.0, center_y], [width.max(1.0), center_y]], 0.6, center_color)
+    })
+    .w_full()
+    .h(wave_height);
+    Some(
+        el().key("viewer-waveform")
+            .absolute(0.0, VIEWER_TRIM_RAIL + (face_height - wave_height) * 0.5)
+            .w_full()
+            .h(wave_height)
+            .fill(Color::BLACK.alpha(0.32))
+            .opacity(if muted { 0.42 } else { 0.96 })
+            .inert()
+            .a11y_hidden()
+            .child(canvas),
+    )
 }
 
 /// Formats a ruler tick as whole seconds when possible, otherwise with one decimal.
@@ -2877,239 +3236,6 @@ fn viewer_controls(kit: &Kit, s: &State, clip: &ClipSummary, position: f64, read
                         .child(fullscreen_button(kit, s)),
                 ),
         )
-}
-
-fn editor_transport(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary) -> El {
-    let position = s.playhead();
-    let duration = s.prepared.as_ref().map_or(clip.duration_seconds, |c| c.duration_seconds);
-    let ready = preview_ready(s);
-    let audio = s.prepared.as_ref().is_some_and(|clip| !clip.tracks.is_empty());
-    let max = duration.max(0.1) as f32;
-    let timeline = row().w_full().h(22.0).center_y().child(
-        Slider::new("editor-seek", position.clamp(0.0, f64::from(max)) as f32)
-            .range(0.0..=max)
-            .knobless()
-            .fill()
-            .keyboard_step(5.0)
-            .label("Playback position")
-            .hide_label()
-            .disabled(!ready || duration <= 0.0)
-            .on_change(|s: &mut State, value, done| {
-                if done {
-                    s.seek(f64::from(value));
-                }
-            })
-            .build(kit),
-    );
-    let controls = row()
-        .gap(8.0)
-        .center_y()
-        .child(
-            Button::new(if s.playing() { "Pause" } else { "Play" })
-                .variant(ButtonVariant::Contrast)
-                .disabled(!ready)
-                .on_press(State::toggle_play)
-                .build(kit)
-                .key("editor-play"),
-        )
-        .child(
-            Button::new("−5 s")
-                .disabled(!ready)
-                .on_press(|s: &mut State| s.seek(s.playhead() - 5.0))
-                .build(kit)
-                .key("editor-back"),
-        )
-        .child(
-            Button::new("+5 s")
-                .disabled(!ready)
-                .on_press(|s: &mut State| s.seek(s.playhead() + 5.0))
-                .build(kit)
-                .key("editor-forward"),
-        )
-        .child(
-            Button::new(if s.preview_muted { "Unmute preview" } else { "Mute preview" })
-                .disabled(!ready || !audio)
-                .on_press(State::toggle_preview_mute)
-                .build(kit)
-                .key("preview-mute"),
-        )
-        .child(el().grow(1.0))
-        .child(text(format!("{position:.2} / {duration:.2} s")).font(MONO).color(t.text_secondary));
-    col().w_full().gap(8.0).child(timeline).child(controls)
-}
-
-fn trim_controls(
-    t: &tok::Theme,
-    kit: &Kit,
-    s: &State,
-    duration_seconds: f64,
-    edits: &EditModel,
-) -> El {
-    let start = edits.trim_start as f32;
-    let end = edits.trim_end as f32;
-    let duration = (duration_seconds as f32).max(0.1);
-    let available = duration_seconds >= MIN_TRIM_SECONDS;
-    let range = RangeSlider::new("trim-range", start, end)
-        .range(0.0..=duration)
-        .step(0.1)
-        .min_gap(MIN_TRIM_SECONDS as f32)
-        .low_label("Start")
-        .high_label("End")
-        .low_value_text(format!("{start:.2} s"))
-        .high_value_text(format!("{end:.2} s"))
-        .width(420.0)
-        .on_change(|s: &mut State, handle, value, _committed| {
-            let Some(edits) = &s.edits else { return };
-            let (mut low, mut high) = (edits.trim_start, edits.trim_end);
-            match handle {
-                rune_kit::RangeHandle::Low => low = f64::from(value),
-                rune_kit::RangeHandle::High => high = f64::from(value),
-            }
-            s.set_trim(low, high);
-        })
-        .build(kit);
-    section(t, "Trim").child(range).child(
-        row()
-            .gap(8.0)
-            .center_y()
-            .child(
-                Button::new("Start from playhead")
-                    .disabled(!available || s.preview.is_none())
-                    .on_press(|s: &mut State| s.set_trim_start(s.playhead()))
-                    .build(kit)
-                    .key("trim-start-from-playhead"),
-            )
-            .child(
-                Button::new("End from playhead")
-                    .disabled(!available || s.preview.is_none())
-                    .on_press(|s: &mut State| s.set_trim_end(s.playhead()))
-                    .build(kit)
-                    .key("trim-end-from-playhead"),
-            )
-            .child(
-                text(format!("{} selected", duration_label(edits.duration())))
-                    .font(MONO)
-                    .color(t.text_secondary),
-            ),
-    )
-}
-
-fn export_controls(kit: &Kit, s: &State) -> El {
-    row()
-        .gap(8.0)
-        .center_y()
-        .child(
-            Button::new("Undo")
-                .disabled(!s.history.can_undo())
-                .on_press(State::undo)
-                .build(kit)
-                .key("editor-undo"),
-        )
-        .child(
-            Button::new("Redo")
-                .disabled(!s.history.can_redo())
-                .on_press(State::redo)
-                .build(kit)
-                .key("editor-redo"),
-        )
-        .child(el().grow(1.0))
-        .child(
-            Button::new(if s.exporting { "Exporting…" } else { "Export MP4" })
-                .variant(ButtonVariant::Contrast)
-                .disabled(!s.can_export())
-                .on_press(State::export)
-                .build(kit)
-                .key("editor-export"),
-        )
-}
-
-fn tracks(t: &tok::Theme, kit: &Kit, s: &State, prepared: &PreparedClip, edits: &EditModel) -> El {
-    let mut lanes = section(t, "Audio tracks");
-    for track in &prepared.tracks {
-        let index = track.stream_index;
-        let Some(edit) = edits.tracks.iter().find(|edit| edit.stream_index == index) else {
-            continue;
-        };
-        let solo = s.solo_track == Some(index);
-        lanes = lanes.child(
-            col()
-                .gap(6.0)
-                .w_full()
-                .child(
-                    row()
-                        .gap(8.0)
-                        .w_full()
-                        .center_y()
-                        .child(
-                            text(&track.label)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .font(type_::LABEL)
-                                .color(t.text)
-                                .truncate(),
-                        )
-                        .child(
-                            Button::new(if edit.muted { "Unmute" } else { "Mute" })
-                                .help(format!("Toggle mute for {}", track.label))
-                                .on_press(move |s: &mut State| s.toggle_mute(index))
-                                .build(kit)
-                                .key(format!("track-mute-{index}")),
-                        )
-                        .child(
-                            Button::new(if solo { "End solo" } else { "Solo preview" })
-                                .help(format!("Listen to {} by itself", track.label))
-                                .on_press(move |s: &mut State| s.toggle_solo(index))
-                                .build(kit)
-                                .key(format!("track-solo-{index}")),
-                        )
-                        .child(
-                            Button::new("−")
-                                .help("Lower gain by 1 dB")
-                                .disabled(edit.gain_db <= -60.0)
-                                .on_press(move |s: &mut State| s.adjust_gain(index, -1.0))
-                                .build(kit)
-                                .key(format!("track-gain-down-{index}")),
-                        )
-                        .child(
-                            text(format!("{:+.1} dB", edit.gain_db))
-                                .font(MONO)
-                                .color(t.text_secondary)
-                                .w(62.0),
-                        )
-                        .child(
-                            Button::new("+")
-                                .help("Raise gain by 1 dB")
-                                .disabled(edit.gain_db >= 12.0)
-                                .on_press(move |s: &mut State| s.adjust_gain(index, 1.0))
-                                .build(kit)
-                                .key(format!("track-gain-up-{index}")),
-                        ),
-                )
-                .child(
-                    el().w_full()
-                        .radius(tok::radius::SM)
-                        .fill(t.bg)
-                        .px(6.0)
-                        .child(waveform(t, track)),
-                ),
-        );
-    }
-    lanes
-}
-
-fn waveform(t: &tok::Theme, track: &PreparedTrack) -> El {
-    let amplitude =
-        track.peaks.iter().map(|peak| peak[0].abs().max(peak[1].abs())).fold(0.0001_f32, f32::max);
-    let step = track.peaks.len().div_ceil(120).max(1);
-    let mut lane = row().w_full().h(38.0).gap(1.0).items_center();
-    for bucket in track.peaks.chunks(step) {
-        let range = bucket
-            .iter()
-            .fold([0.0_f32; 2], |range, peak| [range[0].min(peak[0]), range[1].max(peak[1])]);
-        let height = ((range[1] - range[0]) / (2.0 * amplitude)).clamp(0.02, 1.0) * 32.0;
-        lane = lane.child(el().h(height).grow(1.0).radius(1.0).fill(t.text_secondary.alpha(0.55)));
-    }
-    lane
 }
 
 // ------------------------------------------------------------------ first-run setup
@@ -4406,6 +4532,7 @@ fn audio_settings(
         kit,
         caps,
         capture,
+        &s.remembered_audio_apps,
         s.audio_mode,
         s.audio_sources_expanded,
         s.settings_menu.as_deref() == Some("settings-audio-bitrate"),
@@ -5474,7 +5601,7 @@ fn text_button(
         .key(key)
 }
 
-fn notice_bar(kit: &Kit, notice: &crate::state::Notice) -> El {
+pub(crate) fn notice_bar(kit: &Kit, notice: &crate::state::Notice) -> El {
     let mut callout = if notice.error { Callout::danger() } else { Callout::success() }
         .description(&notice.message);
     if !notice.actions.is_empty() {

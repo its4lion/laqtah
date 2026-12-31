@@ -2,6 +2,7 @@ pub mod appearance;
 pub mod args;
 pub mod config;
 pub mod config_file;
+pub mod editor_layout;
 pub mod onboarding;
 pub mod settings;
 pub mod shortcuts;

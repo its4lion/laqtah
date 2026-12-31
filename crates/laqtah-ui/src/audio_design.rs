@@ -1,10 +1,10 @@
 //! The Audio settings page.
 //!
-//! Two layouts share one page: "All PC audio" records the default system output, while
-//! "Separate sources" presents one unified list of system outputs, device monitors and
-//! applications. Each selected source becomes its own track. The microphone stays in its own
-//! card with its device picker, input level, test meter and mono downmix. Track 1 can also be a
-//! combined stereo mix for players that only read the first track.
+//! Two layouts share one page: "All PC audio" records every detected playback output (each as
+//! its own track), while "Separate sources" presents one unified list of system outputs, device
+//! monitors and applications. Each selected source becomes its own track. The microphone stays
+//! in its own card with its device picker, input level, test meter and mono downmix. Track 1 can
+//! also be a combined stereo mix for players that only read the first track.
 
 use crate::state::{AudioMode, State};
 use laqtah_contract::AudioSourceKind::{self, *};
@@ -12,7 +12,7 @@ use laqtah_contract::{Capabilities, CaptureSettings, RecordingChange};
 use rune::tok::{self, type_};
 use rune::{El, TextStyle, col, el, icon, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, Kit, Progress, SegmentedControl, Select,
+    Button, ButtonVariant, Checkbox, ControlSize, Kit, Progress, SegmentedControl, Select,
     SelectAppearance, Slider, Switch,
 };
 use rune_theme_opencode::icons;
@@ -205,6 +205,7 @@ pub(crate) fn audio_settings(
     kit: &Kit,
     caps: &Capabilities,
     capture: &CaptureSettings,
+    remembered_apps: &[String],
     mode: AudioMode,
     sources_expanded: bool,
     bitrate_menu_open: bool,
@@ -238,9 +239,15 @@ pub(crate) fn audio_settings(
 
     let output = match mode {
         AudioMode::AllPcAudio => all_pc_section(t, kit, &sources, disabled, locked),
-        AudioMode::Separate => {
-            separate_sources_section(t, kit, &sources, sources_expanded, disabled, locked)
-        }
+        AudioMode::Separate => separate_sources_section(
+            t,
+            kit,
+            &sources,
+            remembered_apps,
+            sources_expanded,
+            disabled,
+            locked,
+        ),
     };
     let tracking = tracking_section(t, kit, capture, disabled, locked, bitrate_menu_open, overlays);
     let microphone = microphone_card(
@@ -267,6 +274,61 @@ pub(crate) fn audio_settings(
 
 // ------------------------------------------------------------------ All PC audio
 
+/// The playback devices "All PC audio" includes. Explicit endpoints/monitors cover every
+/// detected output (including the current default device), so the dynamic default alias is only
+/// used as a fallback when a backend reports no explicit playback devices.
+fn all_pc_outputs(sources: &[Source]) -> Vec<&Source> {
+    let explicit: Vec<&Source> =
+        sources.iter().filter(|source| matches!(source.kind, OutputMonitor | Output)).collect();
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    sources.iter().filter(|source| source.kind == DefaultOutput).collect()
+}
+
+fn all_pc_source_row(
+    t: &tok::Theme,
+    kit: &Kit,
+    source: &Source,
+    disabled: bool,
+    locked: bool,
+) -> El {
+    // All PC audio always includes every playback output, so its per-device volume stays
+    // usable even before the settings round-trip confirms the selection.
+    let included = Source { selected: true, ..source.clone() };
+    row()
+        .w_full()
+        .min_h(56.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(12.0)
+        .center_y()
+        .key(format!("settings-audio-all-{}", source.id))
+        .child(
+            icon_tile(
+                kit,
+                if source.kind == DefaultOutput { &icons::MONITOR } else { &icons::WAVEFORM },
+                30.0,
+                t.text_secondary,
+            )
+            .key(format!("settings-audio-all-icon-{}", source.id)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(&source.label).font(kit.ty.ui).color(t.text).wrap())
+                .child(
+                    text(source_kind_label(source.kind))
+                        .font(kit.ty.small)
+                        .color(t.text_secondary.alpha(0.8)),
+                ),
+        )
+        .child(volume_slider(kit, &included, disabled || locked, Some(150.0)))
+        .child(percent_text(t, source.percent, false))
+}
+
 fn all_pc_section(
     t: &tok::Theme,
     kit: &Kit,
@@ -274,76 +336,59 @@ fn all_pc_section(
     disabled: bool,
     locked: bool,
 ) -> El {
-    let default = sources.iter().find(|source| source.kind == DefaultOutput);
-    let selected = default.is_some_and(|source| source.selected);
-    let mut row = row()
-        .w_full()
-        .min_h(56.0)
-        .padding(12.0)
-        .gap(12.0)
-        .center_y()
-        .key("settings-audio-use-default-output")
-        .child(icon_tile(kit, &icons::MONITOR, 30.0, t.text_secondary))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text("Use default output").font(kit.ty.ui_medium).color(t.text))
-                .child(
-                    text(if selected {
-                        "Laqtah records the system output as its own track."
-                    } else {
-                        "The default output is not selected yet."
-                    })
-                    .font(kit.ty.small)
-                    .color(t.text_secondary)
-                    .wrap(),
-                ),
+    let outputs: Vec<&Source> = all_pc_outputs(sources);
+    let mut rows = col().w_full().gap(0.0);
+    if outputs.is_empty() {
+        rows = rows.child(
+            text("No playback output detected. Connect an output device and refresh.")
+                .font(kit.ty.small)
+                .color(t.text_secondary)
+                .wrap()
+                .padding(12.0)
+                .key("settings-audio-all-empty"),
         );
-    row = match default {
-        Some(_) if selected => {
-            row.child(Badge::new("Selected").variant(BadgeVariant::Subtle).build(kit))
+    } else {
+        for (index, source) in outputs.iter().enumerate() {
+            if index > 0 {
+                rows = rows.child(el().h(1.0).w_full().fill(t.separator).a11y_hidden());
+            }
+            rows = rows.child(all_pc_source_row(t, kit, source, disabled, locked));
         }
-        Some(source) => {
-            let id = source.id.clone();
-            row.child(
-                Button::new("Use default output")
-                    .variant(ButtonVariant::Outline)
-                    .disabled(disabled || locked)
-                    .on_press(move |s: &mut State| {
-                        s.toggle_audio_source(id.clone(), true, DefaultOutput);
-                    })
-                    .build(kit)
-                    .key("settings-audio-use-default-output-button"),
-            )
-        }
-        None => row.child(Badge::new("Not detected").variant(BadgeVariant::Warning).build(kit)),
+    }
+    let summary = match outputs.len() {
+        0 => "System audio is unavailable until a playback device is connected.".to_string(),
+        1 => "This playback output is recorded as its own track; the microphone follows its own card."
+            .to_string(),
+        count => format!(
+            "All {count} playback outputs are recorded as separate tracks; the microphone follows its own card."
+        ),
     };
     let card = col()
         .w_full()
         .fill(t.card)
         .radius(kit.radius.lg)
         .border(1.0, t.card_border)
-        .child(row)
+        .child(rows)
         .child(el().h(1.0).w_full().fill(t.separator).a11y_hidden())
         .child(
-            text("System output is captured; the microphone follows its own card.")
+            text(summary)
                 .font(kit.ty.small)
                 .color(t.text_secondary)
                 .wrap()
                 .padding(12.0)
                 .key("settings-audio-all-summary"),
         );
-    settings_section(t, "Output", card).key("settings-audio-all")
+    settings_section(t, "Outputs", card).key("settings-audio-all")
 }
 
 // ------------------------------------------------------------------ Separate sources
 
+#[allow(clippy::too_many_arguments)]
 fn separate_sources_section(
     t: &tok::Theme,
     kit: &Kit,
     sources: &[Source],
+    remembered_apps: &[String],
     expanded: bool,
     disabled: bool,
     locked: bool,
@@ -363,6 +408,21 @@ fn separate_sources_section(
     } else {
         selected.iter().collect()
     };
+    let selected_apps = selected.iter().filter(|source| source.kind == Application).count();
+    let selected_outputs = selected
+        .iter()
+        .filter(|source| matches!(source.kind, DefaultOutput | OutputMonitor | Output))
+        .count();
+    let active_apps = sources.iter().any(|source| source.kind == Application);
+    let inactive_remembered: Vec<&str> = remembered_apps
+        .iter()
+        .map(String::as_str)
+        .filter(|label| {
+            !sources.iter().any(|source| {
+                source.kind == Application && source.label.eq_ignore_ascii_case(label)
+            })
+        })
+        .collect();
 
     let mut rows = col().w_full().gap(0.0);
     if visible.is_empty() {
@@ -382,12 +442,40 @@ fn separate_sources_section(
             rows = rows.child(separate_source_row(t, kit, source, disabled, locked));
         }
     }
+    if selected_apps > 0 && selected_outputs > 0 {
+        rows = rows.child(el().h(1.0).w_full().fill(t.separator).a11y_hidden()).child(
+            text(
+                "Apps and output devices are both selected. Audio from an app playing on a selected output can be recorded twice; choose the app or its output for the same sound.",
+            )
+            .font(kit.ty.small)
+            .color(t.text)
+            .wrap()
+            .padding(12.0)
+            .key("settings-audio-overlap-warning"),
+        );
+    }
+    if active_apps || !inactive_remembered.is_empty() {
+        let mut hint =
+            "Applications appear here while they are playing audio. Start the app, then refresh."
+                .to_string();
+        if !inactive_remembered.is_empty() {
+            hint.push_str(&format!(" Recently seen: {}.", inactive_remembered.join(", ")));
+        }
+        rows = rows.child(el().h(1.0).w_full().fill(t.separator).a11y_hidden()).child(
+            text(hint)
+                .font(kit.ty.small)
+                .color(t.text_secondary)
+                .wrap()
+                .padding(12.0)
+                .key("settings-audio-app-hint"),
+        );
+    }
     let has_available = !available.is_empty();
     let button_label = if expanded { "Hide available" } else { "Add source" };
     let footer = row()
         .w_full()
         .padding(10.0)
-        .gap(12.0)
+        .gap(8.0)
         .center_y()
         .child(
             text(selected_summary(&selected))
@@ -396,6 +484,15 @@ fn separate_sources_section(
                 .grow(1.0)
                 .min_w(0.0)
                 .wrap(),
+        )
+        .child(
+            Button::new("Refresh")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(disabled)
+                .on_press(|s: &mut State| s.refresh_capabilities())
+                .build(kit)
+                .key("settings-audio-refresh"),
         )
         .child(
             Button::new(button_label)

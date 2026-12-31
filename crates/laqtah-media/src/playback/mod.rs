@@ -3,7 +3,7 @@ mod audio;
 mod video;
 use crate::process::OwnedChild;
 use anyhow::{Context, Result};
-pub use audio::Audio;
+pub use audio::{Audio, TimelineAudio, TimelineClip};
 use laqtah_contract::{PreparedClip, TrackEdit};
 use std::{
     io::Read,
@@ -31,13 +31,23 @@ pub struct Player {
 }
 impl Player {
     pub fn open(clip: PreparedClip) -> Result<Self> {
-        let video = video::Video::start(&clip, 0.0)?;
+        Self::open_at(clip, 0.0)
+    }
+
+    /// Opens the clip at `seconds` without starting two redundant decoders.
+    pub fn open_at(clip: PreparedClip, seconds: f64) -> Result<Self> {
+        let seconds = if seconds.is_finite() {
+            seconds.clamp(0.0, clip.duration_seconds.max(0.0))
+        } else {
+            0.0
+        };
+        let video = video::Video::start(&clip, seconds)?;
         Ok(Self {
             clip,
             audio: None,
             volume: 1.0,
             video,
-            position: 0.0,
+            position: seconds,
             playing: false,
             started: Instant::now(),
             pending: None,
@@ -59,6 +69,39 @@ impl Player {
         self.playing = true;
         Ok(())
     }
+    /// Starts video-only playback and keeps the transport on its wall clock. The editor's
+    /// independent timeline mixer supplies audio after Detach Audio.
+    pub fn play_silent(&mut self) -> Result<()> {
+        if let Some(audio) = &mut self.audio {
+            audio.pause();
+        }
+        self.audio = None;
+        self.started = Instant::now();
+        self.playing = true;
+        Ok(())
+    }
+    /// Shows the latest decoded frame at a source position without restarting the decoder.
+    /// Used by timeline speed/reverse spans driven from the worker's wall clock.
+    pub fn show_at(&mut self, seconds: f64) {
+        let threshold = seconds + 1.0 / 60.0;
+        loop {
+            if self.pending.is_none() {
+                self.pending = self.video.next();
+            }
+            let Some(frame) = self.pending.as_ref() else {
+                break;
+            };
+            if frame.seconds > threshold && self.picture.is_some() {
+                break;
+            }
+            let frame = self.pending.take().expect("pending frame exists");
+            self.picture = Some(Arc::new(frame));
+        }
+        if let Some(error) = self.video.error() {
+            self.error = Some(error);
+        }
+    }
+
     pub fn pause(&mut self) {
         self.position = self.position();
         if let Some(audio) = &mut self.audio {
@@ -116,9 +159,8 @@ impl Player {
             }
             self.picture = self.pending.take().map(Arc::new);
         }
-        if self.playing && now >= self.clip.duration_seconds {
-            self.pause();
-        }
+        // Span boundaries are owned by the timeline worker. `now` clamps at the clip end, so
+        // the worker can see the source reach `span.end` and advance to the next span or gap.
         let audio_error = self.audio.as_ref().and_then(|audio| audio.error());
         if let Some(error) = audio_error {
             self.pause();
@@ -166,6 +208,41 @@ pub fn decode_frame(bin: &str, path: &std::path::Path, position: f64) -> Result<
         "Frame decoding failed"
     );
     Ok(Picture { width, height, seconds: position, rgba: output.stdout })
+}
+
+/// Decodes an image file (PNG, JPEG, WebP, …) into a scaled RGBA still for the editor preview.
+pub fn decode_still(bin: &str, path: &std::path::Path) -> Result<Picture> {
+    let info = crate::media::probe(&crate::tools::ffprobe(), path)?;
+    let stream = info.video_streams().into_iter().next().context("No image stream")?;
+    let width = stream.width.unwrap_or(0);
+    let height = stream.height.unwrap_or(0);
+    anyhow::ensure!(width > 0 && height > 0, "Invalid image dimensions");
+    let target_width = (width.clamp(2, 1280) / 2 * 2).max(2);
+    let target_height = ((f64::from(height) * f64::from(target_width) / f64::from(width)) / 2.0)
+        .round()
+        .max(1.0) as u32
+        * 2;
+    let output = std::process::Command::new(bin)
+        .args(["-v", "error", "-nostdin", "-threads", "1", "-i"])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            &format!("scale={target_width}:{target_height}"),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ])
+        .output()?;
+    anyhow::ensure!(
+        output.status.success()
+            && output.stdout.len() == target_width as usize * target_height as usize * 4,
+        "Image decoding failed"
+    );
+    Ok(Picture { width: target_width, height: target_height, seconds: 0.0, rgba: output.stdout })
 }
 
 /// Decodes a small RGBA still for sampled library previews, preserving the clip's aspect ratio.
@@ -270,9 +347,11 @@ fn extract_filmstrip_frame(
 
 /// Extracts a long clip's filmstrip by seeking to the nearest keyframe in parallel: a few
 /// hundred milliseconds instead of decoding every frame of a multi-minute recording.
+#[allow(clippy::too_many_arguments)]
 fn decode_filmstrip_keyframes<F>(
     path: &std::path::Path,
-    duration: f64,
+    start: f64,
+    end: f64,
     count: usize,
     width: u32,
     height: u32,
@@ -304,7 +383,8 @@ where
                     if index >= count {
                         break;
                     }
-                    let seconds = duration * (index as f64 + 0.5) / count as f64;
+                    let span = (end - start).max(1e-6);
+                    let seconds = start + span * (index as f64 + 0.5) / count as f64;
                     let result =
                         match extract_filmstrip_frame(path, seconds, width, height, cancel, true) {
                             Ok(rgba) => Ok(rgba),
@@ -342,7 +422,8 @@ where
                         Picture {
                             width,
                             height,
-                            seconds: duration * (index as f64 + 0.5) / count as f64,
+                            seconds: start
+                                + (end - start).max(1e-6) * (index as f64 + 0.5) / count as f64,
                             rgba,
                         },
                     );
@@ -378,12 +459,44 @@ pub fn decode_filmstrip<F>(
     clip_height: u32,
     fps: u32,
     cancel: &AtomicBool,
+    on_frame: F,
+) -> Result<()>
+where
+    F: FnMut(usize, Picture),
+{
+    decode_filmstrip_range(
+        path,
+        0.0,
+        duration,
+        count,
+        clip_width,
+        clip_height,
+        fps,
+        cancel,
+        on_frame,
+    )
+}
+
+/// Decodes a filmstrip covering the source range `start..end`. Editors use this so a clip
+/// trimmed to a few seconds of a long recording still shows frames from that kept range
+/// instead of repeating the first full-recording sample.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_filmstrip_range<F>(
+    path: &std::path::Path,
+    start: f64,
+    end: f64,
+    count: usize,
+    clip_width: u32,
+    clip_height: u32,
+    fps: u32,
+    cancel: &AtomicBool,
     mut on_frame: F,
 ) -> Result<()>
 where
     F: FnMut(usize, Picture),
 {
-    if count == 0 || !duration.is_finite() || duration <= 0.0 {
+    let duration = end - start;
+    if count == 0 || !start.is_finite() || !end.is_finite() || duration <= 0.0 {
         anyhow::bail!("Timeline frames unavailable");
     }
     let (width, height) = filmstrip_target_size(clip_width, clip_height);
@@ -394,7 +507,8 @@ where
     if pixel_frames > KEYFRAME_FILMSTRIP_THRESHOLD {
         return decode_filmstrip_keyframes(
             path,
-            duration,
+            start,
+            end,
             count,
             width,
             height,
@@ -409,10 +523,13 @@ where
          setsar=1,format=rgba"
     );
     let mut command = std::process::Command::new(crate::tools::ffmpeg());
+    command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if start > 0.0 {
+        command.args(["-ss", &format!("{start:.6}")]);
+    }
+    command.arg("-i").arg(path).args(["-t", &format!("{duration:.6}"), "-vf", &filter]);
     command
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
-        .arg(path)
-        .args(["-vf", &filter, "-frames:v"])
+        .args(["-frames:v"])
         .arg(count.to_string())
         .args(["-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -461,7 +578,7 @@ where
             Picture {
                 width,
                 height,
-                seconds: duration * (index as f64 + 0.5) / count as f64,
+                seconds: start + duration * (index as f64 + 0.5) / count as f64,
                 rgba,
             },
         );
@@ -475,4 +592,39 @@ where
         String::from_utf8_lossy(&stderr).trim()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn decode_still_reads_a_png_as_rgba() -> Result<()> {
+        let path = std::env::temp_dir()
+            .join(format!("laqtah-still-{}.png", laqtah_storage::storage::new_clip_id()));
+        let result: Result<()> = (|| {
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=red:s=240x120",
+                    "-frames:v",
+                    "1",
+                ])
+                .arg(&path)
+                .status()?;
+            anyhow::ensure!(status.success(), "fixture ffmpeg failed");
+            let picture = decode_still("ffmpeg", &path)?;
+            assert_eq!((picture.width, picture.height), (240, 120));
+            assert_eq!(picture.rgba.len(), 240 * 120 * 4);
+            assert!(picture.rgba[0] > 180, "red channel stays red");
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&path);
+        result
+    }
 }

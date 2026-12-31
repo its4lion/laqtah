@@ -201,15 +201,14 @@ fn verify_capture_layout(distinct: &[AudioSource], mixed: bool) {
     let summary = clips.iter().find(|c| c.clip_id == result.clip_id).expect("saved clip listed");
     assert_eq!(summary.audio_labels, labels, "{summary:?}");
 
-    // The editor prepares a track per stream, each with waveform peaks.
+    // The editor and viewer share the prepared independent playback tracks.
     let prepared =
         match send(&laqtah_contract::Command::OpenClip { clip_id: result.clip_id.clone() }) {
             Reply::ClipPrepared { clip } => clip,
             other => panic!("{other:?}"),
         };
     assert_eq!(prepared.tracks.len(), count, "{prepared:?}");
-    assert!(prepared.tracks.iter().all(|t| !t.peaks.is_empty()), "every track has waveform peaks");
-    for ((track, stream), source) in prepared.tracks.iter().zip(audio).zip(distinct) {
+    for (track, stream) in prepared.tracks.iter().zip(audio) {
         assert_eq!(track.stream_index, stream.index);
         assert_eq!(
             track.label.as_str(),
@@ -217,12 +216,9 @@ fn verify_capture_layout(distinct: &[AudioSource], mixed: bool) {
                 stream.title.as_deref().expect("labelled stream")
             )
         );
-        assert_eq!(track.source_kind, Some(source.kind));
         assert!(std::path::Path::new(&track.audio_path).is_file());
     }
 
-    // The viewer prepares the same independent tracks without waveform peaks, reusing the
-    // cached WAV files for per-track playback.
     let playback = match send(&laqtah_contract::Command::PrepareClipPlayback {
         clip_id: result.clip_id.clone(),
     }) {
@@ -230,7 +226,6 @@ fn verify_capture_layout(distinct: &[AudioSource], mixed: bool) {
         other => panic!("{other:?}"),
     };
     assert_eq!(playback.tracks.len(), count, "{playback:?}");
-    assert!(playback.tracks.iter().all(|t| t.peaks.is_empty()), "{playback:?}");
     for (viewer, editor) in playback.tracks.iter().zip(&prepared.tracks) {
         assert_eq!(viewer.stream_index, editor.stream_index);
         assert_eq!(viewer.audio_path, editor.audio_path);
@@ -242,14 +237,17 @@ fn verify_capture_layout(distinct: &[AudioSource], mixed: bool) {
         clip_id: result.clip_id.clone(),
         trim_start: 0.5,
         trim_end: prepared.duration_seconds.min(2.5),
-        tracks: prepared
-            .tracks
-            .iter()
-            .map(|t| TrackEdit { stream_index: t.stream_index, gain_db: 0.0, muted: false })
-            .collect(),
-        duck_under_mic: false,
-        duck_stream_index: prepared.tracks[0].stream_index,
+        tracks: prepared.tracks.iter().map(|t| TrackEdit::neutral(t.stream_index)).collect(),
         version: 1,
+        segments: Vec::new(),
+        sources: Vec::new(),
+        settings: Default::default(),
+        texts: Vec::new(),
+        graphics: Vec::new(),
+        captions: Vec::new(),
+        markers: Vec::new(),
+        audio_detached: false,
+        audio_clips: Vec::new(),
     };
     assert!(edits.duration() > 1.0, "the trim stays inside the clip");
     let expected_duration = edits.duration();

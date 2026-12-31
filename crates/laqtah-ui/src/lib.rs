@@ -7,6 +7,8 @@
 
 mod audio_design;
 pub mod bridge;
+pub mod editor;
+mod editor_view;
 pub mod filmstrip;
 pub mod preview;
 pub mod state;
@@ -18,7 +20,7 @@ mod viewer_timeline;
 use anyhow::{Context, Result};
 use bridge::Bridge;
 use laqtah_contract::{
-    AudioSourceKind, CaptureSettings, CaptureState, CaptureStatus, ClipSummary, PreparedClip,
+    CaptureSettings, CaptureState, CaptureStatus, ClipSummary, EditorDraft, PreparedClip,
     PreparedTrack,
 };
 use laqtah_ipc::ui_instance::{Instance, Request, Target};
@@ -88,9 +90,87 @@ pub fn run(startup: Startup, argv: Vec<String>) -> Result<()> {
                 state.back_to_library(tx);
                 return true;
             }
-            if state.preview.is_none()
-                || !matches!(state.view, state::View::Viewer | state::View::Editor)
-            {
+            if state.view == state::View::Editor {
+                if state.editor.export_open {
+                    if event.key == rune::Key::Escape && !state.exporting {
+                        state.editor_close_export();
+                        return true;
+                    }
+                    return false;
+                }
+                if state.editor.context_menu.is_some() {
+                    if event.key == rune::Key::Escape {
+                        state.editor_close_context_menu();
+                        return true;
+                    }
+                    state.editor_close_context_menu();
+                }
+                if state.editor_text_focused() {
+                    return false;
+                }
+                if event.is_command('z') {
+                    if event.mods.shift {
+                        state.redo();
+                    } else {
+                        state.undo();
+                    }
+                    return true;
+                }
+                if event.is_command('y') {
+                    state.redo();
+                    return true;
+                }
+                if event.is_command('=') || event.is_command('+') {
+                    state.editor_timeline_zoom_by(tx, 1.25);
+                    return true;
+                }
+                if event.is_command('-') {
+                    state.editor_timeline_zoom_by(tx, 0.8);
+                    return true;
+                }
+                if event.is_command('0') {
+                    state.editor_timeline_fit(tx);
+                    return true;
+                }
+                let nudge_step = if event.mods.shift { 0.002 } else { 0.01 };
+                let nudge = match &event.key {
+                    rune::Key::Left => Some((-nudge_step, 0.0)),
+                    rune::Key::Right => Some((nudge_step, 0.0)),
+                    rune::Key::Up => Some((0.0, -nudge_step)),
+                    rune::Key::Down => Some((0.0, nudge_step)),
+                    _ => None,
+                };
+                if let Some((dx, dy)) = nudge
+                    && state.editor_nudge_selection(dx, dy)
+                {
+                    return true;
+                }
+                if matches!(&event.key, rune::Key::Text(key) if key == "0")
+                    && state.editor_reset_selected_transform()
+                {
+                    return true;
+                }
+                match &event.key {
+                    rune::Key::Text(key) if key == " " => state.toggle_play(),
+                    rune::Key::Text(key) if key.eq_ignore_ascii_case("s") => state.editor_split(),
+                    rune::Key::Text(key) if key.eq_ignore_ascii_case("t") => {
+                        state.editor_add_text_default()
+                    }
+                    rune::Key::Left => state.editor_seek(state.playhead() - 1.0),
+                    rune::Key::Right => state.editor_seek(state.playhead() + 1.0),
+                    rune::Key::Delete | rune::Key::Backspace => state.editor_delete_selection(),
+                    rune::Key::Escape => {
+                        if state.editor.selection != crate::editor::EditorSelection::None {
+                            state.editor_clear_selection();
+                        } else {
+                            state.back_to_library(tx);
+                        }
+                    }
+                    _ => return false,
+                }
+                return true;
+            }
+            if state.view != state::View::Viewer || state.viewer_media.is_none() {
                 return false;
             }
             match &event.key {
@@ -125,6 +205,7 @@ pub fn run(startup: Startup, argv: Vec<String>) -> Result<()> {
         state.persist_edits = !headless;
         if !headless {
             state.load_appearance();
+            state.load_editor_layout();
             if show_onboarding {
                 state.begin_onboarding();
             }
@@ -219,6 +300,10 @@ type Scene = (&'static str, fn(&mut State));
 
 const SCENES: &[Scene] = &[
     ("library", |s| *s = sample_library()),
+    ("library-drafts", |s| {
+        *s = sample_library();
+        s.drafts = sample_drafts(&s.clips);
+    }),
     ("library-filtered", |s| {
         *s = sample_library();
         s.library_sort = state::LibrarySort::Oldest;
@@ -245,6 +330,93 @@ const SCENES: &[Scene] = &[
             .collect();
     }),
     ("editor", |s| *s = sample_editor()),
+    ("editor-text", |s| {
+        *s = sample_editor();
+        s.editor.tab = editor::EditorTab::Text;
+    }),
+    ("editor-graphics", |s| {
+        *s = sample_editor();
+        s.editor.tab = editor::EditorTab::Graphics;
+    }),
+    ("editor-captions", |s| {
+        *s = sample_editor();
+        s.editor.tab = editor::EditorTab::Captions;
+    }),
+    ("editor-audio", |s| {
+        *s = sample_editor();
+        if let Some(edits) = &mut s.edits
+            && let Some(track) = edits.tracks.first_mut()
+        {
+            track.muted = true;
+        }
+        s.editor.selection = editor::EditorSelection::Segment(0);
+        s.editor.inspector_tab = editor::InspectorTab::Audio;
+    }),
+    ("editor-audio-detached", |s| {
+        *s = sample_editor();
+        let streams: Vec<u32> = s
+            .prepared
+            .as_ref()
+            .map(|clip| clip.tracks.iter().map(|track| track.stream_index).collect())
+            .unwrap_or_default();
+        if let Some(edits) = &mut s.edits {
+            let mut cursor = 0.0;
+            let mut clips = Vec::new();
+            for (span_index, span) in edits.spans().iter().enumerate() {
+                cursor += span.gap_before.max(0.0);
+                let start = cursor;
+                cursor += span.length();
+                if span.is_freeze() {
+                    continue;
+                }
+                for &stream_index in &streams {
+                    clips.push(laqtah_contract::AudioClip::new(
+                        format!("audio-sample-{span_index}-{stream_index}"),
+                        span.source,
+                        stream_index,
+                        start,
+                        span.start,
+                        span.end,
+                        span.speed,
+                        span.reverse,
+                    ));
+                }
+            }
+            edits.audio_detached = true;
+            edits.audio_clips = clips;
+            if let Some(track) = edits.tracks.iter_mut().find(|track| track.stream_index == 2) {
+                track.muted = true;
+            }
+            if let Some(clip) =
+                edits.audio_clips.iter_mut().find(|clip| clip.stream_index == 2 && clip.start > 1.0)
+            {
+                clip.start += 1.2;
+                clip.end += 1.2;
+            }
+        }
+        let selected = s
+            .edits
+            .as_ref()
+            .and_then(|edits| edits.audio_clips.iter().find(|clip| clip.stream_index == 2))
+            .map(|clip| clip.id.clone());
+        if let Some(id) = selected {
+            s.editor.selection = editor::EditorSelection::AudioClip(id);
+            s.editor.inspector_tab = editor::InspectorTab::Audio;
+        }
+    }),
+    ("editor-gap", |s| {
+        *s = sample_editor();
+        if let Some(edits) = &mut s.edits {
+            if edits.segments.len() > 1 {
+                edits.segments[1].gap_before = 6.0;
+            }
+            edits.sync_trim_bounds();
+            s.editor.timeline_view = edits.duration().max(0.1);
+            s.editor.playhead_fallback = (edits.segments[0].length() + 2.0).min(edits.duration());
+        }
+        s.editor.selection = crate::editor::EditorSelection::Gap(1);
+        s.editor.text_edit = rune::TextEdit::new("");
+    }),
     ("viewer", |s| *s = sample_viewer()),
     ("viewer-audio-menu", |s| {
         *s = sample_viewer();
@@ -463,6 +635,31 @@ fn sample_library() -> State {
     state
 }
 
+fn sample_drafts(clips: &[ClipSummary]) -> Vec<EditorDraft> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    clips
+        .iter()
+        .take(2)
+        .enumerate()
+        .map(|(index, clip)| {
+            let prepared = sample_prepared(clip);
+            let mut edits = laqtah_media::edits::initial(&prepared);
+            edits.trim_end = (clip.duration_seconds * 0.72).max(0.1);
+            edits.version = 2;
+            EditorDraft {
+                draft_id: format!("sample-draft-{index}"),
+                clip_id: clip.clip_id.clone(),
+                created_at_unix: now.saturating_sub(2_400 + index as u64 * 1_200),
+                updated_at_unix: now.saturating_sub(600 + index as u64 * 600),
+                edits,
+            }
+        })
+        .collect()
+}
+
 fn sample_onboarding(step: OnboardingStep) -> State {
     let mut state = sample_empty_library();
     let sample = sample_settings();
@@ -481,33 +678,78 @@ fn sample_editor() -> State {
     state.view = state::View::Editor;
     if let Some(clip) = state.clips.first() {
         let prepared = sample_prepared(clip);
+        let duration = prepared.duration_seconds;
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        edits.segments = vec![
+            laqtah_contract::EditSegment::new(0.0, (duration * 0.55).min(duration)),
+            laqtah_contract::EditSegment::new((duration * 0.60).min(duration), duration),
+        ];
+        edits.sync_trim_bounds();
+        let total = edits.duration();
+        edits.texts = vec![laqtah_contract::TextOverlay {
+            id: "sample-text".into(),
+            text: "GG WP".into(),
+            start: (total * 0.12).min(total * 0.4),
+            end: (total * 0.12 + 3.0).min(total),
+            layer: 0,
+            x: 0.5,
+            y: 0.72,
+            size: 0.09,
+            color: "#ff7a45".into(),
+            font: laqtah_contract::TextFont::Sans,
+            weight: 700,
+            outline: true,
+            opacity: 1.0,
+            keyframes: Vec::new(),
+        }];
         state.selected_clip = Some(clip.clip_id.clone());
-        state.edits = Some(laqtah_media::edits::initial(&prepared));
+        state.editor.selection = crate::editor::EditorSelection::Text("sample-text".into());
+        state.editor.text_edit = rune::TextEdit::new("GG WP");
+        state.editor.playhead_fallback = 6.0;
+        state.edits = Some(edits);
         state.prepared = Some(prepared);
     }
     state
 }
 
 fn sample_prepared(clip: &ClipSummary) -> PreparedClip {
-    let tracks =
-        [(1, "Game", AudioSourceKind::Application), (2, "Microphone", AudioSourceKind::Input)]
-            .into_iter()
-            .map(|(stream_index, label, kind)| PreparedTrack {
+    let tracks = [(1, "Game"), (2, "Microphone")]
+        .into_iter()
+        .map(|(stream_index, label)| {
+            let count = 640;
+            let mut mins = Vec::with_capacity(count);
+            let mut maxs = Vec::with_capacity(count);
+            let mut rms = Vec::with_capacity(count);
+            for index in 0..count {
+                let position = index as f32;
+                let carrier = (position * 0.31 + stream_index as f32 * 0.7).sin().abs();
+                let phrase =
+                    0.35 + 0.65 * (position * 0.085 + stream_index as f32 * 0.4).sin().abs();
+                let ceiling = if stream_index == 1 { 0.58 } else { 0.36 };
+                let peak = (0.008 + ceiling * carrier.powf(1.5) * phrase).clamp(0.0, 0.95);
+                let upper = (peak
+                    * (0.78 + 0.22 * (position * 0.23 + stream_index as f32 * 0.6).sin().abs()))
+                .min(0.98);
+                let lower = (peak
+                    * (0.78
+                        + 0.22 * (position * 0.17 + 1.4 + stream_index as f32 * 0.4).sin().abs()))
+                .min(0.98);
+                maxs.push(upper);
+                mins.push(-lower);
+                let inner = 0.42 + 0.35 * (position * 0.53 + stream_index as f32 * 0.9).sin().abs();
+                rms.push((peak * inner).min(upper.max(lower)));
+            }
+            PreparedTrack {
                 stream_index,
                 label: label.into(),
                 audio_path: String::new(),
-                peaks: (0..120)
-                    .map(|i| {
-                        let x = i as f32 * stream_index as f32;
-                        let peak = (x * 0.47).sin().abs() * (x * 0.117).sin().abs();
-                        [-peak, peak]
-                    })
-                    .collect(),
-                peaks_per_second: 120.0 / clip.duration_seconds as f32,
                 duration_seconds: clip.duration_seconds,
-                source_kind: Some(kind),
-            })
-            .collect();
+                min: mins,
+                max: maxs,
+                rms,
+            }
+        })
+        .collect();
     PreparedClip {
         clip_id: clip.clip_id.clone(),
         path: clip.path.clone(),
@@ -780,6 +1022,11 @@ fn capabilities() -> laqtah_contract::Capabilities {
                 id: "default-input".into(),
                 label: "Microphone".into(),
                 kind: laqtah_contract::AudioSourceKind::DefaultInput,
+            },
+            laqtah_contract::AudioSource {
+                id: "speakers".into(),
+                label: "Speakers".into(),
+                kind: laqtah_contract::AudioSourceKind::OutputMonitor,
             },
             laqtah_contract::AudioSource {
                 id: "game-bus".into(),
@@ -1088,7 +1335,8 @@ mod tests {
         rt.invalidate();
         rt.frame(1.0 / 60.0);
         assert!(rt.find("nav-editor").is_none());
-        assert!(rt.find("nav-library").is_some());
+        assert!(rt.find("nav-library").is_none(), "the editor is a focused full-window page");
+        assert!(rt.find("editor-header").is_some());
         rt.state.view = state::View::Library;
     }
 
@@ -2367,10 +2615,11 @@ mod tests {
         click(&mut rt, "settings-audio-nav");
         assert_eq!(actions.try_recv(), Ok(Action::RefreshCapabilities));
 
-        // All PC audio has no per-source list; it records the default output.
+        // All PC audio lists every playback output, not only the default.
         assert!(rt.find("settings-audio-all-summary").is_some());
-        assert!(rt.find("settings-audio-use-default-output").is_some());
-        assert!(rt.find("settings-audio-game-bus").is_none());
+        assert!(rt.find("settings-audio-all-speakers").is_some());
+        assert!(rt.find("settings-audio-all-game-bus").is_some());
+        assert!(rt.find("settings-audio-all-default-output").is_none());
         assert!(rt.find("settings-audio-firefox").is_none());
 
         // Separate sources shows the unified device + application list.
@@ -2408,7 +2657,9 @@ mod tests {
         state.audio_mode = state::AudioMode::Separate;
         state.audio_sources_expanded = true;
         let mut capabilities = state.capabilities.take().unwrap();
-        capabilities.audio_sources.retain(|source| source.kind != AudioSourceKind::Application);
+        capabilities
+            .audio_sources
+            .retain(|source| source.kind != laqtah_contract::AudioSourceKind::Application);
         state.capabilities = Some(capabilities);
         let mut rt = Runtime::new(state, view::view, (1180.0, 1600.0), Env::new(true, 1.0));
         rt.frame(0.0);
@@ -2609,7 +2860,7 @@ mod tests {
         capabilities.audio_sources.push(laqtah_contract::AudioSource {
             id: "steam".into(),
             label: "Steam".into(),
-            kind: AudioSourceKind::Application,
+            kind: laqtah_contract::AudioSourceKind::Application,
         });
         state.apply(state::Update::Capabilities(capabilities));
 
@@ -2626,7 +2877,7 @@ mod tests {
     }
 
     #[test]
-    fn all_pc_audio_layout_enables_the_default_output() {
+    fn all_pc_audio_layout_enables_every_playback_output() {
         let (mut state, actions) = connected(CaptureStatus::Stopped);
         let sample = sample_settings();
         let mut defaults = sample.defaults.unwrap();
@@ -2640,7 +2891,14 @@ mod tests {
         assert_eq!(
             actions.try_recv(),
             Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::AudioSource {
-                id: "default-output".into(),
+                id: "speakers".into(),
+                enabled: true,
+            }))
+        );
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::AudioSource {
+                id: "game-bus".into(),
                 enabled: true,
             }))
         );
@@ -2655,16 +2913,79 @@ mod tests {
     }
 
     #[test]
-    fn switching_to_all_pc_audio_disables_extra_sources_and_keeps_microphones() {
+    fn all_pc_audio_migrates_legacy_default_output_to_all_outputs() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        let sample = sample_settings();
+        let mut defaults = sample.defaults.unwrap();
+        defaults.capture.audio_source_ids = vec!["default-output".into(), "default-input".into()];
+        state.defaults = Some(defaults);
+        state.apply(state::Update::Capabilities(sample.capabilities.unwrap()));
+        assert_eq!(state.audio_mode, state::AudioMode::AllPcAudio);
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::AudioSource {
+                id: "default-output".into(),
+                enabled: false,
+            }))
+        );
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::AudioSource {
+                id: "speakers".into(),
+                enabled: true,
+            }))
+        );
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::AudioSource {
+                id: "game-bus".into(),
+                enabled: true,
+            }))
+        );
+        assert!(actions.try_recv().is_err());
+    }
+
+    #[test]
+    fn all_pc_audio_falls_back_to_the_default_output_without_explicit_outputs() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        let sample = sample_settings();
+        let mut defaults = sample.defaults.unwrap();
+        defaults.capture.audio_source_ids.clear();
+        state.defaults = Some(defaults);
+        let mut capabilities = sample.capabilities.unwrap();
+        capabilities.audio_sources.retain(|source| {
+            !matches!(
+                source.kind,
+                laqtah_contract::AudioSourceKind::Output
+                    | laqtah_contract::AudioSourceKind::OutputMonitor
+            )
+        });
+        state.capabilities = Some(capabilities);
+        state.audio_mode = state::AudioMode::Separate;
+        state.set_audio_mode(state::AudioMode::AllPcAudio);
+        assert_eq!(state.audio_mode, state::AudioMode::AllPcAudio);
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::AudioSource {
+                id: "default-output".into(),
+                enabled: true,
+            }))
+        );
+        assert!(actions.try_recv().is_err());
+    }
+
+    #[test]
+    fn switching_to_all_pc_audio_includes_playback_devices_and_keeps_microphones() {
         let cases = [
             (
                 vec!["default-output", "game-bus", "firefox", "default-input"],
-                vec![("game-bus", false), ("firefox", false)],
+                vec![("default-output", false), ("firefox", false), ("speakers", true)],
             ),
             (
                 vec!["game-bus", "firefox", "default-input"],
-                vec![("game-bus", false), ("firefox", false), ("default-output", true)],
+                vec![("firefox", false), ("speakers", true)],
             ),
+            (vec!["speakers", "game-bus", "firefox", "default-input"], vec![("firefox", false)]),
         ];
         for (selected, expected) in cases {
             let (mut state, actions) = connected(CaptureStatus::Stopped);
@@ -2697,6 +3018,12 @@ mod tests {
                 }),
                 "a layout switch must never disable a microphone"
             );
+            assert!(
+                changes
+                    .iter()
+                    .all(|(id, enabled)| { !(*id == "game-bus" || *id == "speakers") || *enabled }),
+                "a layout switch must keep playback devices selected"
+            );
         }
     }
 
@@ -2705,9 +3032,12 @@ mod tests {
         for (selected, expected) in [
             (vec!["default-output", "default-input"], state::AudioMode::AllPcAudio),
             (vec!["default-input"], state::AudioMode::AllPcAudio),
+            (vec!["speakers", "game-bus", "default-input"], state::AudioMode::AllPcAudio),
+            (vec!["speakers", "default-input"], state::AudioMode::Separate),
+            (vec!["default-output", "game-bus", "default-input"], state::AudioMode::Separate),
             (vec!["game-bus", "default-input"], state::AudioMode::Separate),
             (vec!["firefox", "default-input"], state::AudioMode::Separate),
-            (vec!["default-output", "game-bus", "default-input"], state::AudioMode::Separate),
+            (vec!["speakers", "game-bus", "firefox", "default-input"], state::AudioMode::Separate),
         ] {
             let (mut state, _actions) = connected(CaptureStatus::Stopped);
             let sample = sample_settings();
@@ -2746,8 +3076,29 @@ mod tests {
         assert_eq!(
             actions.try_recv(),
             Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::AudioSource {
+                id: "default-output".into(),
+                enabled: false,
+            }))
+        );
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::AudioSource {
                 id: "firefox".into(),
                 enabled: false,
+            }))
+        );
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::AudioSource {
+                id: "speakers".into(),
+                enabled: true,
+            }))
+        );
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::AudioSource {
+                id: "game-bus".into(),
+                enabled: true,
             }))
         );
         state.apply(state::Update::Capabilities(capabilities));
@@ -2756,6 +3107,35 @@ mod tests {
             state::AudioMode::AllPcAudio,
             "the refresh must not reset the chosen layout"
         );
+    }
+
+    #[test]
+    fn all_pc_audio_adds_a_newly_connected_playback_device_on_refresh() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        let sample = sample_settings();
+        let mut defaults = sample.defaults.unwrap();
+        defaults.capture.audio_source_ids =
+            vec!["speakers".into(), "game-bus".into(), "default-input".into()];
+        state.defaults = Some(defaults);
+        let mut capabilities = sample.capabilities.unwrap();
+        state.apply(state::Update::Capabilities(capabilities.clone()));
+        assert_eq!(state.audio_mode, state::AudioMode::AllPcAudio);
+        assert!(actions.try_recv().is_err());
+        capabilities.audio_sources.push(laqtah_contract::AudioSource {
+            id: "wasapi:output:headset".into(),
+            label: "Headset".into(),
+            kind: laqtah_contract::AudioSourceKind::Output,
+        });
+        state.apply(state::Update::Capabilities(capabilities));
+        assert_eq!(state.audio_mode, state::AudioMode::AllPcAudio);
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::AudioSource {
+                id: "wasapi:output:headset".into(),
+                enabled: true,
+            }))
+        );
+        assert!(actions.try_recv().is_err());
     }
 
     #[test]
@@ -2891,6 +3271,31 @@ mod tests {
     }
 
     #[test]
+    fn standalone_drafts_render_as_library_cards_and_open_in_the_editor() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Library;
+        state.clips = sample_clips();
+        state.clips_loaded = true;
+        state.drafts = sample_drafts(&state.clips);
+        let mut rt = Runtime::new(state, view::view, (1180.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("clip-card-sample-0").is_some(), "source clips stay in the grid");
+        assert!(rt.find("draft-card-sample-draft-0").is_some());
+        assert!(rt.find("draft-picture-sample-draft-0").is_some());
+        assert!(rt.find("draft-open-editor-sample-draft-0").is_some());
+
+        click(&mut rt, "draft-delete-sample-draft-1");
+        click(&mut rt, "draft-delete-confirm-sample-draft-1");
+        assert!(rt.find("draft-card-sample-draft-1").is_none());
+        assert_eq!(rt.state.drafts.len(), 1);
+
+        click(&mut rt, "draft-open-editor-sample-draft-0");
+        assert_eq!(rt.state.view, state::View::Editor);
+        assert_eq!(rt.state.active_draft_id.as_deref(), Some("sample-draft-0"));
+        assert_eq!(actions.try_recv(), Ok(Action::OpenClip("sample-0".into())));
+    }
+
+    #[test]
     fn starting_viewer_playback_prepares_track_audio_once() {
         let (mut state, actions) = connected(CaptureStatus::Stopped);
         state.clips = sample_clips();
@@ -2942,8 +3347,13 @@ mod tests {
         click(&mut rt, "viewer-audio-trigger");
         assert!(rt.state.viewer_audio_menu);
         assert!(rt.find("viewer-audio-menu").is_some());
+        assert!(rt.find("viewer-waveform-toggle").is_none());
         assert!(rt.find("viewer-track-mute-1").is_some());
         assert!(rt.find("viewer-track-mute-2").is_some());
+        assert!(rt.find("viewer-waveform-track-1").is_some());
+        assert!(rt.find("viewer-waveform-track-2").is_some());
+        assert!(rt.find("viewer-track-volume-1").is_some());
+        assert!(rt.find("viewer-track-volume-2").is_some());
         assert!(rt.find("viewer-audio-hint").is_none());
         assert!(rt.find("viewer-audio-error").is_none());
 
@@ -3513,10 +3923,10 @@ mod tests {
                 stream_index: 1,
                 label: "Microphone".into(),
                 audio_path: "/nonexistent/clip.wav".into(),
-                peaks: vec![[-0.5, 0.5], [-0.2, 0.4]],
-                peaks_per_second: 50.0,
                 duration_seconds: 12.0,
-                source_kind: None,
+                min: Vec::new(),
+                max: Vec::new(),
+                rms: Vec::new(),
             }],
         };
         state.selected_clip = Some(prepared.clip_id.clone());
@@ -3686,44 +4096,1231 @@ mod tests {
     }
 
     #[test]
-    fn editor_export_uses_the_trimmed_mix_and_can_retry_after_failure() {
+    fn editor_edit_undo_and_export_uses_the_options_dialog() {
         let (mut state, actions) = connected(CaptureStatus::Stopped);
         state.view = state::View::Editor;
         state.clips = sample_clips();
         let prepared = sample_prepared(&state.clips[0]);
         state.selected_clip = Some(prepared.clip_id.clone());
-        state.edits = Some(laqtah_media::edits::initial(&prepared));
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        state.edits = Some(edits);
         state.prepared = Some(prepared);
+        state.editor_seek(20.0);
 
         let mut rt = Runtime::new(state, view::view, (1180.0, 900.0), Env::new(true, 2.0));
         rt.frame(0.0);
-        // The trim handles are dragged in the real window; the test moves the same edit values
-        // the slider's on_change writes.
-        let duration = rt.state.prepared.as_ref().unwrap().duration_seconds;
-        rt.state.set_trim(0.1, duration - 0.1);
-        click(&mut rt, "track-mute-1");
-        click(&mut rt, "track-solo-1");
-        click(&mut rt, "track-gain-up-2");
+        assert!(rt.find("editor-timeline-panel").is_some());
+        click(&mut rt, "editor-tab-captions");
+        assert!(rt.find("editor-captions-tab").is_some());
+        assert!(rt.find("editor-audio-tab").is_none());
+        assert!(rt.find("editor-audio-lane-1").is_none());
+        assert!(rt.find("editor-audio-lane-2").is_none());
+        rt.invalidate();
+        rt.frame(0.0);
+        click(&mut rt, "editor-split");
+        assert_eq!(rt.state.edits.as_ref().unwrap().spans().len(), 2);
         click(&mut rt, "editor-undo");
-        assert_eq!(rt.state.edits.as_ref().unwrap().tracks[1].gain_db, 0.0);
+        assert_eq!(rt.state.edits.as_ref().unwrap().spans().len(), 1);
         click(&mut rt, "editor-redo");
+        assert_eq!(rt.state.edits.as_ref().unwrap().spans().len(), 2);
+
         click(&mut rt, "editor-export");
+        assert!(rt.state.editor.export_open);
+        assert!(rt.find("editor-export-preset").is_some());
+        // Keep the dialog form deterministic while the header button sits behind the modal.
+        rt.state.editor.export_preset = laqtah_contract::ExportPreset::Discord;
+        rt.state.editor.export_resolution = laqtah_contract::ExportResolution::P1080;
+        rt.state.editor.export_max_mb = 50;
+        rt.invalidate();
+        rt.frame(0.0);
+        click(&mut rt, "editor-export-confirm");
         assert!(rt.state.exporting);
-        let edits = actions
+        let (edits, options) = actions
             .try_iter()
             .find_map(|action| match action {
-                Action::Export(edits) => Some(edits),
+                Action::ExportProject { edits, options } => Some((edits, options)),
                 _ => None,
             })
-            .unwrap();
-        assert_eq!((edits.trim_start, edits.trim_end), (0.1, 47.9));
-        assert!(edits.tracks[0].muted);
-        assert!(!edits.tracks[1].muted);
-        assert_eq!(edits.tracks[1].gain_db, 1.0);
-
-        rt.state.apply(state::Update::ExportFinished(Err("Encoder failed".into())));
-        assert!(rt.state.can_export());
+            .expect("export project request");
+        assert_eq!(edits.spans().len(), 2);
+        assert_eq!(options.preset, laqtah_contract::ExportPreset::Discord);
+        assert_eq!(options.resolution, laqtah_contract::ExportResolution::P1080);
+        assert_eq!(options.destination, laqtah_contract::ExportDestination::Library);
+        assert_eq!(options.max_size_mb, 50);
+        assert!(rt.state.apply(state::Update::ExportProgress(0.4)));
+        assert_eq!(rt.state.export_progress, Some(0.4));
+        assert!(rt.state.apply(state::Update::ExportProjectFinished(Err("Encoder failed".into()))));
+        assert!(!rt.state.exporting);
         assert!(rt.state.notice.as_ref().unwrap().error);
+        assert!(rt.state.editor.export_open);
+    }
+
+    #[test]
+    fn editor_timeline_split_duplicate_delete_text_and_undo_work_through_the_view() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Editor;
+        state.clips = sample_clips();
+        let prepared = sample_prepared(&state.clips[0]);
+        state.selected_clip = Some(prepared.clip_id.clone());
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        state.edits = Some(edits);
+        state.prepared = Some(prepared);
+        state.editor_seek(5.0);
+        let mut rt = Runtime::new(state, view::view, (1280.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert_eq!(rt.state.playhead(), 5.0);
+        click(&mut rt, "editor-split");
+        let spans = rt.state.edits.as_ref().unwrap().spans();
+        assert_eq!(spans.len(), 2, "split at the playhead makes two kept spans");
+        assert_eq!((spans[0].start, spans[0].end), (0.0, 5.0));
+        assert_eq!((spans[1].start, spans[1].end), (5.0, 48.0));
+        assert_eq!(rt.state.editor.selection, editor::EditorSelection::Segment(1));
+
+        click(&mut rt, "editor-duplicate");
+        assert_eq!(rt.state.edits.as_ref().unwrap().spans().len(), 3);
+        assert_eq!(rt.state.editor.selection, editor::EditorSelection::Segment(2));
+        click(&mut rt, "editor-undo");
+        assert_eq!(rt.state.edits.as_ref().unwrap().spans().len(), 2);
+        assert_eq!(rt.state.editor.selection, editor::EditorSelection::None);
+        click(&mut rt, "editor-redo");
+        assert_eq!(rt.state.edits.as_ref().unwrap().spans().len(), 3);
+
+        click(&mut rt, "editor-segment-0-block");
+        assert_eq!(rt.state.editor.selection, editor::EditorSelection::Segment(0));
+        assert!(rt.find("editor-inspector").is_some());
+        click(&mut rt, "editor-delete");
+        let spans = rt.state.edits.as_ref().unwrap().spans();
+        assert_eq!(spans.len(), 2);
+        assert_eq!((spans[0].start, spans[0].end), (5.0, 48.0));
+        assert!((spans[0].gap_before - 5.0).abs() < 1e-6, "deleting leaves empty space");
+        // Deleting the empty space closes it and pulls the remaining clip back to 0:00.
+        click(&mut rt, "editor-segment-0-block");
+        let gap_id = rt.state.editor.selection.clone();
+        assert!(matches!(gap_id, editor::EditorSelection::Segment(0)));
+        rt.state.editor_select(editor::EditorSelection::Gap(0));
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "editor-delete");
+        assert!(rt.state.edits.as_ref().unwrap().spans()[0].gap_before.abs() < 1e-6);
+
+        click(&mut rt, "editor-toolbar-add-text");
+        assert_eq!(rt.state.edits.as_ref().unwrap().texts.len(), 1);
+        let id = rt.state.edits.as_ref().unwrap().texts[0].id.clone();
+        assert_eq!(rt.state.editor.selection, editor::EditorSelection::Text(id.clone()));
+        assert!(rt.find("editor-inspector-tabs").is_some());
+        click(&mut rt, "editor-inspector-tab-content");
+        assert!(rt.find("editor-text-content").is_some());
+        click(&mut rt, "editor-inspector-tab-general");
+        assert!(rt.find("editor-text-delete").is_some());
+        click(&mut rt, "editor-text-delete");
+        assert!(rt.state.edits.as_ref().unwrap().texts.is_empty());
+        click(&mut rt, "editor-undo");
+        assert_eq!(rt.state.edits.as_ref().unwrap().texts.len(), 1);
+        click(&mut rt, &format!("editor-text-clip-{id}"));
+        assert_eq!(rt.state.editor.selection, editor::EditorSelection::Text(id));
+    }
+
+    #[test]
+    fn editor_adds_a_library_clip_sets_frame_and_transition() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Editor;
+        state.clips = sample_clips();
+        let prepared = sample_prepared(&state.clips[0]);
+        state.selected_clip = Some(prepared.clip_id.clone());
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        state.edits = Some(edits);
+        state.prepared = Some(prepared);
+        let mut rt = Runtime::new(state, view::view, (1280.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        // Appending another library clip creates a second source span and asks for its media.
+        click(&mut rt, "editor-add-clip-sample-1");
+        let edits = rt.state.edits.as_ref().unwrap();
+        assert_eq!(edits.sources, vec!["sample-1".to_string()]);
+        assert_eq!(edits.spans().len(), 2);
+        assert_eq!(edits.spans()[1].source, 1);
+        assert!(edits.spans()[1].end > 90.0, "the full clip duration is appended");
+        let actions: Vec<Action> = actions.try_iter().collect();
+        assert!(
+            actions.iter().any(
+                |action| matches!(action, Action::PrepareEditorSource(id) if id == "sample-1")
+            ),
+            "the new source is prepared for preview: {actions:?}"
+        );
+        let extra = sample_prepared(&rt.state.clips[1]);
+        assert!(rt.state.apply(state::Update::EditorSourcePrepared(extra)));
+        assert!(rt.state.editor.extra_sources.contains_key("sample-1"));
+
+        // Frame shape and blurred background live in the editor header.
+        assert!(rt.find("editor-tab-clip").is_none());
+        assert!(rt.find("editor-aspect").is_some());
+        pick_segment(&mut rt, "editor-aspect", 2, 4);
+        assert_eq!(
+            rt.state.edits.as_ref().unwrap().settings.aspect,
+            laqtah_contract::FrameAspect::Portrait
+        );
+        assert!(rt.find("editor-aspect-blur").is_some());
+        click(&mut rt, "editor-aspect-blur");
+        assert!(rt.state.edits.as_ref().unwrap().settings.background_blur);
+
+        // Selecting the first span exposes a transition into the appended clip.
+        rt.invalidate();
+        rt.frame(0.0);
+        click(&mut rt, "editor-segment-0-block");
+        assert_eq!(rt.state.editor.selection, editor::EditorSelection::Segment(0));
+        click(&mut rt, "editor-inspector-tab-playback");
+        assert!(rt.find("editor-segment-transition").is_some());
+        pick_segment(&mut rt, "editor-segment-transition", 1, 3);
+        assert_eq!(
+            rt.state.edits.as_ref().unwrap().spans()[0].transition,
+            laqtah_contract::TransitionKind::Fade
+        );
+        click(&mut rt, "editor-inspector-tab-general");
+        click(&mut rt, "editor-inspector-delete");
+        assert_eq!(rt.state.edits.as_ref().unwrap().spans().len(), 1);
+    }
+
+    #[test]
+    fn editor_text_keyframes_interpolate_and_undo() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Editor;
+        state.clips = sample_clips();
+        let prepared = sample_prepared(&state.clips[0]);
+        state.selected_clip = Some(prepared.clip_id.clone());
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        state.edits = Some(edits);
+        state.prepared = Some(prepared);
+        state.editor_seek(4.0);
+        state.editor_add_text(crate::editor::TextPreset::Title);
+        let id = state.edits.as_ref().unwrap().texts[0].id.clone();
+        state.editor_seek(4.0);
+        state.editor_add_text_keyframe(&id);
+        assert_eq!(state.edits.as_ref().unwrap().texts[0].keyframes.len(), 1);
+        state.editor_seek(6.0);
+        state.editor_begin_text_preview_drag(&id);
+        state.editor_drag_text_position(&id, 0.2, -0.1);
+        state.editor_commit_drag();
+        let text = &state.edits.as_ref().unwrap().texts[0];
+        assert_eq!(text.keyframes.len(), 2, "dragging with keys adds a key at the playhead");
+        assert!((text.keyframes[0].x - 0.5).abs() < 1e-4);
+        assert!((text.keyframes[1].x - 0.7).abs() < 1e-4);
+        assert!((text.keyframes[1].y - 0.62).abs() < 1e-3);
+        let middle = text.pose_at(text.start + 1.0);
+        assert!((middle.x - 0.6).abs() < 1e-3, "keys interpolate: {middle:?}");
+        state.undo();
+        assert_eq!(state.edits.as_ref().unwrap().texts[0].keyframes.len(), 1);
+        state.redo();
+        assert_eq!(state.edits.as_ref().unwrap().texts[0].keyframes.len(), 2);
+        state.editor_clear_text_keyframes(&id);
+        assert!(state.edits.as_ref().unwrap().texts[0].keyframes.is_empty());
+    }
+
+    #[test]
+    fn slider_and_typing_gestures_coalesce_into_one_undo_step() {
+        let mut state = sample_editor();
+        state.editor_select_text("sample-text");
+        state.editor_edit_text_live("sample-text", |text| text.size = 0.12, false);
+        state.editor_edit_text_live("sample-text", |text| text.size = 0.15, false);
+        assert!(!state.history.can_undo(), "an active gesture stays out of undo history");
+        assert_eq!(state.edits.as_ref().unwrap().texts[0].size, 0.15);
+        state.commit_live_edit();
+        assert!(state.history.can_undo());
+        state.undo();
+        assert_eq!(state.edits.as_ref().unwrap().texts[0].size, 0.09);
+        assert!(!state.history.can_undo(), "one gesture is one undo entry");
+
+        state.editor_select_text("sample-text");
+        state.editor.text_edit = rune::TextEdit::new("Hello");
+        state.editor_type_text_buffer();
+        state.editor.text_edit = rune::TextEdit::new("Hello world");
+        state.editor_type_text_buffer();
+        assert_eq!(state.edits.as_ref().unwrap().texts[0].text, "Hello world");
+        assert!(!state.history.can_undo(), "typing stays live until the field commits");
+        state.commit_live_edit();
+        state.undo();
+        assert_eq!(state.edits.as_ref().unwrap().texts[0].text, "GG WP");
+        assert!(!state.history.can_undo());
+    }
+
+    #[test]
+    fn editor_speed_reverse_and_freeze_change_timeline_length() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Editor;
+        state.clips = sample_clips();
+        let prepared = sample_prepared(&state.clips[0]);
+        state.selected_clip = Some(prepared.clip_id.clone());
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        state.edits = Some(edits);
+        state.prepared = Some(prepared);
+        let mut rt = Runtime::new(state, view::view, (1280.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        click(&mut rt, "editor-segment-0-block");
+        assert_eq!(rt.state.editor.selection, editor::EditorSelection::Segment(0));
+        click(&mut rt, "editor-inspector-tab-playback");
+        assert!(rt.find("editor-segment-speed").is_some());
+        pick_segment(&mut rt, "editor-segment-speed", 2, 4);
+        assert_eq!(rt.state.edits.as_ref().unwrap().spans()[0].speed, 2.0);
+        assert!((rt.state.edits.as_ref().unwrap().duration() - 24.0).abs() < 1e-6);
+        assert_eq!(rt.state.editor_duration(), 24.0);
+        click(&mut rt, "editor-segment-reverse");
+        assert!(rt.state.edits.as_ref().unwrap().spans()[0].reverse);
+        click(&mut rt, "editor-segment-freeze");
+        assert!(rt.state.edits.as_ref().unwrap().spans()[0].is_freeze());
+        click(&mut rt, "editor-segment-freeze");
+        assert_eq!(rt.state.edits.as_ref().unwrap().spans()[0].speed, 1.0);
+        assert!(rt.state.edits.as_ref().unwrap().spans()[0].reverse);
+        rt.state.editor_seek(10.0);
+        rt.state.editor_split();
+        let spans = rt.state.edits.as_ref().unwrap().spans();
+        assert_eq!(spans.len(), 2);
+        assert!(spans[0].reverse && spans[1].reverse);
+        assert!((spans[0].start - 38.0).abs() < 1e-6 && (spans[0].end - 48.0).abs() < 1e-6);
+        assert!(spans[1].start.abs() < 1e-6 && (spans[1].end - 38.0).abs() < 1e-6);
+        rt.state.undo();
+        assert_eq!(rt.state.edits.as_ref().unwrap().spans().len(), 1);
+    }
+
+    #[test]
+    fn editor_trim_previews_the_edge_frame_and_freezes_scale_until_fit() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Editor;
+        state.clips = sample_clips();
+        let prepared = sample_prepared(&state.clips[0]);
+        state.selected_clip = Some(prepared.clip_id.clone());
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        state.edits = Some(edits);
+        state.prepared = Some(prepared);
+        state.editor_seek(10.0);
+        let frozen = state.editor_view_duration();
+        assert!((frozen - state.editor_workspace_duration()).abs() < 1e-6);
+        state.editor_begin_segment_edge(0, false);
+        state.editor_drag_segment_edge(0, false, -5.0);
+        assert!((state.edits.as_ref().unwrap().duration() - 43.0).abs() < 1e-6);
+        assert!(
+            (state.editor_view_duration() - frozen).abs() < 1e-6,
+            "the timeline scale stays frozen while trimming"
+        );
+        assert!((state.playhead() - 42.999).abs() < 1e-3, "trimming previews the kept edge frame");
+        state.editor_drag_segment_edge(0, false, -8.0);
+        assert!((state.edits.as_ref().unwrap().duration() - 40.0).abs() < 1e-6);
+        assert!((state.editor_view_duration() - frozen).abs() < 1e-6);
+        state.editor_commit_drag();
+        assert!((state.playhead() - 10.0).abs() < 1e-6, "the playhead returns after trimming");
+        assert!(
+            (state.editor_view_duration() - state.editor_workspace_duration()).abs() < 1e-6,
+            "the timeline fits the edited duration plus trailing workspace after the trim"
+        );
+
+        state.editor_begin_segment_edge(0, true);
+        state.editor_drag_segment_edge(0, true, 3.0);
+        {
+            let edits = state.edits.as_ref().unwrap();
+            let span = edits.spans()[0];
+            assert!((span.start - 3.0).abs() < 1e-6);
+            assert!((span.length() - 37.0).abs() < 1e-6);
+            assert!((span.gap_before - 3.0).abs() < 1e-6, "start trim leaves plain empty space");
+            assert!(
+                (edits.duration() - 40.0).abs() < 1e-6,
+                "the clip end stays anchored while the head is trimmed"
+            );
+        }
+        assert!(
+            (state.playhead() - 3.0).abs() < 1e-6,
+            "start trimming previews the first kept frame at the moved edge"
+        );
+        state.editor_cancel_drag();
+        assert!((state.edits.as_ref().unwrap().duration() - 40.0).abs() < 1e-6);
+        assert!((state.playhead() - 10.0).abs() < 1e-6);
+        assert!((state.editor_view_duration() - state.editor_workspace_duration()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn editor_trim_leaves_overlays_in_place_and_deleting_empty_space_ripples() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Editor;
+        state.clips = sample_clips();
+        let prepared = sample_prepared(&state.clips[0]);
+        state.selected_clip = Some(prepared.clip_id.clone());
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        edits.texts = vec![
+            laqtah_contract::TextOverlay {
+                id: "early".into(),
+                text: "Early".into(),
+                start: 0.5,
+                end: 2.0,
+                layer: 0,
+                x: 0.5,
+                y: 0.5,
+                size: 0.08,
+                color: "#ffffff".into(),
+                font: laqtah_contract::TextFont::Sans,
+                weight: 700,
+                outline: true,
+                opacity: 1.0,
+                keyframes: Vec::new(),
+            },
+            laqtah_contract::TextOverlay {
+                id: "late".into(),
+                text: "Late".into(),
+                start: 10.0,
+                end: 13.0,
+                layer: 0,
+                x: 0.5,
+                y: 0.5,
+                size: 0.08,
+                color: "#ffffff".into(),
+                font: laqtah_contract::TextFont::Sans,
+                weight: 700,
+                outline: true,
+                opacity: 1.0,
+                keyframes: Vec::new(),
+            },
+        ];
+        edits.captions = vec![laqtah_contract::CaptionCue {
+            id: "cap".into(),
+            start: 11.0,
+            end: 12.0,
+            text: "Cue".into(),
+            layer: 0,
+        }];
+        edits.markers = vec![12.0];
+        state.edits = Some(edits);
+        state.prepared = Some(prepared);
+        state.editor_seek(5.0);
+        state.editor_begin_segment_edge(0, true);
+        state.editor_drag_segment_edge(0, true, 3.0);
+        {
+            let edits = state.edits.as_ref().unwrap();
+            assert_eq!(edits.texts.len(), 2, "trimming does not ripple overlays");
+            assert!((edits.texts[1].start - 10.0).abs() < 1e-6);
+            assert!((edits.captions[0].start - 11.0).abs() < 1e-6);
+            assert!((edits.markers[0] - 12.0).abs() < 1e-6);
+            assert!((edits.spans()[0].gap_before - 3.0).abs() < 1e-6);
+            assert!((edits.duration() - 48.0).abs() < 1e-6);
+        }
+        state.editor_commit_drag();
+        // Selecting the empty space and pressing Delete closes the hole and ripples overlays.
+        state.editor_select(editor::EditorSelection::Gap(0));
+        state.editor_delete_selection();
+        {
+            let edits = state.edits.as_ref().unwrap();
+            assert_eq!(edits.texts.len(), 1, "the overlay inside the removed space is gone");
+            assert_eq!(edits.texts[0].id, "late");
+            assert!((edits.texts[0].start - 7.0).abs() < 1e-6);
+            assert!((edits.texts[0].end - 10.0).abs() < 1e-6);
+            assert!((edits.captions[0].start - 8.0).abs() < 1e-6);
+            assert!((edits.markers[0] - 9.0).abs() < 1e-6);
+            assert!(edits.spans()[0].gap_before.abs() < 1e-6);
+            assert!((edits.duration() - 45.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn editor_non_ripple_trims_leave_consume_and_close_gaps() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Editor;
+        state.clips = sample_clips();
+        let prepared = sample_prepared(&state.clips[0]);
+        state.selected_clip = Some(prepared.clip_id.clone());
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        state.edits = Some(edits);
+        state.prepared = Some(prepared);
+        state.editor_seek(20.0);
+        state.editor_split();
+        assert_eq!(state.edits.as_ref().unwrap().spans().len(), 2);
+
+        // Shortening the first clip's end leaves a gap before the second clip; the second
+        // clip's source and timeline position stay put and total duration is unchanged.
+        state.editor_begin_segment_edge(0, false);
+        state.editor_drag_segment_edge(0, false, -5.0);
+        {
+            let edits = state.edits.as_ref().unwrap();
+            assert!((edits.spans()[0].length() - 15.0).abs() < 1e-6);
+            assert!((edits.spans()[1].gap_before - 5.0).abs() < 1e-6);
+            assert!((edits.spans()[1].start - 20.0).abs() < 1e-6);
+            assert!((edits.duration() - 48.0).abs() < 1e-6);
+        }
+        state.editor_commit_drag();
+
+        // Extending the end back consumes the next clip's gap, then stops at that clip.
+        state.editor_begin_segment_edge(0, false);
+        state.editor_drag_segment_edge(0, false, 3.0);
+        assert!((state.edits.as_ref().unwrap().spans()[1].gap_before - 2.0).abs() < 1e-6);
+        state.editor_drag_segment_edge(0, false, 10.0);
+        {
+            let edits = state.edits.as_ref().unwrap();
+            assert!((edits.spans()[0].length() - 20.0).abs() < 1e-6);
+            assert!(edits.spans()[1].gap_before.abs() < 1e-6);
+            assert!((edits.duration() - 48.0).abs() < 1e-6);
+        }
+        state.editor_commit_drag();
+        state.editor_begin_segment_edge(0, false);
+        state.editor_drag_segment_edge(0, false, -4.0);
+        state.editor_commit_drag();
+        assert!((state.edits.as_ref().unwrap().spans()[1].gap_before - 4.0).abs() < 1e-6);
+
+        // Selecting empty space and pressing Delete closes the hole and pulls later clips left.
+        state.editor_select(editor::EditorSelection::Gap(1));
+        state.editor_delete_selection();
+        {
+            let edits = state.edits.as_ref().unwrap();
+            assert!(edits.spans()[1].gap_before.abs() < 1e-6);
+            assert!((edits.duration() - 44.0).abs() < 1e-6);
+        }
+        // Non-ripple end trim of the first clip leaves another hole before the second clip.
+        state.editor_begin_segment_edge(0, false);
+        state.editor_drag_segment_edge(0, false, -2.0);
+        state.editor_commit_drag();
+        {
+            let edits = state.edits.as_ref().unwrap();
+            assert!((edits.spans()[0].length() - 14.0).abs() < 1e-6);
+            assert!((edits.spans()[1].gap_before - 2.0).abs() < 1e-6);
+            assert!((edits.duration() - 44.0).abs() < 1e-6);
+        }
+        state.editor_close_gap(1);
+        {
+            let edits = state.edits.as_ref().unwrap();
+            assert!(edits.spans()[1].gap_before.abs() < 1e-6);
+            assert!((edits.duration() - 42.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn editor_timeline_trim_handle_tracks_the_pointer_and_shows_empty_space() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Editor;
+        state.clips = sample_clips();
+        let prepared = sample_prepared(&state.clips[0]);
+        state.selected_clip = Some(prepared.clip_id.clone());
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        state.edits = Some(edits);
+        state.prepared = Some(prepared);
+        let mut rt = Runtime::new(state, view::view, (1280.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let ([bx, _by, bw, _bh], _) = rt.presented("editor-segment-0-block").unwrap();
+        let pps = bw / 48.0;
+        assert!(
+            rt.find("editor-inspector").is_none(),
+            "the inspector is hidden while nothing is selected"
+        );
+        let ([hx, hy, hw, hh], _) = rt.presented("editor-segment-0-end").unwrap();
+        let (sx, sy) = (hx + hw / 2.0, hy + hh / 2.0);
+        rt.pointer_down(sx, sy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(sx - 100.0, sy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("editor-inspector").is_some(), "selecting a segment opens the inspector");
+        assert!(rt.find("editor-trim-tooltip").is_some());
+        assert!(rt.find("editor-trim-guide").is_some());
+        let trimmed = rt.state.edits.as_ref().unwrap().duration();
+        assert!(
+            (trimmed - (48.0 - 100.0 / f64::from(pps))).abs() < 0.2,
+            "trim follows pointer: {trimmed}"
+        );
+        let (block_rect, _) = rt.presented("editor-segment-0-block").unwrap();
+        assert!(
+            (block_rect[2] - (bw - 100.0)).abs() < 2.0,
+            "the block shrinks with the handle instead of the lane rescaling"
+        );
+        // Overshoot then come back: the edge is anchored to the press point, not accumulated.
+        rt.pointer_move(sx - 160.0, sy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(sx - 120.0, sy);
+        rt.frame(1.0 / 60.0);
+        let trimmed = rt.state.edits.as_ref().unwrap().duration();
+        assert!(
+            (trimmed - (48.0 - 120.0 / f64::from(pps))).abs() < 0.2,
+            "trim edge tracks the pointer back: {trimmed}"
+        );
+        rt.pointer_up(sx - 120.0, sy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("editor-trim-tooltip").is_none());
+        assert!(rt.find("editor-trim-guide").is_none());
+        for step in 1..=30 {
+            rt.invalidate();
+            rt.frame(step as f64 / 60.0);
+        }
+        assert!(
+            (rt.state.editor_view_duration() - rt.state.editor_workspace_duration()).abs() < 1e-6,
+            "the timeline fits the edited duration plus trailing workspace after release"
+        );
+        assert!(
+            rt.state.editor_workspace_tail() >= 3.0 - 1e-6,
+            "trailing workspace stays visible even without dragging"
+        );
+        assert!(rt.find("editor-timeline-end").is_some());
+        assert!(rt.find("editor-timeline-space").is_some());
+        let (fitted, _) = rt.presented("editor-segment-0-block").unwrap();
+        assert!(
+            (fitted[2] - bw).abs() < 3.0,
+            "the workspace tail keeps the content scale steady: {} vs {bw}",
+            fitted[2]
+        );
+        assert!(bx >= 0.0);
+
+        // Start trim leaves plain empty space (black in preview/export) and keeps the end fixed.
+        let (after_fit, _) = rt.presented("editor-segment-0-block").unwrap();
+        let ([lx, ly, lw, lh], _) = rt.presented("editor-segment-0-start").unwrap();
+        let (lsx, lsy) = (lx + lw / 2.0, ly + lh / 2.0);
+        let x_before = after_fit[0];
+        let right_before = after_fit[0] + after_fit[2];
+        rt.pointer_down(lsx, lsy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(lsx + 80.0, lsy);
+        rt.frame(1.0 / 60.0);
+        let (during, _) = rt.presented("editor-segment-0-block").unwrap();
+        assert!(
+            (during[0] - (x_before + 80.0)).abs() < 2.5,
+            "start trim edge follows the pointer: {} vs {}",
+            during[0],
+            x_before + 80.0
+        );
+        assert!((during[2] - (after_fit[2] - 80.0)).abs() < 2.5);
+        assert!(
+            (during[0] + during[2] - right_before).abs() < 2.5,
+            "the kept side of the clip stays anchored during the trim preview"
+        );
+        assert!(rt.find("editor-trim-guide").is_some());
+        rt.pointer_up(lsx + 80.0, lsy);
+        rt.frame(1.0 / 60.0);
+        for step in 1..=10 {
+            rt.invalidate();
+            rt.frame(2.0 + step as f64 / 60.0);
+        }
+        let (gapped, _) = rt.presented("editor-segment-0-block").unwrap();
+        assert!(
+            (gapped[0] - (x_before + 80.0)).abs() < 3.0,
+            "start trim leaves the black space where the edge was dragged"
+        );
+        assert!(
+            (gapped[2] - (after_fit[2] - 80.0)).abs() < 3.0,
+            "the trimmed clip keeps its shorter length"
+        );
+        let duration_with_gap = rt.state.editor_duration();
+        assert!(rt.find("editor-gap-0").is_some(), "empty space stays selectable");
+        click(&mut rt, "editor-gap-0");
+        assert_eq!(rt.state.editor.selection, editor::EditorSelection::Gap(0));
+        rt.invalidate();
+        rt.frame(4.0);
+        assert!(rt.find("editor-gap-inspector-body").is_some());
+        assert!(rt.find("editor-gap-delete").is_some());
+        click(&mut rt, "editor-delete");
+        for step in 1..=10 {
+            rt.invalidate();
+            rt.frame(4.0 + step as f64 / 60.0);
+        }
+        let (closed, _) = rt.presented("editor-segment-0-block").unwrap();
+        assert!(
+            (closed[0] - x_before).abs() < 3.0,
+            "Delete on selected empty space pulls the clip back to the start"
+        );
+        assert!(rt.find("editor-gap-0").is_none());
+        assert!(rt.state.editor_duration() < duration_with_gap);
+
+        // Create empty space again, then grab the whole clip body and pull it to 0:00.
+        let (before_move, _) = rt.presented("editor-segment-0-block").unwrap();
+        let ([sx2, sy2, sw2, sh2], _) = rt.presented("editor-segment-0-start").unwrap();
+        let (psx, psy) = (sx2 + sw2 / 2.0, sy2 + sh2 / 2.0);
+        rt.pointer_down(psx, psy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(psx + 60.0, psy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(psx + 60.0, psy);
+        rt.frame(1.0 / 60.0);
+        for step in 1..=10 {
+            rt.invalidate();
+            rt.frame(5.0 + step as f64 / 60.0);
+        }
+        let (gapped2, _) = rt.presented("editor-segment-0-block").unwrap();
+        let source_span = rt.state.edits.as_ref().unwrap().spans()[0];
+        let source_start = source_span.start;
+        let source_span_len = source_span.length();
+        let cx = gapped2[0] + gapped2[2] / 2.0;
+        let cy = gapped2[1] + gapped2[3] / 2.0;
+        rt.pointer_down(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(cx - 120.0, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("editor-move-tooltip").is_some());
+        assert!(rt.find("editor-snap-line").is_some(), "dragging to 0:00 snaps");
+        rt.pointer_up(cx - 120.0, cy);
+        rt.frame(1.0 / 60.0);
+        for step in 1..=10 {
+            rt.invalidate();
+            rt.frame(6.0 + step as f64 / 60.0);
+        }
+        let (moved, _) = rt.presented("editor-segment-0-block").unwrap();
+        assert!(
+            (moved[0] - before_move[0]).abs() < 3.0,
+            "grab the whole clip body and pull it back to 0:00"
+        );
+        assert!(
+            (rt.state.edits.as_ref().unwrap().spans()[0].length() - source_span_len).abs() < 1e-6,
+            "moving the clip keeps its source length"
+        );
+        assert!(
+            (moved[2] - bw).abs() < 3.0,
+            "after the move the timeline auto-fits the clip to full width"
+        );
+        assert_eq!(
+            rt.state.editor.selection,
+            editor::EditorSelection::Segment(0),
+            "moving the clip selects the clip, not empty space"
+        );
+        assert!(rt.state.edits.as_ref().unwrap().spans()[0].gap_before.abs() < 1e-6);
+        assert!(
+            (rt.state.edits.as_ref().unwrap().spans()[0].start - source_start).abs() < 1e-6,
+            "moving the clip does not change its source trim"
+        );
+        assert!(rt.find("editor-gap-0").is_none());
+    }
+
+    #[test]
+    fn editor_adds_graphics_and_edits_them_on_preview_and_timeline() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Editor;
+        state.clips = sample_clips();
+        let prepared = sample_prepared(&state.clips[0]);
+        state.selected_clip = Some(prepared.clip_id.clone());
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        state.edits = Some(edits);
+        state.prepared = Some(prepared);
+        let mut rt = Runtime::new(state, view::view, (1280.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        click(&mut rt, "editor-tab-graphics");
+        assert!(rt.find("editor-graphics-tab").is_some());
+        click(&mut rt, "editor-add-shape-rect");
+        let graphic = rt.state.edits.as_ref().unwrap().graphics[0].clone();
+        assert_eq!(graphic.kind, laqtah_contract::GraphicKind::Shape);
+        assert_eq!(graphic.shape, laqtah_contract::ShapeKind::Rectangle);
+        let id = graphic.id.clone();
+        assert_eq!(rt.state.editor.selection, editor::EditorSelection::Graphic(id.clone()));
+        assert!(rt.find(&format!("editor-graphic-item-{id}")).is_some());
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find(&format!("editor-graphic-clip-{id}")).is_some());
+        assert!(rt.find(&format!("editor-preview-graphic-{id}-0")).is_some());
+        click(&mut rt, "editor-inspector-tab-transform");
+        assert!(rt.find("editor-graphic-width").is_some());
+        click(&mut rt, "editor-inspector-tab-style");
+        pick_segment(&mut rt, "editor-graphic-shape", 1, 2);
+        assert_eq!(
+            rt.state.edits.as_ref().unwrap().graphics[0].shape,
+            laqtah_contract::ShapeKind::Ellipse
+        );
+        rt.state.editor_edit_graphic(&id, |item| {
+            item.x = 0.4;
+            item.y = 0.3;
+            item.opacity = 0.5;
+        });
+        assert!((rt.state.edits.as_ref().unwrap().graphics[0].x - 0.4).abs() < 1e-6);
+        let before = rt.state.edits.as_ref().unwrap().graphics[0].clone();
+        rt.state.editor_begin_graphic_preview_drag(&id);
+        rt.state.editor_drag_graphic_position(&id, 0.1, -0.05);
+        rt.state.editor_commit_drag();
+        let moved = rt.state.edits.as_ref().unwrap().graphics[0].clone();
+        assert!((moved.x - (before.x + 0.1)).abs() < 1e-5);
+        assert!((moved.y - (before.y - 0.05)).abs() < 1e-5);
+        rt.state.undo();
+        assert!((rt.state.edits.as_ref().unwrap().graphics[0].x - before.x).abs() < 1e-6);
+
+        click(&mut rt, "editor-add-sticker-0");
+        click(&mut rt, "editor-add-blur-box");
+        rt.state.editor_add_image_overlay("/tmp/laqtah-missing-image.png".into());
+        let graphics = &rt.state.edits.as_ref().unwrap().graphics;
+        assert_eq!(graphics.len(), 4);
+        assert_eq!(graphics[1].kind, laqtah_contract::GraphicKind::Sticker);
+        assert_eq!(graphics[2].kind, laqtah_contract::GraphicKind::BlurBox);
+        assert_eq!(graphics[3].kind, laqtah_contract::GraphicKind::Image);
+        let image_id = graphics[3].id.clone();
+        let blur_id = graphics[2].id.clone();
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("editor-overlay-lane").is_some());
+        assert!(rt.find(&format!("editor-graphic-clip-{image_id}")).is_some());
+        rt.state.editor_select(editor::EditorSelection::Graphic(image_id.clone()));
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find(&format!("editor-preview-graphic-{image_id}-3")).is_some());
+        rt.state.editor_select(editor::EditorSelection::Graphic(blur_id));
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("editor-inspector-tab-general").is_some());
+        click(&mut rt, "editor-inspector-tab-style");
+        assert!(rt.find("editor-graphic-blur").is_some());
+        click(&mut rt, "editor-inspector-tab-general");
+        click(&mut rt, "editor-graphic-delete");
+        assert_eq!(rt.state.edits.as_ref().unwrap().graphics.len(), 3);
+        rt.state.undo();
+        assert_eq!(rt.state.edits.as_ref().unwrap().graphics.len(), 4);
+    }
+
+    #[test]
+    fn editor_captions_add_edit_import_and_export_srt() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Editor;
+        state.clips = sample_clips();
+        let prepared = sample_prepared(&state.clips[0]);
+        state.selected_clip = Some(prepared.clip_id.clone());
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        state.edits = Some(edits);
+        state.prepared = Some(prepared);
+        state.editor_seek(1.0);
+        let mut rt = Runtime::new(state, view::view, (1280.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        click(&mut rt, "editor-tab-captions");
+        assert!(rt.find("editor-captions-tab").is_some());
+        assert!(rt.find("editor-import-srt").is_some());
+        click(&mut rt, "editor-add-caption");
+        let cue = rt.state.edits.as_ref().unwrap().captions[0].clone();
+        assert_eq!(cue.text, "Caption");
+        assert!((cue.start - 1.0).abs() < 1e-6);
+        let id = cue.id.clone();
+        assert_eq!(rt.state.editor.selection, editor::EditorSelection::Caption(id.clone()));
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find(&format!("editor-caption-clip-{id}")).is_some());
+        assert!(rt.find(&format!("editor-preview-caption-{id}-0")).is_some());
+        click(&mut rt, "editor-inspector-tab-content");
+        assert!(rt.find("editor-caption-content").is_some());
+        rt.state.editor.caption_edit = rune::TextEdit::new("Hello world");
+        rt.state.editor_apply_caption_buffer();
+        assert_eq!(rt.state.edits.as_ref().unwrap().captions[0].text, "Hello world");
+        rt.state.undo();
+        assert_eq!(rt.state.edits.as_ref().unwrap().captions[0].text, "Caption");
+        rt.state.redo();
+        assert_eq!(rt.state.edits.as_ref().unwrap().captions[0].text, "Hello world");
+        let before_start = rt.state.edits.as_ref().unwrap().captions[0].start;
+        rt.state.editor_begin_caption_timeline(&id);
+        rt.state.editor_drag_caption_timeline(&id, 0.5, 0.0);
+        rt.state.editor_commit_drag();
+        assert!(
+            (rt.state.edits.as_ref().unwrap().captions[0].start - (before_start + 0.5)).abs()
+                < 1e-6
+        );
+        rt.state.undo();
+        assert!((rt.state.edits.as_ref().unwrap().captions[0].start - before_start).abs() < 1e-6);
+
+        let root = std::env::temp_dir()
+            .join(format!("laqtah-ui-captions-{}", laqtah_storage::storage::new_clip_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let import_path = root.join("in.srt");
+        std::fs::write(
+            &import_path,
+            "1\n00:00:00,500 --> 00:00:02,000\nImported line\n\n2\n00:00:02,500 --> 00:00:04,000\nSecond line\n",
+        )
+        .unwrap();
+        rt.state.editor_import_srt(&import_path);
+        let captions = rt.state.edits.as_ref().unwrap().captions.clone();
+        assert_eq!(captions.len(), 2);
+        assert_eq!(captions[0].text, "Imported line");
+        assert!((captions[0].start - 0.5).abs() < 1e-6);
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("editor-overlay-lane").is_some());
+        assert!(rt.find(&format!("editor-caption-clip-{}", captions[0].id)).is_some());
+        let export_path = root.join("out.srt");
+        rt.state.editor_export_srt(&export_path);
+        let exported = std::fs::read_to_string(&export_path).unwrap();
+        assert!(
+            exported.contains("Imported line")
+                && exported.contains("00:00:00,500 --> 00:00:02,000"),
+            "{exported}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn editor_export_format_options_are_video_only() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Editor;
+        state.clips = sample_clips();
+        let prepared = sample_prepared(&state.clips[0]);
+        state.selected_clip = Some(prepared.clip_id.clone());
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        state.edits = Some(edits);
+        state.prepared = Some(prepared);
+        let mut rt = Runtime::new(state, view::view, (1280.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("editor-audio-tab").is_none());
+        assert!(rt.find("editor-audio-lane-1").is_none());
+        assert!(rt.find("editor-audio-lane-2").is_none());
+        assert!(rt.find("editor-voice-lane").is_none());
+        click(&mut rt, "editor-tab-captions");
+        assert!(rt.find("editor-captions-tab").is_some());
+        rt.invalidate();
+        rt.frame(0.0);
+
+        click(&mut rt, "editor-export");
+        assert!(rt.state.editor.export_open);
+        pick_segment(&mut rt, "editor-export-format", 1, 2);
+        assert_eq!(rt.state.editor.export_format, laqtah_contract::ExportFormat::Gif);
+        assert_eq!(
+            rt.state.editor.export_destination,
+            laqtah_contract::ExportDestination::ExportsFolder
+        );
+        pick_segment(&mut rt, "editor-export-format", 0, 2);
+        assert_eq!(rt.state.editor.export_format, laqtah_contract::ExportFormat::Mp4);
+        click(&mut rt, "editor-export-cancel");
+        assert!(!rt.state.editor.export_open);
+    }
+
+    #[test]
+    fn editor_drags_library_clip_onto_timeline_at_pointer() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Editor;
+        state.clips = sample_clips();
+        let prepared = sample_prepared(&state.clips[0]);
+        state.selected_clip = Some(prepared.clip_id.clone());
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        state.edits = Some(edits);
+        state.prepared = Some(prepared);
+        let mut rt = Runtime::new(state, view::view, (1280.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("editor-clip-in-timeline-sample-0").is_some());
+        assert!(rt.find("editor-clip-in-timeline-sample-1").is_none());
+
+        let ([cx, cy, cw, ch], _) = rt.presented("editor-clip-sample-1").unwrap();
+        let ([lx, ly, lw, lh], _) = rt.presented("editor-timeline-lanes").unwrap();
+        let pps = (lw - 28.0) / rt.state.editor_view_duration() as f32;
+        let drop_x = lx + 14.0 + 10.0 * pps;
+        let drop_y = ly + 70.0_f32.min(lh * 0.5);
+        rt.pointer_down(cx + cw / 2.0, cy + ch / 2.0);
+        rt.pointer_move(cx + cw / 2.0 + 24.0, cy + ch / 2.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.is_app_dragging(), "dragging a media card starts an in-app drag");
+        rt.pointer_move(drop_x, drop_y);
+        rt.frame(2.0 / 60.0);
+        rt.frame(3.0 / 60.0);
+        let drop_time = rt.state.editor.clip_drop_time.expect("timeline tracks the drop");
+        assert!(
+            (drop_time - 48.0).abs() < 0.05,
+            "dropping over the occupied clip snaps to its free end instead of splitting it: {drop_time}"
+        );
+        assert!(rt.find("editor-clip-drop-line").is_some(), "timeline shows the drop guide");
+        rt.pointer_up(drop_x, drop_y);
+        rt.frame(4.0 / 60.0);
+        assert!(!rt.is_app_dragging());
+        assert!(rt.state.editor.clip_drop_time.is_none());
+        let edits = rt.state.edits.as_ref().unwrap();
+        assert_eq!(edits.segments.len(), 2, "dropping on a clip never splits the existing clip");
+        assert_eq!(edits.segments[1].source, 1);
+        assert_eq!(edits.segments[1].gap_before, 0.0);
+        assert_eq!(edits.segments[0].end, 48.0);
+        assert_eq!((edits.segments[1].start, edits.segments[1].end), (0.0, 96.0));
+        assert_eq!(rt.state.editor.selection, editor::EditorSelection::Segment(1));
+        assert!(rt.find("editor-clip-in-timeline-sample-1").is_some());
+        let actions: Vec<Action> = actions.try_iter().collect();
+        assert!(
+            actions.iter().any(
+                |action| matches!(action, Action::PrepareEditorSource(id) if id == "sample-1")
+            ),
+            "the dropped source is prepared for preview: {actions:?}"
+        );
+        rt.state.undo();
+        assert_eq!(rt.state.edits.as_ref().unwrap().spans().len(), 1);
+
+        // Dropping in trailing workspace places the clip at that time with a gap, keeping the
+        // original clip untouched at 0..48.
+        let clip = rt.state.clips[1].clone();
+        rt.state.editor_add_library_clip_at(&clip, Some(52.0));
+        let edits = rt.state.edits.as_ref().unwrap();
+        assert_eq!(edits.segments.len(), 2);
+        assert_eq!(edits.segments[0].end, 48.0);
+        assert!((edits.segments[0].gap_before).abs() < 1e-6);
+        assert!((edits.segments[1].gap_before - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn editor_libraries_external_source_and_export_controls() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Editor;
+        state.clips = sample_clips();
+        let prepared = sample_prepared(&state.clips[0]);
+        state.selected_clip = Some(prepared.clip_id.clone());
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        state.edits = Some(edits);
+        state.prepared = Some(prepared);
+        state.editor_seek(2.0);
+        let mut rt = Runtime::new(state, view::view, (1280.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        // Library search and outside-library clip import (no separate External tab).
+        assert!(rt.find("editor-media-search").is_some());
+        assert!(rt.find("editor-media-source").is_none());
+        assert!(rt.find("editor-import-video").is_some());
+        let external_path = "/tmp/laqtah-outside-clip.mp4".to_string();
+        rt.state.editor_request_external_clip(external_path.clone());
+        assert_eq!(rt.state.editor.pending_external.as_deref(), Some(external_path.as_str()));
+        assert!(actions.try_iter().any(|action| {
+            matches!(action, Action::PrepareEditorSource(path) if path == external_path)
+        }));
+        let external = laqtah_contract::PreparedClip {
+            clip_id: external_path.clone(),
+            path: external_path.clone(),
+            duration_seconds: 5.0,
+            width: 1280,
+            height: 720,
+            tracks: Vec::new(),
+        };
+        assert!(rt.state.apply(state::Update::EditorSourcePrepared(external)));
+        assert!(rt.state.editor.pending_external.is_none());
+        assert!(rt.state.edits.as_ref().unwrap().sources.contains(&external_path));
+        assert_eq!(rt.state.edits.as_ref().unwrap().spans().len(), 2);
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("editor-segment-1-block").is_some());
+
+        // Text presets, expanded sticker categories, caption styles and clip looks.
+        click(&mut rt, "editor-tab-text");
+        click(&mut rt, "editor-text-style-3");
+        assert_eq!(rt.state.editor.last_text_style, 3);
+        assert_eq!(rt.state.edits.as_ref().unwrap().texts.last().unwrap().color, "#f2f3f5");
+        click(&mut rt, "editor-tab-graphics");
+        pick_segment(&mut rt, "editor-sticker-categories", 1, 5);
+        click(&mut rt, "editor-add-sticker-12");
+        assert_eq!(rt.state.edits.as_ref().unwrap().graphics.last().unwrap().sticker, "→");
+        click(&mut rt, "editor-tab-captions");
+        click(&mut rt, "editor-caption-style-2");
+        assert_eq!(
+            rt.state.edits.as_ref().unwrap().settings.caption_style,
+            laqtah_contract::CaptionStyle::Bold
+        );
+        assert!(rt.find("editor-tab-audio").is_none());
+        rt.state.editor_select_segment(0);
+        rt.invalidate();
+        rt.frame(0.0);
+        click(&mut rt, "editor-inspector-tab-audio");
+        assert!(rt.find("editor-audio-toggle-1").is_some());
+        assert!(rt.find("editor-audio-toggle-2").is_some());
+        assert!(rt.find("editor-track-volume-1").is_some());
+        assert!(rt.find("editor-track-mono-1").is_some());
+        assert!(
+            rt.find("editor-track-key-add-1").is_none(),
+            "volume automation keys stay out of the simplified track rows"
+        );
+        assert!(rt.find("editor-segment-detach-audio").is_some());
+        assert!(
+            rt.find("editor-audio-lane-1").is_none(),
+            "audio stays off the timeline until Detach audio is used"
+        );
+        assert!(rt.find("editor-audio-block-1-0").is_none());
+        assert!(rt.find("editor-audio-lane-header-1").is_none());
+        click(&mut rt, "editor-audio-toggle-1");
+        assert!(rt.state.edits.as_ref().unwrap().tracks[0].muted);
+        assert!(!rt.state.edits.as_ref().unwrap().tracks[1].muted);
+        click(&mut rt, "editor-audio-toggle-1");
+        assert!(!rt.state.edits.as_ref().unwrap().tracks[0].muted);
+        assert!(rt.find("editor-tab-clip").is_none());
+        assert!(rt.find("editor-aspect").is_some());
+
+        // Export controls expose frame rate and quality.
+        click(&mut rt, "editor-export");
+        assert!(rt.find("editor-export-format").is_some());
+        assert!(rt.find("editor-export-fps").is_some());
+        assert!(rt.find("editor-export-quality").is_some());
+        pick_segment(&mut rt, "editor-export-fps", 2, 3);
+        assert_eq!(rt.state.editor.export_fps, laqtah_contract::ExportFps::Fps60);
+        rt.state.editor.export_quality = 85;
+        let options = rt.state.editor_export_options();
+        assert_eq!(options.fps, laqtah_contract::ExportFps::Fps60);
+        assert_eq!(options.quality, 85);
+        click(&mut rt, "editor-export-cancel");
+    }
+
+    #[test]
+    fn editor_stacks_overlapping_overlays_into_separate_layers() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Editor;
+        state.clips = sample_clips();
+        let prepared = sample_prepared(&state.clips[0]);
+        state.selected_clip = Some(prepared.clip_id.clone());
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        edits.texts = vec![
+            laqtah_contract::TextOverlay {
+                id: "first".into(),
+                text: "Bold Impact".into(),
+                start: 0.0,
+                end: 12.0,
+                layer: 0,
+                x: 0.5,
+                y: 0.3,
+                size: 0.09,
+                color: "#ffffff".into(),
+                font: laqtah_contract::TextFont::Sans,
+                weight: 700,
+                outline: true,
+                opacity: 1.0,
+                keyframes: Vec::new(),
+            },
+            laqtah_contract::TextOverlay {
+                id: "second".into(),
+                text: "Player One".into(),
+                start: 4.0,
+                end: 10.0,
+                layer: 1,
+                x: 0.5,
+                y: 0.65,
+                size: 0.08,
+                color: "#ffd166".into(),
+                font: laqtah_contract::TextFont::Sans,
+                weight: 600,
+                outline: true,
+                opacity: 1.0,
+                keyframes: Vec::new(),
+            },
+            laqtah_contract::TextOverlay {
+                id: "third".into(),
+                text: "Later".into(),
+                start: 13.0,
+                end: 16.0,
+                layer: 0,
+                x: 0.5,
+                y: 0.5,
+                size: 0.08,
+                color: "#ffffff".into(),
+                font: laqtah_contract::TextFont::Sans,
+                weight: 600,
+                outline: true,
+                opacity: 1.0,
+                keyframes: Vec::new(),
+            },
+        ];
+        state.edits = Some(edits);
+        state.prepared = Some(prepared);
+        let mut rt = Runtime::new(state, view::view, (1280.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("editor-text-clip-first").is_some());
+        assert!(rt.find("editor-text-clip-second").is_some());
+        assert!(rt.find("editor-text-clip-third").is_some());
+        assert!(rt.find("editor-overlay-lane").is_some());
+        assert!(
+            rt.find("editor-overlay-lane-1").is_some(),
+            "the overlapping second text gets its own row"
+        );
+        assert!(
+            rt.find("editor-overlay-lane-2").is_none(),
+            "the non-overlapping third text reuses an upper row"
+        );
+
+        // Horizontal moves keep the stored layer; vertical drag explicitly changes it.
+        rt.state.editor_begin_text_timeline("first");
+        rt.state.editor_drag_text_timeline("first", 0.5, 0.0);
+        rt.state.editor_commit_drag();
+        let edits = rt.state.edits.as_ref().unwrap();
+        assert_eq!(edits.texts[0].layer, 0, "moving in time never changes layers");
+        assert!((edits.texts[0].start - 0.5).abs() < 1e-6);
+
+        rt.state.editor_begin_text_timeline("second");
+        rt.state.editor_drag_text_timeline("second", 0.0, 42.0);
+        rt.state.editor_commit_drag();
+        let edits = rt.state.edits.as_ref().unwrap();
+        assert_eq!(edits.texts[1].layer, 2, "vertical drag moves the clip one layer");
+        assert!((edits.texts[1].start - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn deleting_a_middle_overlay_compacts_empty_lanes() {
+        let mut state = sample_editor();
+        state.editor_seek(6.0);
+        for _ in 0..3 {
+            state.editor_add_text_style(0);
+        }
+        let layers: Vec<u16> =
+            state.edits.as_ref().unwrap().texts.iter().map(|text| text.layer).collect();
+        assert_eq!(layers, vec![0, 1, 2, 3]);
+        let removed = state.edits.as_ref().unwrap().texts[2].id.clone();
+        state.editor_delete_text(&removed);
+        let layers: Vec<u16> =
+            state.edits.as_ref().unwrap().texts.iter().map(|text| text.layer).collect();
+        assert_eq!(layers, vec![0, 1, 2], "remaining overlays close the empty middle lane");
+    }
+
+    #[test]
+    fn editor_detaches_audio_and_edits_clips_independently_of_video() {
+        let (mut state, _actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Editor;
+        state.clips = sample_clips();
+        let prepared = sample_prepared(&state.clips[0]);
+        state.selected_clip = Some(prepared.clip_id.clone());
+        let mut edits = laqtah_media::edits::initial(&prepared);
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        state.edits = Some(edits);
+        state.prepared = Some(prepared);
+        let mut rt = Runtime::new(state, view::view, (1280.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(
+            rt.find("editor-audio-detach").is_none(),
+            "detaching audio lives in the inspector, not the timeline toolbar"
+        );
+
+        rt.state.editor_select_segment(0);
+        rt.invalidate();
+        rt.frame(0.0);
+        click(&mut rt, "editor-inspector-tab-audio");
+        assert!(
+            rt.find("editor-audio-lane-1").is_none(),
+            "linked audio is hidden on the timeline before detaching"
+        );
+        click(&mut rt, "editor-segment-detach-audio");
+        let edits = rt.state.edits.as_ref().unwrap();
+        assert!(edits.audio_detached);
+        assert_eq!(edits.audio_clips.len(), 2, "one clip per prepared track");
+        let track1 = edits.audio_clips.iter().find(|clip| clip.stream_index == 1).unwrap().clone();
+        assert!(rt.find("editor-audio-lane-1").is_some());
+        assert!(rt.find(&format!("editor-audio-clip-{}", track1.id)).is_some());
+        assert!(
+            rt.find("editor-audio-lane-header-1").is_none(),
+            "detached clips carry their own headers instead of a lane header"
+        );
+
+        rt.state.editor_select_audio_clip(track1.id.clone());
+        rt.state.editor_seek(10.0);
+        rt.state.editor_split();
+        let edits = rt.state.edits.as_ref().unwrap();
+        assert_eq!(edits.spans().len(), 1, "video stays one unbroken span");
+        assert_eq!(edits.audio_clips.len(), 3, "only the selected audio clip splits");
+        let left = edits.audio_clips.iter().find(|clip| clip.id == track1.id).unwrap().clone();
+        assert!((left.end - 10.0).abs() < 1e-6);
+
+        rt.state.editor_begin_audio_drag(&track1.id, crate::editor::AudioDragEdge::End);
+        rt.state.editor_drag_audio(&track1.id, crate::editor::AudioDragEdge::End, -2.0);
+        rt.state.editor_commit_drag();
+        let edits = rt.state.edits.as_ref().unwrap();
+        let left = edits.audio_clips.iter().find(|clip| clip.id == track1.id).unwrap();
+        assert!((left.end - 8.0).abs() < 1e-6);
+        assert!((left.source_end - 8.0).abs() < 1e-6);
+        assert_eq!(edits.spans().len(), 1, "trimming audio does not cut video");
+        assert!((edits.spans()[0].end - 48.0).abs() < 1e-6);
+
+        let right_id = edits
+            .audio_clips
+            .iter()
+            .find(|clip| clip.stream_index == 1 && clip.id != track1.id)
+            .unwrap()
+            .id
+            .clone();
+        rt.state.editor_ripple_delete_audio_clip(&track1.id);
+        let edits = rt.state.edits.as_ref().unwrap();
+        let right = edits.audio_clips.iter().find(|clip| clip.id == right_id).unwrap();
+        assert!((right.start - 2.0).abs() < 1e-6, "later audio on the track closes the gap");
+        assert_eq!(edits.spans().len(), 1);
+        assert!((edits.spans()[0].end - 48.0).abs() < 1e-6);
+        laqtah_media::edits::validate(edits, 48.0, &[1, 2]).unwrap();
     }
 
     fn library_clip(

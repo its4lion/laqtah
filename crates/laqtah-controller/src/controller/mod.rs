@@ -129,6 +129,23 @@ fn wait_for_media_slot<'media>(
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+/// Resolves the primary recording followed by every extra source referenced by `model`.
+fn timeline_export_inputs(
+    library: &Library,
+    primary: &Path,
+    model: &EditModel,
+) -> Result<Vec<PathBuf>> {
+    let mut inputs = vec![primary.to_path_buf()];
+    for source_id in &model.sources {
+        let path = library.find(source_id).or_else(|error| {
+            let path = PathBuf::from(source_id);
+            if path.is_absolute() && path.is_file() { Ok(path) } else { Err(error) }
+        })?;
+        inputs.push(path);
+    }
+    Ok(inputs)
+}
+
 pub struct Controller {
     engine: SyncSender<engine::Request>,
     state: Arc<Mutex<CaptureState>>,
@@ -465,8 +482,8 @@ impl Controller {
         stream: &mut W,
     ) -> Result<()> {
         let mut line = String::new();
-        reader.by_ref().take(65537).read_line(&mut line)?;
-        let reply = if line.len() > 65536 || !line.ends_with('\n') {
+        reader.by_ref().take((MAX_IPC_LINE_BYTES + 1) as u64).read_line(&mut line)?;
+        let reply = if line.len() > MAX_IPC_LINE_BYTES || !line.ends_with('\n') {
             Reply::Error { message: "Request is too large or incomplete".into() }
         } else {
             match serde_json::from_str::<serde_json::Value>(&line) {
@@ -509,6 +526,7 @@ impl Controller {
                 | Command::StopCapture
                 | Command::SaveClip { .. }
                 | Command::ExportClip { .. }
+                | Command::ExportProject { .. }
                 | Command::SaveClipCopy { .. }
                 | Command::UpdateClipTrim { .. }
                 | Command::ExportMontage { .. }
@@ -719,21 +737,31 @@ impl Controller {
             }
             Command::OpenClip { clip_id } => {
                 let _guard = self.begin_media(MEDIA_WAIT, "A media job is already running")?;
-                let sources: Vec<(String, AudioSourceKind)> = capabilities::capabilities()?
-                    .audio_sources
-                    .into_iter()
-                    .map(|source| (source.id, source.kind))
-                    .collect();
                 let path = self.library()?.find(&clip_id)?;
                 Ok(Reply::ClipPrepared {
-                    clip: editor::prepare_cancellable(&path, &clip_id, &sources, &self.cancel)?,
+                    clip: editor::prepare_cancellable(&path, &clip_id, &self.cancel)?,
                 })
             }
             Command::PrepareClipPlayback { clip_id } => {
                 let _guard = self.begin_media(MEDIA_WAIT, "A media job is already running")?;
-                let path = self.library()?.find(&clip_id)?;
+                let library = self.library()?;
+                let path = library.find(&clip_id).or_else(|error| {
+                    let path = PathBuf::from(&clip_id);
+                    if path.is_absolute() && path.is_file() { Ok(path) } else { Err(error) }
+                })?;
                 Ok(Reply::ClipPlayback {
                     clip: editor::prepare_playback(&path, &clip_id, &self.cancel)?,
+                })
+            }
+            Command::PrepareEditorSource { clip_id } => {
+                let _guard = self.begin_media(MEDIA_WAIT, "A media job is already running")?;
+                let library = self.library()?;
+                let path = library.find(&clip_id).or_else(|error| {
+                    let path = PathBuf::from(&clip_id);
+                    if path.is_absolute() && path.is_file() { Ok(path) } else { Err(error) }
+                })?;
+                Ok(Reply::ClipPrepared {
+                    clip: editor::prepare_cancellable(&path, &clip_id, &self.cancel)?,
                 })
             }
             Command::ExportClip { edits } => {
@@ -741,15 +769,18 @@ impl Controller {
                 *self.job.lock().map_err(|_| anyhow::anyhow!("Job unavailable"))? =
                     JobStatus { running: true, ..JobStatus::default() };
                 let result = (|| {
-                    let path = self.library()?.find(&edits.clip_id)?;
+                    let library = self.library()?;
+                    let (path, _) = library.locate(&edits.clip_id)?;
                     let folder = path.parent().context("Missing folder")?.join("Exports");
                     std::fs::create_dir_all(&folder)?;
                     let dest =
                         folder.join(format!("{}-export.mp4", laqtah_media::library::new_clip_id()));
-                    let seconds = editor::export_cancellable(
+                    let inputs = timeline_export_inputs(&library, &path, &edits)?;
+                    let seconds = laqtah_media::editor::export_timeline_cancellable(
                         &laqtah_media::tools::ffmpeg(),
-                        &path,
+                        &inputs,
                         &edits,
+                        &ExportOptions::default(),
                         &dest,
                         self.cancel.clone(),
                         |p| {
@@ -774,6 +805,122 @@ impl Controller {
                     }
                 }
             }
+            Command::ExportProject { edits, options } => {
+                use laqtah_contract::{ExportDestination, ExportFormat};
+                let _guard = self.begin_media(MEDIA_WAIT, "A media job is already running")?;
+                *self.job.lock().map_err(|_| anyhow::anyhow!("Job unavailable"))? =
+                    JobStatus { running: true, ..JobStatus::default() };
+                let result: Result<Reply> = (|| {
+                    if options.destination == ExportDestination::Library
+                        && options.format != ExportFormat::Mp4
+                    {
+                        anyhow::bail!("GIF exports are saved to an Exports folder");
+                    }
+                    let library = self.library()?;
+                    let (source, original) = library.locate(&edits.clip_id)?;
+                    let mut inputs = vec![source.clone()];
+                    for source_id in &edits.sources {
+                        let path = library.find(source_id).or_else(|error| {
+                            let path = PathBuf::from(source_id);
+                            if path.is_absolute() && path.is_file() { Ok(path) } else { Err(error) }
+                        })?;
+                        inputs.push(path);
+                    }
+                    let report = |p: f64| {
+                        if let Ok(mut job) = self.job.lock() {
+                            job.progress = p;
+                        }
+                    };
+                    match options.destination {
+                        ExportDestination::Library => {
+                            let dest = library::trimmed_copy_destination(&source)?;
+                            laqtah_media::editor::export_timeline_cancellable(
+                                &laqtah_media::tools::ffmpeg(),
+                                &inputs,
+                                &edits,
+                                &options,
+                                &dest,
+                                self.cancel.clone(),
+                                report,
+                            )?;
+                            let info = match laqtah_media::media::probe(
+                                &laqtah_media::tools::ffprobe(),
+                                &dest,
+                            ) {
+                                Ok(info) => info,
+                                Err(error) => {
+                                    let _ = std::fs::remove_file(&dest);
+                                    return Err(error);
+                                }
+                            };
+                            let clip_id = library::new_clip_id();
+                            let mut metadata = library::metadata_for(
+                                &clip_id,
+                                &info,
+                                &[],
+                                original.game.as_deref(),
+                            );
+                            metadata.created_at_unix = original.created_at_unix;
+                            if metadata.audio_tracks.len() == 1 {
+                                metadata.audio_tracks[0].label = "Mixed audio".into();
+                            }
+                            if let Err(error) = library.write_metadata(&dest, &metadata) {
+                                let _ = std::fs::remove_file(&dest);
+                                return Err(error);
+                            }
+                            let clip = library
+                                .scan()?
+                                .into_iter()
+                                .find(|clip| clip.clip_id == clip_id)
+                                .context("The new clip was not found in the library")?;
+                            Ok(Reply::ClipCreated { clip })
+                        }
+                        ExportDestination::ExportsFolder => {
+                            let folder =
+                                source.parent().context("Missing clip folder")?.join("Exports");
+                            std::fs::create_dir_all(&folder)?;
+                            let dest = folder.join(format!(
+                                "{}-export.{}",
+                                laqtah_media::library::new_clip_id(),
+                                options.format.extension()
+                            ));
+                            let seconds = laqtah_media::editor::export_timeline_cancellable(
+                                &laqtah_media::tools::ffmpeg(),
+                                &inputs,
+                                &edits,
+                                &options,
+                                &dest,
+                                self.cancel.clone(),
+                                report,
+                            )?;
+                            Ok(Reply::Exported {
+                                path: dest.to_string_lossy().to_string(),
+                                duration_seconds: seconds,
+                            })
+                        }
+                    }
+                })();
+                let mut job = self.job.lock().map_err(|_| anyhow::anyhow!("Job unavailable"))?;
+                job.running = false;
+                match result {
+                    Ok(reply) => {
+                        match &reply {
+                            Reply::Exported { path, .. }
+                            | Reply::ClipCreated {
+                                clip: laqtah_contract::ClipSummary { path, .. },
+                            } => {
+                                job.output = Some(path.clone());
+                            }
+                            _ => {}
+                        }
+                        Ok(reply)
+                    }
+                    Err(e) => {
+                        job.error = Some(format!("{e:#}"));
+                        Err(e)
+                    }
+                }
+            }
             Command::SaveClipCopy { edits } => {
                 let _guard = self.begin_media(MEDIA_WAIT, "A media job is already running")?;
                 *self.job.lock().map_err(|_| anyhow::anyhow!("Job unavailable"))? =
@@ -782,10 +929,12 @@ impl Controller {
                     let library = self.library()?;
                     let (source, original) = library.locate(&edits.clip_id)?;
                     let dest = library::trimmed_copy_destination(&source)?;
-                    editor::export_cancellable(
+                    let inputs = timeline_export_inputs(&library, &source, &edits)?;
+                    laqtah_media::editor::export_timeline_cancellable(
                         &laqtah_media::tools::ffmpeg(),
-                        &source,
+                        &inputs,
                         &edits,
+                        &ExportOptions::default(),
                         &dest,
                         self.cancel.clone(),
                         |p| {
@@ -838,10 +987,12 @@ impl Controller {
                     let work = laqtah_media::catalog::Catalog::dir(library.root()).join("tmp");
                     std::fs::create_dir_all(&work)?;
                     let temp = work.join(format!("{}.trim.mp4", library::new_clip_id()));
-                    if let Err(error) = editor::export_cancellable(
+                    let inputs = timeline_export_inputs(&library, &source, &edits)?;
+                    if let Err(error) = laqtah_media::editor::export_timeline_cancellable(
                         &laqtah_media::tools::ffmpeg(),
-                        &source,
+                        &inputs,
                         &edits,
+                        &ExportOptions::default(),
                         &temp,
                         self.cancel.clone(),
                         |p| {
@@ -892,6 +1043,7 @@ impl Controller {
                     }
                     let _ = std::fs::remove_file(&backup);
                     laqtah_media::edits::remove(library.root(), &edits.clip_id);
+                    laqtah_media::edits::remove_drafts_for_clip(library.root(), &edits.clip_id);
                     for cover in library::covers_of(&source, &edits.clip_id) {
                         let _ = std::fs::remove_file(cover);
                     }

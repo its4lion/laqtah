@@ -136,21 +136,15 @@ fn a_montage_refuses_different_shapes() {
     assert!(other.exists());
 }
 
-/// The ducking preset exports a clean, single-track file like every other edit.
+/// The editor keeps the recorded audio tracks and mixes them into one export track.
 #[test]
-fn the_ducking_preset_exports_one_track_that_matches_the_trim() {
+fn the_original_audio_tracks_export_as_one_mixed_track() {
     let f = Fixture::new();
-    let clip = editor::prepare(&f.video, &new_clip_id(), &[]).unwrap();
+    let clip = editor::prepare(&f.video, &new_clip_id()).unwrap();
     let mut model = edits::initial(&clip);
     model.trim_start = 1.0;
     model.trim_end = 3.0;
-    model.duck_under_mic = true;
-    // In the fixture the second track stands in for the microphone; the first is the key.
-    let key = clip.tracks.first().map(|track| track.stream_index).unwrap_or(0);
-    let mic = clip.tracks.last().map(|track| track.stream_index).unwrap_or(0);
-    model.duck_stream_index = mic;
-    let _ = key;
-    let dest = f.root.join("ducked.mp4");
+    let dest = f.root.join("mixed.mp4");
     let seconds = editor::export("ffmpeg", &f.video, &model, &dest).unwrap();
     assert!((seconds - 2.0).abs() < 0.4, "the trim kept {seconds:.2}s");
     let probed = laqtah_media::media::probe("ffprobe", &dest).unwrap();
@@ -197,23 +191,19 @@ fn a_compatibility_mix_is_not_edited_or_exported_twice() {
     metadata.audio_tracks[0].is_combined = true;
     Library::new(&f.root).write_metadata(&recording, &metadata).unwrap();
     let original = std::fs::read(&recording).unwrap();
-    let clip = editor::prepare(&recording, &metadata.clip_id, &[]).unwrap();
+    let clip = editor::prepare(&recording, &metadata.clip_id).unwrap();
     assert_eq!(clip.tracks.iter().map(|track| track.stream_index).collect::<Vec<_>>(), [2, 3]);
     let mut model = edits::initial(&clip);
     model.trim_start = 0.5;
     model.trim_end = 2.5;
-    model.tracks[0].gain_db = -6.0;
     model.tracks[1].muted = true;
     let export = f.root.join("mixed-export.mp4");
     editor::export("ffmpeg", &recording, &model, &export).unwrap();
     let wav = f.root.join("export.wav");
     editor::extract_track("ffmpeg", &export, 1, &wav).unwrap();
     let ratio = rms(&wav) / rms(std::path::Path::new(&clip.tracks[0].audio_path));
-    assert!(
-        (ratio - 10f64.powf(-6.0 / 20.0)).abs() < 0.04,
-        "Compatibility mix leaked into export: {ratio}"
-    );
-    model.tracks.push(TrackEdit { stream_index: 1, gain_db: 0.0, muted: false });
+    assert!((ratio - 1.0).abs() < 0.12, "Compatibility mix leaked into export: {ratio}");
+    model.tracks.push(TrackEdit::neutral(1));
     assert!(editor::export("ffmpeg", &recording, &model, &f.root.join("bad.mp4")).is_err());
     assert_eq!(std::fs::read(&recording).unwrap(), original);
     let montage = f.root.join("montage-with-mix.mp4");
@@ -225,7 +215,7 @@ fn a_compatibility_mix_is_not_edited_or_exported_twice() {
         |_| {},
     )
     .unwrap();
-    assert_eq!(editor::prepare(&montage, &new_clip_id(), &[]).unwrap().tracks.len(), 2);
+    assert_eq!(editor::prepare(&montage, &new_clip_id()).unwrap().tracks.len(), 2);
 }
 
 #[test]
@@ -236,18 +226,14 @@ fn real_native_prepare_seek_mix_and_export_preserve_the_original() {
     let viewer = editor::prepare_playback(&f.video, &clip_id, &AtomicBool::new(false)).unwrap();
     assert_eq!(viewer.tracks.len(), 2);
     for track in &viewer.tracks {
-        assert!(track.peaks.is_empty());
         let wav = std::path::Path::new(&track.audio_path);
         assert!(wav.is_file());
-        assert!(!wav.with_extension("peaks.json").exists());
     }
-    let clip = editor::prepare(&f.video, &clip_id, &[]).unwrap();
+    let clip = editor::prepare(&f.video, &clip_id).unwrap();
     assert_eq!(clip.tracks.len(), 2);
     for (viewer_track, editor_track) in viewer.tracks.iter().zip(&clip.tracks) {
         assert_eq!(viewer_track.audio_path, editor_track.audio_path);
-        assert!(!editor_track.peaks.is_empty());
     }
-    assert!(!clip.tracks[0].peaks.is_empty());
     let frame = playback::decode_frame("ffmpeg", &f.video, 1.0).unwrap();
     assert_eq!(frame.rgba.len(), 320 * 180 * 4);
     let preview = laqtah_ui::preview::Preview::open(viewer.clone(), edits::initial(&viewer));
@@ -267,7 +253,6 @@ fn real_native_prepare_seek_mix_and_export_preserve_the_original() {
     let mut model = edits::initial(&clip);
     model.trim_start = 0.5;
     model.trim_end = 2.5;
-    model.tracks[0].gain_db = -6.0;
     model.tracks[1].muted = true;
     let export = f.root.join("Export.mp4");
     let duration = editor::export("ffmpeg", &f.video, &model, &export).unwrap();
@@ -275,7 +260,7 @@ fn real_native_prepare_seek_mix_and_export_preserve_the_original() {
     let out_wav = f.root.join("mix.wav");
     editor::extract_track("ffmpeg", &export, 1, &out_wav).unwrap();
     let ratio = rms(&out_wav) / rms(std::path::Path::new(&clip.tracks[0].audio_path));
-    assert!((ratio - 10f64.powf(-6.0 / 20.0)).abs() < 0.04, "Gain ratio: {ratio}");
+    assert!((ratio - 1.0).abs() < 0.12, "Kept track ratio: {ratio}");
     assert_eq!(std::fs::read(&f.video).unwrap(), original);
     assert!(
         editor::export("ffmpeg", &f.video, &model, &export).is_err(),
@@ -286,7 +271,7 @@ fn real_native_prepare_seek_mix_and_export_preserve_the_original() {
 fn muted_export_is_silent_and_cancel_keeps_originals() {
     let f = Fixture::new();
     let original = std::fs::read(&f.video).unwrap();
-    let clip = editor::prepare(&f.video, &new_clip_id(), &[]).unwrap();
+    let clip = editor::prepare(&f.video, &new_clip_id()).unwrap();
     let mut model = edits::initial(&clip);
     model.trim_end = 1.0;
     for t in &mut model.tracks {
@@ -321,17 +306,21 @@ fn malformed_edits_and_outside_library_paths_are_rejected() {
         clip_id: "test".into(),
         trim_start: f64::NAN,
         trim_end: 1.0,
-        tracks: streams
-            .iter()
-            .map(|i| TrackEdit { stream_index: *i, gain_db: 0.0, muted: false })
-            .collect(),
-        duck_under_mic: false,
-        duck_stream_index: 0,
+        tracks: streams.iter().map(|i| TrackEdit::neutral(*i)).collect(),
         version: 1,
+        segments: Vec::new(),
+        sources: Vec::new(),
+        settings: Default::default(),
+        texts: Vec::new(),
+        graphics: Vec::new(),
+        captions: Vec::new(),
+        markers: Vec::new(),
+        audio_detached: false,
+        audio_clips: Vec::new(),
     };
     assert!(edits::validate(&model, 4.0, &streams).is_err());
     model.trim_start = 0.0;
-    model.tracks[0].gain_db = f64::INFINITY;
+    model.tracks.pop();
     assert!(edits::validate(&model, 4.0, &streams).is_err());
     let root = f.root.join("Library");
     std::fs::create_dir(&root).unwrap();

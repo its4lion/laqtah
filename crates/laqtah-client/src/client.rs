@@ -5,7 +5,7 @@
 
 use crate::{default_socket_path, parse_reply};
 use anyhow::{Context, Result, bail};
-use laqtah_contract::{Command, Event, Reply};
+use laqtah_contract::{Command, Event, MAX_IPC_LINE_BYTES, Reply};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -51,8 +51,9 @@ impl ControllerClient {
         loop {
             let mut line = String::new();
             use std::io::Read;
-            let read = self.reader.by_ref().take(16 * 1024 * 1024 + 1).read_line(&mut line)?;
-            if line.len() > 16 * 1024 * 1024 || !line.ends_with('\n') {
+            let read =
+                self.reader.by_ref().take((MAX_IPC_LINE_BYTES + 1) as u64).read_line(&mut line)?;
+            if line.len() > MAX_IPC_LINE_BYTES || !line.ends_with('\n') {
                 bail!("Controller reply is too large or incomplete");
             }
             if read == 0 {

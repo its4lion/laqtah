@@ -4,6 +4,7 @@
 //! (active capture, resume flag, updater timestamps) lives in `state.json` under the state dir.
 
 use crate::appearance::AppearancePreferences;
+use crate::editor_layout::EditorLayoutPreferences;
 use crate::onboarding::OnboardingRecord;
 use crate::storage;
 use anyhow::{Context, Result};
@@ -127,6 +128,7 @@ pub struct FileConfig {
     pub library: LibraryPreferences,
     pub shortcuts: ShortcutsPreferences,
     pub appearance: AppearancePreferences,
+    pub editor_layout: EditorLayoutPreferences,
     pub updater: UpdaterPreferences,
     pub onboarding: OnboardingRecord,
 }
@@ -240,6 +242,8 @@ mod tests {
         config.updater.channel = UpdateChannel::Dev;
         config.updater.enabled = true;
         config.appearance.theme = crate::appearance::ThemeChoice::Neutral;
+        config.editor_layout.assets_width = 400.0;
+        config.editor_layout.timeline_height = 340.0;
         config.onboarding = OnboardingRecord { completed: true, ..Default::default() };
         save_to(&config, &root).unwrap();
         let raw = std::fs::read_to_string(path(&root)).unwrap();

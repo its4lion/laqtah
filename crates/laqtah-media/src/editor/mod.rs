@@ -1,12 +1,12 @@
-//! Cached audio/peaks and safe mixed exports. The same alignment and mix rules drive preview.
+//! Cached preparation audio and safe timeline exports. The same alignment rules drive preview.
+mod project;
+pub use project::{export_project_cancellable, export_timeline_cancellable};
+
 use crate::library;
-use crate::{
-    edits, media,
-    pcm::{Pcm, RATE},
-};
+use crate::{edits, media, pcm::RATE};
 use anyhow::{Context, Result, bail};
 pub use laqtah_contract::ProbeSummary;
-use laqtah_contract::{EditModel, PreparedClip, PreparedTrack, TrackEdit};
+use laqtah_contract::{EditModel, PreparedClip, PreparedTrack};
 use laqtah_storage::storage;
 use std::{
     path::{Path, PathBuf},
@@ -17,9 +17,6 @@ use std::{
     },
     time::Duration,
 };
-pub const TRACK_SAMPLE_RATE: u32 = RATE;
-pub const PEAKS_PER_SECOND: f32 = 100.0;
-
 pub fn probe_summary(path: &Path) -> Result<ProbeSummary> {
     let info = media::probe(&crate::tools::ffprobe(), path)?;
     let video = info.streams.iter().find(|s| s.codec_type == "video").context("No video stream")?;
@@ -121,81 +118,116 @@ fn extract_track_cancellable(
     }
     Ok(())
 }
-pub fn peaks(wav: &Path, rate: f32) -> Result<Vec<[f32; 2]>> {
-    peaks_cancellable(wav, rate, &AtomicBool::new(false))
-}
-fn peaks_cancellable(wav: &Path, rate: f32, cancel: &AtomicBool) -> Result<Vec<[f32; 2]>> {
-    if !rate.is_finite() || !(1.0..=200.0).contains(&rate) {
-        bail!("Invalid peak resolution");
+/// Waveform overview resolution: one bucket per millisecond, capped at 20k buckets (160 KB per
+/// envelope at the cap). Zooming resamples these cached buckets in memory; it never re-decodes
+/// the track, and the resolution stays detailed on long clips instead of sharing 1024 buckets
+/// across the entire duration.
+const WAVEFORM_BUCKETS_PER_SECOND: f64 = 1_000.0;
+const MAX_WAVEFORM_BUCKETS: usize = 20_000;
+
+/// Downsamples a prepared WAV track into signed min/max and RMS envelopes for the timeline.
+///
+/// Values stay full-scale amplitudes (0..1 relative to digital full scale), never normalized
+/// per track: dividing a track by its own peak turns an effectively silent noise floor into a
+/// full-height waveform and hides how quiet one track is next to another. `min` and `max` start
+/// at zero, like DAW peak views, so a bucket covering only one half of a wave still draws from
+/// the baseline. RMS is accumulated in the energy domain from the loudest channel of each frame,
+/// so hard-panned material reads at full strength and reductions combine by energy.
+pub fn analyze_waveform(path: &Path) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let Ok(mut pcm) = crate::pcm::Pcm::open(path) else {
+        return (vec![0.0], vec![0.0], vec![0.0]);
+    };
+    if pcm.frames == 0 {
+        return (vec![0.0], vec![0.0], vec![0.0]);
     }
-    let mut pcm = Pcm::open(wav)?;
-    let bucket = (RATE as f32 / rate).round() as usize;
-    let mut result = Vec::new();
-    let mut frame = 0;
+    let seconds = pcm.frames as f64 / f64::from(RATE);
+    let buckets =
+        ((seconds * WAVEFORM_BUCKETS_PER_SECOND).ceil() as usize).clamp(1, MAX_WAVEFORM_BUCKETS);
+    let mut mins = vec![0.0_f32; buckets];
+    let mut maxs = vec![0.0_f32; buckets];
+    let mut energy = vec![0.0_f64; buckets];
+    let mut counts = vec![0_u32; buckets];
+    let mut frame = 0_u64;
     while frame < pcm.frames {
-        if cancel.load(Ordering::SeqCst) {
-            bail!("Audio preparation cancelled");
-        }
-        let data = pcm.read(frame, bucket * 64)?;
-        if data.is_empty() {
+        let Ok(chunk) = pcm.read(frame, 8192) else { break };
+        if chunk.is_empty() {
             break;
         }
-        for block in data.chunks(bucket) {
-            let mut lo = 0.0_f32;
-            let mut hi = 0.0_f32;
-            for pair in block {
-                for sample in pair {
-                    lo = lo.min(*sample);
-                    hi = hi.max(*sample);
-                }
+        for (offset, sample) in chunk.iter().enumerate() {
+            let index =
+                ((frame + offset as u64) as u128 * buckets as u128 / pcm.frames as u128) as usize;
+            let bucket = index.min(buckets - 1);
+            let left = f64::from(sample[0]).clamp(-1.0, 1.0) as f32;
+            let right = f64::from(sample[1]).clamp(-1.0, 1.0) as f32;
+            let low = left.min(right);
+            let high = left.max(right);
+            if low < mins[bucket] {
+                mins[bucket] = low;
             }
-            result.push([lo, hi]);
+            if high > maxs[bucket] {
+                maxs[bucket] = high;
+            }
+            let loudest = f64::from(left.abs().max(right.abs()));
+            energy[bucket] += loudest * loudest;
+            counts[bucket] = counts[bucket].saturating_add(1);
         }
-        frame += data.len() as u64;
+        frame += chunk.len() as u64;
     }
-    Ok(result)
-}
-pub fn prepare(
-    path: &Path,
-    id: &str,
-    sources: &[(String, laqtah_contract::AudioSourceKind)],
-) -> Result<PreparedClip> {
-    prepare_cancellable(path, id, sources, &AtomicBool::new(false))
-}
-pub fn prepare_cancellable(
-    path: &Path,
-    id: &str,
-    sources: &[(String, laqtah_contract::AudioSourceKind)],
-    cancel: &AtomicBool,
-) -> Result<PreparedClip> {
-    prepare_media(path, id, sources, true, cancel)
+    let max_peak =
+        maxs.iter().copied().chain(mins.iter().map(|value| -value)).fold(0.0_f32, f32::max);
+    if max_peak <= 1e-5 {
+        return (vec![0.0; buckets], vec![0.0; buckets], vec![0.0; buckets]);
+    }
+    let mut rms = vec![0.0_f32; buckets];
+    for ((((min, max), rms_value), &sum), &count) in mins
+        .iter_mut()
+        .zip(maxs.iter_mut())
+        .zip(rms.iter_mut())
+        .zip(energy.iter())
+        .zip(counts.iter())
+    {
+        *min = (*min).clamp(-1.0, 0.0);
+        *max = (*max).clamp(0.0, 1.0);
+        let peak = (-*min).max(*max);
+        *rms_value = if count > 0 {
+            let mean_square = sum / f64::from(count);
+            (mean_square.sqrt() as f32).min(peak).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+    (mins, maxs, rms)
 }
 
-/// Prepares playback tracks without generating editor waveforms or a thumbnail.
+pub fn prepare(path: &Path, id: &str) -> Result<PreparedClip> {
+    prepare_cancellable(path, id, &AtomicBool::new(false))
+}
+pub fn prepare_cancellable(path: &Path, id: &str, cancel: &AtomicBool) -> Result<PreparedClip> {
+    prepare_media(path, id, cancel, true)
+}
+
+/// The prepared viewer playback tracks now also include cached waveform peaks.
 pub fn prepare_playback(path: &Path, id: &str, cancel: &AtomicBool) -> Result<PreparedClip> {
-    prepare_media(path, id, &[], false, cancel)
+    prepare_media(path, id, cancel, true)
 }
 
 fn prepare_media(
     path: &Path,
     id: &str,
-    sources: &[(String, laqtah_contract::AudioSourceKind)],
-    waveforms: bool,
     cancel: &AtomicBool,
+    with_peaks: bool,
 ) -> Result<PreparedClip> {
     let info = media::probe_cancellable(&crate::tools::ffprobe(), path, cancel)?;
     let video = info.streams.iter().find(|s| s.codec_type == "video").context("No video stream")?;
     if !info.duration_seconds.is_finite() || info.duration_seconds <= 0.0 {
         bail!("Invalid recording duration");
     }
-    if waveforms && info.duration_seconds > 3600.0 {
-        bail!("The quick editor supports recordings up to one hour");
-    }
-    let metadata = std::fs::metadata(path)?;
+    let clip_metadata = library::Library::read_metadata(path);
+    let file_metadata = std::fs::metadata(path)?;
     let stamp = format!(
         "{}-{}",
-        metadata.len(),
-        metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        file_metadata.len(),
+        file_metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos()
     );
     // IDs are not paths. Hash arbitrary imported IDs before using them in a cache path.
     let hash = id
@@ -224,51 +256,34 @@ fn prepare_media(
                 }
             }
         }
-        let peaks_path = folder.join(format!("{}.peaks.json", audio.index));
-        let peak_rate = (32000.0 / info.duration_seconds as f32).clamp(1.0, PEAKS_PER_SECOND);
-        let values = if waveforms {
-            match storage::read_json(&peaks_path) {
-                Ok(p) => p,
-                Err(_) => {
-                    let p = peaks_cancellable(&wav, peak_rate, cancel)?;
-                    storage::write_json(&peaks_path, &p)?;
-                    p
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        // The sidecar names the source that was recorded into this track; the kinds are
-        // what the engine reported, so the editor can tell a microphone from a loopback.
-        let known_sources = library::Library::read_metadata(path);
-        let track_source = |index: u32| -> Option<laqtah_contract::AudioSourceKind> {
-            let sidecar = known_sources.as_ref()?;
-            let source_id = sidecar
-                .audio_tracks
-                .iter()
-                .find(|track| track.stream_index == index && !track.is_combined)?
-                .source_id
-                .clone()?;
-            sources.iter().find(|(known, _)| *known == source_id).map(|(_, kind)| *kind)
-        };
+        let (min, max, rms) =
+            if with_peaks { analyze_waveform(&wav) } else { (Vec::new(), Vec::new(), Vec::new()) };
+        let label = clip_metadata
+            .as_ref()
+            .and_then(|metadata| {
+                metadata.audio_tracks.iter().find(|track| track.stream_index == audio.index)
+            })
+            .map(|track| library::audio_track_label(&track.label))
+            .filter(|label| !label.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                audio
+                    .title
+                    .as_deref()
+                    .map(library::audio_track_label)
+                    .filter(|label| !label.trim().is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| format!("Audio {}", audio.index));
         tracks.push(PreparedTrack {
             stream_index: audio.index,
-            label: audio
-                .title
-                .as_deref()
-                .map(library::audio_track_label)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("Audio {}", audio.index)),
+            label,
             audio_path: wav.to_string_lossy().into(),
-            peaks: values,
-            peaks_per_second: peak_rate,
             duration_seconds: info.duration_seconds,
-            source_kind: track_source(audio.index),
+            min,
+            max,
+            rms,
         });
-    }
-    let thumb = folder.join("thumbnail.png");
-    if waveforms && !thumb.exists() {
-        let _ = frame_cancellable(&crate::tools::ffmpeg(), path, 0.0, &thumb, 320, cancel);
     }
     Ok(PreparedClip {
         clip_id: id.into(),
@@ -307,48 +322,19 @@ pub fn export_cancellable(
         "[0:v:0]trim=start={:.9}:end={:.9},setpts=PTS-STARTPTS[v];",
         model.trim_start, model.trim_end
     );
-    // The ducking preset: while the microphone is loud, the game audio is pressed by the
-    // mic through a key-driven compressor, and both are mixed again afterwards. The mix
-    // below only ducks when a real key exists and something is left to duck.
-    let duck = model.duck_under_mic
-        && model.duck_stream_index != 0
-        && model
-            .tracks
-            .iter()
-            .any(|track| track.stream_index == model.duck_stream_index && !track.muted)
-        && model
-            .tracks
-            .iter()
-            .any(|track| track.stream_index != model.duck_stream_index && !track.muted);
     let mut count = 0;
     let mut inputs = String::new();
-    let mut key_written = false;
     for track in &model.tracks {
         if track.muted {
             continue;
         }
-        if duck && track.stream_index == model.duck_stream_index {
-            if !key_written {
-                filter.push_str(&format!(
-                    "[0:{}]{},atrim=start={:.9}:end={:.9},asetpts=PTS-STARTPTS,volume={}dB[mica];",
-                    track.stream_index,
-                    alignment(&info, track.stream_index)?,
-                    model.trim_start,
-                    model.trim_end,
-                    track.gain_db
-                ));
-                filter.push_str("[mica]asplit=2[mickey][micmix];");
-                key_written = true;
-            }
-            continue;
-        }
         filter.push_str(&format!(
-            "[0:{}]{},atrim=start={:.9}:end={:.9},asetpts=PTS-STARTPTS,volume={}dB[a{count}];",
+            "[0:{}]{},atrim=start={:.9}:end={:.9},asetpts=PTS-STARTPTS{}[a{count}];",
             track.stream_index,
             alignment(&info, track.stream_index)?,
             model.trim_start,
             model.trim_end,
-            track.gain_db
+            project::track_audio_filters(Some(track), 0.0)
         ));
         inputs.push_str(&format!("[a{count}]"));
         count += 1;
@@ -358,14 +344,6 @@ pub fn export_cancellable(
             "anullsrc=r={RATE}:cl=stereo,atrim=duration={:.9}[mix]",
             model.duration()
         ));
-    } else if key_written {
-        filter.push_str(&format!(
-            "{inputs}amix=inputs={count}:normalize=0:duration=longest:dropout_transition=0[game];"
-        ));
-        filter.push_str(
-            "[game][mickey]sidechaincompress=threshold=0.025:ratio=12:attack=8:release=350[ducked];",
-        );
-        filter.push_str("[ducked][micmix]amix=inputs=2:normalize=0:duration=longest:dropout_transition=0,aeval='clip(val(0),-1,1)|clip(val(1),-1,1)',aformat=channel_layouts=stereo[mix]");
     } else {
         filter.push_str(&format!("{inputs}amix=inputs={count}:normalize=0:duration=longest:dropout_transition=0,aeval='clip(val(0),-1,1)|clip(val(1),-1,1)',aformat=channel_layouts=stereo[mix]"));
     }
@@ -677,10 +655,73 @@ pub fn frame_cancellable(
     }
     result
 }
-pub fn gain_of(edits: &EditModel, index: u32) -> TrackEdit {
-    edits.tracks.iter().find(|t| t.stream_index == index).cloned().unwrap_or(TrackEdit {
-        stream_index: index,
-        gain_db: 0.0,
-        muted: false,
-    })
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_stereo_wav(path: &Path, frames: &[(i16, i16)]) {
+        let data_len = (frames.len() * 4) as u32;
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&48_000u32.to_le_bytes());
+        bytes.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for (left, right) in frames {
+            bytes.extend_from_slice(&left.to_le_bytes());
+            bytes.extend_from_slice(&right.to_le_bytes());
+        }
+        std::fs::write(path, bytes).expect("write test WAV");
+    }
+
+    fn temp_wav() -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("laqtah-waveform-{}.wav", laqtah_storage::storage::new_clip_id()))
+    }
+
+    #[test]
+    fn analyze_waveform_keeps_full_scale_amplitudes_instead_of_amplifying_noise() {
+        let path = temp_wav();
+        write_stereo_wav(&path, &vec![(16, -16); 4_800]);
+        let (mins, maxs, rms) = analyze_waveform(&path);
+        let max_peak = maxs.iter().copied().fold(0.0_f32, f32::max);
+        let max_rms = rms.iter().copied().fold(0.0_f32, f32::max);
+        assert!(max_peak > 0.0);
+        assert!(max_peak < 0.01, "quiet noise must not be normalized to full height: {max_peak}");
+        assert!(max_rms <= max_peak + 1e-6);
+        assert!(mins.iter().all(|value| *value <= 0.0));
+        assert!(maxs.iter().all(|value| *value >= 0.0));
+
+        write_stereo_wav(&path, &vec![(0, 0); 4_800]);
+        let (mins, maxs, rms) = analyze_waveform(&path);
+        assert!(mins.iter().all(|value| *value == 0.0));
+        assert!(maxs.iter().all(|value| *value == 0.0));
+        assert!(rms.iter().all(|value| *value == 0.0));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn analyze_waveform_tracks_real_signal_levels() {
+        let path = temp_wav();
+        write_stereo_wav(&path, &vec![(16_384, 16_384); 4_800]);
+        let (mins, maxs, rms) = analyze_waveform(&path);
+        let max_peak = maxs.iter().copied().fold(0.0_f32, f32::max);
+        let max_rms = rms.iter().copied().fold(0.0_f32, f32::max);
+        assert!((max_peak - 0.5).abs() < 0.02, "unexpected peak {max_peak}");
+        assert!((max_rms - 0.5).abs() < 0.02, "unexpected rms {max_rms}");
+        assert!(
+            mins.iter().all(|value| *value <= 0.0),
+            "a positive-only test signal anchors its columns at the baseline"
+        );
+        let _ = std::fs::remove_file(path);
+    }
 }

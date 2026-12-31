@@ -356,6 +356,7 @@ impl Library {
         catalog.clips.remove(clip_id);
         catalog.save(&self.root)?;
         crate::edits::remove(&self.root, clip_id);
+        crate::edits::remove_drafts_for_clip(&self.root, clip_id);
         Ok(path)
     }
 
@@ -395,6 +396,7 @@ impl Library {
             }
             catalog.clips.remove(&clip.clip_id);
             crate::edits::remove(&self.root, &clip.clip_id);
+            crate::edits::remove_drafts_for_clip(&self.root, &clip.clip_id);
             removed.push(clip.clip_id.clone());
             changed = true;
         }

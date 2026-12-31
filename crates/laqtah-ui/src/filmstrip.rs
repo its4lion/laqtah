@@ -1,7 +1,7 @@
 //! The viewer filmstrip: decoded once in memory for the open viewer, never cached on disk.
 
 #[cfg(target_os = "linux")]
-use laqtah_media::playback::decode_filmstrip;
+use laqtah_media::playback::decode_filmstrip_range;
 use rune::Pixels;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
@@ -27,6 +27,8 @@ pub struct Filmstrip {
     cancel: Arc<AtomicBool>,
     #[cfg(not(target_os = "linux"))]
     batch: Option<rune::Thumbnails>,
+    range_start: f64,
+    range_end: f64,
 }
 
 impl Filmstrip {
@@ -42,6 +44,21 @@ impl Filmstrip {
         fps: u32,
         waker: Option<rune::Waker>,
     ) -> Self {
+        Self::start_range(path, 0.0, duration, width, height, fps, waker)
+    }
+
+    /// Starts a filmstrip covering `start..end` in source seconds.
+    pub fn start_range(
+        path: PathBuf,
+        start: f64,
+        end: f64,
+        width: u32,
+        height: u32,
+        fps: u32,
+        waker: Option<rune::Waker>,
+    ) -> Self {
+        let start = if start.is_finite() { start.max(0.0) } else { 0.0 };
+        let end = if end.is_finite() { end.max(start) } else { start };
         #[cfg(target_os = "linux")]
         {
             let shared = Arc::new(Shared {
@@ -49,16 +66,17 @@ impl Filmstrip {
                 generation: AtomicU64::new(0),
             });
             let cancel = Arc::new(AtomicBool::new(false));
-            if !path.is_file() || !duration.is_finite() || duration <= 0.0 {
-                return Self { shared, cancel };
+            if !path.is_file() || end - start <= 0.0 {
+                return Self { shared, cancel, range_start: start, range_end: end };
             }
             let stop = cancel.clone();
             let worker = shared.clone();
             let spawned =
                 std::thread::Builder::new().name("clip-filmstrip".into()).spawn(move || {
-                    let result = decode_filmstrip(
+                    let result = decode_filmstrip_range(
                         &path,
-                        duration,
+                        start,
+                        end,
                         VIEWER_FILMSTRIP_SAMPLES,
                         width,
                         height,
@@ -79,15 +97,16 @@ impl Filmstrip {
             if spawned.is_err() {
                 shared.generation.fetch_add(1, Ordering::Relaxed);
             }
-            Self { shared, cancel }
+            Self { shared, cancel, range_start: start, range_end: end }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            if !path.is_file() || !duration.is_finite() || duration <= 0.0 {
-                return Self { batch: None };
+            if !path.is_file() || end - start <= 0.0 {
+                return Self { batch: None, range_start: start, range_end: end };
             }
             let count = VIEWER_FILMSTRIP_SAMPLES;
-            let times = (0..count).map(|index| (index as f64 + 0.5) * duration / count as f64);
+            let span = end - start;
+            let times = (0..count).map(|index| start + (index as f64 + 0.5) * span / count as f64);
             let (target_w, target_h) = laqtah_media::playback::filmstrip_target_size(width, height);
             let mut request = rune::Thumbnails::request(path)
                 .times(times)
@@ -96,8 +115,20 @@ impl Filmstrip {
             if let Some(waker) = waker {
                 request = request.waker(waker);
             }
-            Self { batch: Some(request.start()) }
+            Self { batch: Some(request.start()), range_start: start, range_end: end }
         }
+    }
+
+    /// The source range this filmstrip covers.
+    pub fn range(&self) -> (f64, f64) {
+        (self.range_start, self.range_end)
+    }
+
+    /// Maps a source timestamp to the nearest decoded sample.
+    pub fn sample_at(&self, source_seconds: f64) -> usize {
+        let span = (self.range_end - self.range_start).max(1e-6);
+        let fraction = ((source_seconds - self.range_start) / span).clamp(0.0, 0.999_999);
+        (fraction * VIEWER_FILMSTRIP_SAMPLES as f64).floor() as usize
     }
 
     /// A decoded frame, once its sample has landed.

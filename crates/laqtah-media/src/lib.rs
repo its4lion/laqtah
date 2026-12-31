@@ -1,4 +1,5 @@
 pub mod audio_gain;
+pub mod captions;
 pub mod catalog;
 pub mod editor;
 pub mod edits;

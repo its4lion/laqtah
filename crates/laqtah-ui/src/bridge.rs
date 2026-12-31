@@ -4,9 +4,11 @@
 //! thread. The worker polls status while a window is open, but closing the window only drops
 //! this bridge: the controller and its replay buffer keep running.
 
-use crate::state::{LibraryInfo, State, Update};
+use crate::state::{ExportOutcome, LibraryInfo, State, Update};
 use laqtah_client::lifecycle;
-use laqtah_contract::{CaptureState, Command, EditModel, Reply, SaveRequest, UpdateChannel};
+use laqtah_contract::{
+    CaptureState, Command, EditModel, ExportOptions, Reply, SaveRequest, UpdateChannel,
+};
 use rune::AppHandle;
 #[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader};
@@ -90,6 +92,15 @@ pub enum Action {
     Thumbnail(String),
     /// Exports a clip with the given edits.
     Export(EditModel),
+    /// Prepares an extra source clip for the editor timeline.
+    PrepareEditorSource(String),
+    /// Exports an edited clip with preset/resolution/destination options.
+    ExportProject {
+        edits: EditModel,
+        options: ExportOptions,
+    },
+    /// Asks the controller to stop the running media job.
+    CancelExport,
     /// Saves a trimmed copy as a new clip in the library.
     SaveClipCopy(EditModel),
     /// Rewrites this clip's own video file with the trimmed result.
@@ -188,6 +199,10 @@ fn worker(handle: AppHandle<State>, actions: Receiver<Action>) {
     loop {
         match actions.recv_timeout(Duration::from_millis(250)) {
             Ok(Action::Export(edits)) => export(&handle, edits),
+            Ok(Action::ExportProject { edits, options }) => export_project(&handle, edits, options),
+            Ok(Action::CancelExport) => {
+                let _ = request(Command::CancelJob);
+            }
             Ok(Action::SaveClipCopy(edits)) => {
                 clip_job(&handle, ClipJob::Copy, Command::SaveClipCopy { edits })
             }
@@ -306,6 +321,9 @@ fn worker(handle: AppHandle<State>, actions: Receiver<Action>) {
                     Action::PrepareViewerPlayback(clip_id) => {
                         prepare_viewer_playback(&handle, &mut link, clip_id)
                     }
+                    Action::PrepareEditorSource(clip_id) => {
+                        prepare_editor_source(&handle, &mut link, clip_id)
+                    }
                     Action::DeleteClip(clip_id) => match request(Command::DeleteClip { clip_id }) {
                         Ok(Reply::Deleted { clip_id }) => {
                             send(&handle, Update::ClipDeleted { clip_id });
@@ -317,6 +335,8 @@ fn worker(handle: AppHandle<State>, actions: Receiver<Action>) {
                     },
                     Action::Thumbnail(clip_id) => thumbnail(&handle, &mut link, clip_id),
                     Action::Export(_)
+                    | Action::ExportProject { .. }
+                    | Action::CancelExport
                     | Action::SaveClipCopy(_)
                     | Action::UpdateClipTrim(_)
                     | Action::OpenFolder(_) => unreachable!(),
@@ -793,6 +813,51 @@ fn export(handle: &AppHandle<State>, edits: EditModel) {
     }
 }
 
+/// Exports an edited clip with options, polling the controller job for progress. The reply
+/// arrives on a worker thread so the bridge keeps forwarding recorder status meanwhile.
+fn export_project(handle: &AppHandle<State>, edits: EditModel, options: ExportOptions) {
+    let done = Arc::new(AtomicBool::new(false));
+    let poll_done = Arc::clone(&done);
+    let poll_handle = handle.clone();
+    let _ = std::thread::Builder::new().name("export-project-progress".into()).spawn(move || {
+        let mut last = -1.0_f64;
+        while !poll_done.load(Ordering::Relaxed) {
+            if let Ok(Reply::Job { status }) = request(Command::JobStatus)
+                && status.running
+            {
+                let progress = status.progress.clamp(0.0, 1.0);
+                if (progress - last).abs() >= 0.01 {
+                    last = progress;
+                    send(&poll_handle, Update::ExportProgress(progress));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    });
+    let worker_done = Arc::clone(&done);
+    let worker_handle = handle.clone();
+    if let Err(error) =
+        std::thread::Builder::new().name("export-project-reply".into()).spawn(move || {
+            let result = match request(Command::ExportProject { edits, options }) {
+                Ok(Reply::ClipCreated { clip }) => Ok(ExportOutcome::Clip(clip)),
+                Ok(Reply::Exported { path, duration_seconds }) => {
+                    Ok(ExportOutcome::File { path, duration_seconds })
+                }
+                Ok(_) => Err("Unexpected reply to export.".into()),
+                Err(Failure::Command(message) | Failure::Transport(message)) => Err(message),
+            };
+            worker_done.store(true, Ordering::Relaxed);
+            send(&worker_handle, Update::ExportProjectFinished(result));
+        })
+    {
+        done.store(true, Ordering::Relaxed);
+        send(
+            handle,
+            Update::ExportProjectFinished(Err(format!("Could not start the export: {error}"))),
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ClipJob {
     Update,
@@ -886,37 +951,90 @@ fn open_folder(handle: &AppHandle<State>, path: std::path::PathBuf) {
 }
 
 /// Asks the controller to prepare a clip for the editor: its tracks, waveforms and metadata.
-fn open_clip(handle: &AppHandle<State>, link: &mut Link, clip_id: String) {
-    let message = match request(Command::OpenClip { clip_id: clip_id.clone() }) {
-        Ok(Reply::ClipPrepared { clip }) => {
-            send(handle, Update::Prepared(clip));
-            return;
-        }
-        Ok(_) => "Unexpected reply while opening the clip.".into(),
-        Err(Failure::Command(message)) => message,
-        Err(Failure::Transport(message)) => {
-            link.lost(handle, &message);
-            message
-        }
-    };
-    send(handle, Update::PrepareFailed { clip_id, message });
+/// Runs on a worker so the bridge keeps forwarding recorder status while audio extracts.
+fn open_clip(handle: &AppHandle<State>, _link: &mut Link, clip_id: String) {
+    let worker_handle = handle.clone();
+    let worker_clip_id = clip_id.clone();
+    if std::thread::Builder::new()
+        .name("open-clip-media".into())
+        .spawn(move || {
+            let message = match request(Command::OpenClip { clip_id: worker_clip_id.clone() }) {
+                Ok(Reply::ClipPrepared { clip }) => {
+                    send(&worker_handle, Update::Prepared(clip));
+                    return;
+                }
+                Ok(_) => "Unexpected reply while opening the clip.".into(),
+                Err(Failure::Command(message) | Failure::Transport(message)) => message,
+            };
+            send(&worker_handle, Update::PrepareFailed { clip_id: worker_clip_id, message });
+        })
+        .is_err()
+    {
+        send(
+            handle,
+            Update::PrepareFailed { clip_id, message: "Could not start the media worker.".into() },
+        );
+    }
+}
+
+/// Prepares an extra library clip so the editor preview can decode, mix and draw its waveform.
+fn prepare_editor_source(handle: &AppHandle<State>, _link: &mut Link, clip_id: String) {
+    let worker_handle = handle.clone();
+    let worker_clip_id = clip_id.clone();
+    if std::thread::Builder::new()
+        .name("editor-source-media".into())
+        .spawn(move || {
+            let message =
+                match request(Command::PrepareEditorSource { clip_id: worker_clip_id.clone() }) {
+                    Ok(Reply::ClipPrepared { clip }) => {
+                        send(&worker_handle, Update::EditorSourcePrepared(clip));
+                        return;
+                    }
+                    Ok(_) => "Unexpected reply while preparing a source clip.".into(),
+                    Err(Failure::Command(message) | Failure::Transport(message)) => message,
+                };
+            send(&worker_handle, Update::EditorSourceFailed { clip_id: worker_clip_id, message });
+        })
+        .is_err()
+    {
+        send(
+            handle,
+            Update::EditorSourceFailed {
+                clip_id,
+                message: "Could not start the media worker.".into(),
+            },
+        );
+    }
 }
 
 /// Asks the controller for the viewer's saved audio tracks without editor waveforms.
-fn prepare_viewer_playback(handle: &AppHandle<State>, link: &mut Link, clip_id: String) {
-    let message = match request(Command::PrepareClipPlayback { clip_id: clip_id.clone() }) {
-        Ok(Reply::ClipPlayback { clip }) => {
-            send(handle, Update::ViewerPrepared(clip));
-            return;
-        }
-        Ok(_) => "Unexpected reply while preparing playback.".into(),
-        Err(Failure::Command(message)) => message,
-        Err(Failure::Transport(message)) => {
-            link.lost(handle, &message);
-            message
-        }
-    };
-    send(handle, Update::ViewerPrepareFailed { clip_id, message });
+fn prepare_viewer_playback(handle: &AppHandle<State>, _link: &mut Link, clip_id: String) {
+    let worker_handle = handle.clone();
+    let worker_clip_id = clip_id.clone();
+    if std::thread::Builder::new()
+        .name("viewer-tracks-media".into())
+        .spawn(move || {
+            let message =
+                match request(Command::PrepareClipPlayback { clip_id: worker_clip_id.clone() }) {
+                    Ok(Reply::ClipPlayback { clip }) => {
+                        send(&worker_handle, Update::ViewerPrepared(clip));
+                        return;
+                    }
+                    Ok(_) => "Unexpected reply while preparing playback.".into(),
+                    Err(Failure::Command(message) | Failure::Transport(message)) => message,
+                };
+            send(&worker_handle, Update::ViewerPrepareFailed { clip_id: worker_clip_id, message });
+        })
+        .is_err()
+    {
+        send(
+            handle,
+            Update::ViewerPrepareFailed {
+                clip_id,
+                message: "Could not start the media worker.".into(),
+            },
+        );
+    }
 }
 
 #[cfg(test)]

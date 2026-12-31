@@ -18,21 +18,71 @@ of the interface and are wired to it through the typed client.
 - The Rune UI opens directly to Library. Hover over a sidebar icon to see its page name.
   Settings shows the active capture, library and desktop status.
 - Laqtah uses the system's window frame and resize grips. The top bar groups the **Recording** menu
-  and its status, replay settings, and a quality menu with separate resolution and frame rate controls. Open **Replay** to set or change
+  and its status, replay settings, and a quality menu with separate resolution and frame rate controls. In the full-window editor the same top bar becomes the editor header (Library, assets toggle, clip title and metadata, centred frame aspect and blur toggle, Undo/Redo and Export) while keeping the Linux window buttons. Open **Replay** to set or change
   the save shortcut. Approve the key in the desktop dialog. Change replay
   length or quality while the recorder is stopped. Open
   **Recording** to check the replay buffer, save a replay, or switch between a game window and a display.
 - Library cards show cached thumbnails and recording details. Select a card to open the clip
-  viewer over the library and trim on its in-memory filmstrip timeline while the video previews
-  the frame. **Save trim** lets you rewrite this clip with the trimmed video or create a trimmed
-  MP4 copy as a new library clip with progress, then **Open in Editor** to adjust gain or mute
-  individual tracks and export an MP4. The selected length updates live while trimming, and after
-  saving the timeline, ruler, filmstrip and duration match the resulting trimmed length. The
-  viewer reads saved trim edits without computing peaks; playback prepares cached audio tracks
-  on first play for per-track muting and volume control. Solo and preview mute apply during
-  playback.
+  viewer over the library, preview it, or save a simple trim. **Open in Editor** opens the
+  full-window Medal-style timeline editor and saves a standalone **Draft** card beside the
+  recording in the library (dark placeholder, timestamped name, source details, **Open in
+  Editor** and delete), so the original clip stays untouched and drafts can be continued from
+  their own cards. The editor supports splitting clips into kept segments, trimming edges with live
+  edge-frame preview, plain black space for trimmed-away time, drag whole clips along the
+  timeline with snapping to 0:00/playhead/neighbours, select and Delete empty space to close
+  it, a compact rail-free timeline that shows only tracks with content and always keeps trailing
+  workspace after the edited content, auto-fitting the content plus workspace at 100% fit, with
+  horizontal zoom (100%–1600%) and scrolling plus vertical track scrolling
+  and a sticky ruler, resizable assets panel, inspector and timeline deck (auto-fitting to its tracks
+  until you drag it) with double-click reset and saved panel sizes, a vertical-tool asset
+  sidebar with Media (a searchable thumbnail grid of library clips and an Import or drag-file
+  action that adds videos from anywhere on disk; drag a card onto the timeline to place it in
+  empty space or snap after an occupied clip without cutting, with a floating thumbnail preview
+  and drop guide),
+  visual text style cards, a categorized sticker library, caption style presets,
+  duplicate or delete parts, append another library clip as a new source,
+  set per-segment speed, freeze frames or
+  reverse playback, insert 0.5s/1s/3s/5s freeze frames at the playhead, add fade-black/fade-white
+  transitions, transform each video span (scale, normalized X/Y offset and rotation) with an
+  on-preview transform box, resize/rotate handles, snap guides, Reset/Fit/Fill actions and a
+  side-tab inspector, add text overlays with drag positioning, interactive resize handles
+  and motion keyframes, layer images, stickers, shapes and blur boxes with interactive resize
+  handles, add or import captions (with `.srt` import/export), text, graphic and caption clips with
+  persistent overlay layers (new clips take the first free layer, horizontal moves never re-pack
+  rows, vertical drag changes layers, and clips on one layer cannot overlap), pick 9:16 / 16:9 / 1:1
+  frame fill with optional blurred background from the editor header, undo/redo, right-click
+  segment actions, arrow-key/Shift+arrow nudging with `0` transform reset, and export as MP4
+  (**Exact**, **Fast** or **Discord**) or animated **GIF** at source, 4K, 1440p, 1080p or 720p,
+  with frame-rate and quality controls, into the library or an Exports folder.
+  The inspector's Audio page uses simple two-line recorded-track rows with a mute icon, volume
+  slider and compact mono switch that work without detaching audio; segment audio fades still
+  apply, legacy volume-automation keys still play, and existing keys can be cleared from the row.
+  Muted tracks are
+  silent in preview and export, while unmuted audio plays and exports as captured. Each video
+  segment also has its own volume, fade-in and fade-out controls linked to its audio. Audio
+  tracks and waveforms stay off the timeline until **Detach audio** is used; detached tracks
+  then appear as compact lanes of independent clips with per-track colours and a floating
+  badge/name chip. Waveform envelopes cache high-resolution signed min/max and RMS data, are
+  drawn as crisp stepped peak columns with an RMS core, stay full-scale so quiet tracks stay
+  flat instead of being normalized, and fill each detached clip under its label chip. **Detach audio** makes each track an independent timeline clip that can be trimmed by dragging its
+  edges, moved with snapping, split at the playhead, deleted, or ripple-deleted to close the gap on
+  its track without touching the video; detached clips keep their own volume and fade controls.
+  **Relink audio** hides the audio lanes again and restores linked mode. The viewer can optionally overlay a waveform on its
+  filmstrip timeline and pin the waveform source to any recorded track; its Audio menu uses
+  flat two-line track rows with mute beside the volume slider and the waveform icon on the
+  track line. There are no ducking,
+  cleanup, loudness-levelling or
+  voice-over controls in the editor. The typed protocol contract is version 38.
+  Viewer trim/mute edits stay in `.laqtah/editor/`, while standalone drafts autosave under
+  `.laqtah/drafts/` as you change them. The viewer reads saved trim edits without extracting
+  tracks; playback prepares cached audio tracks on first play for per-track muting, volume and
+  waveform control. Preview mute applies during playback.
 - In **Settings**, choose the capture target, quality, replay duration, bitrate, audio
-  sources, and library folder. Recording changes apply to the next session. Manage the
+  sources, and library folder. **All PC audio** records every detected playback output as its
+  own track (the default output plus other playback devices); **Separate sources** selects
+  explicit devices and applications, refreshes active app discovery, remembers recently seen
+  apps, and warns when an app and output device can capture the same sound twice. Recording
+  changes apply to the next session. Manage the
   global save key under **Desktop**.
 - A staged install was exercised on KDE Wayland with a short video-only replay, native
   viewer, and trimmed export. Private-bus lifecycle and generated-media integration tests
@@ -40,7 +90,7 @@ of the interface and are wired to it through the typed client.
   and long-run measurements remain pending.
 - Windows is implemented in source (WGC + WASAPI + bundled FFmpeg) but has not been built or
   run on Windows from this checkout. The active and validated target remains Linux, and no
-  Windows support is claimed until the gate in `docs/windows.md` is met.
+  Windows support is claimed until the Windows validation gate is run and documented.
 
 ## Repository layout
 
@@ -168,5 +218,5 @@ LAQTAH_TEST_CAPTURE_TARGET=HDMI-A-1 cargo nextest run -p laqtah-cli --test app -
 
 ## Documentation
 
-- [docs/](docs/README.md) — product requirements, architecture, delivery and validation gates.
+- [docs/releases/](docs/releases/README.md) — release notes, including Laqtah 0.2.0.
 - [AGENTS.md](AGENTS.md) — workspace rules and the crate dependency direction.

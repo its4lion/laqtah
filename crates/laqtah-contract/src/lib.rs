@@ -8,7 +8,9 @@
 use serde::{Deserialize, Serialize};
 
 /// Version of the wire contract.
-pub const CONTRACT_VERSION: u32 = 26;
+pub const CONTRACT_VERSION: u32 = 38;
+/// Maximum size of one JSON request or reply line on the private controller socket.
+pub const MAX_IPC_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Preferred replay shortcut for a new registration, in XDG shortcut syntax.
 pub const DEFAULT_REPLAY_SHORTCUT: &str = "CTRL+SHIFT+F8";
@@ -803,59 +805,1171 @@ pub struct SaveRequest {
     pub seconds: Option<u64>,
 }
 
+/// How one kept span hands over to the next span on the timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    #[default]
+    None,
+    /// Dip through black between the two spans.
+    Fade,
+    /// Dip through white between the two spans.
+    FadeWhite,
+}
+
+impl TransitionKind {
+    pub const ALL: [TransitionKind; 3] =
+        [TransitionKind::None, TransitionKind::Fade, TransitionKind::FadeWhite];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TransitionKind::None => "None",
+            TransitionKind::Fade => "Fade black",
+            TransitionKind::FadeWhite => "Fade white",
+        }
+    }
+}
+
+fn default_transition_seconds() -> f64 {
+    0.5
+}
+
+fn default_speed() -> f64 {
+    1.0
+}
+
+fn default_transform_scale() -> f32 {
+    1.0
+}
+
+fn default_audio_volume() -> f32 {
+    1.0
+}
+
+/// Per-span picture framing transform, applied over the output frame background.
+///
+/// Offsets are normalised fractions of the output frame's width and height and `rotation` is in
+/// degrees clockwise about the centre of the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VideoTransform {
+    #[serde(default = "default_transform_scale")]
+    pub scale: f32,
+    #[serde(default)]
+    pub offset_x: f32,
+    #[serde(default)]
+    pub offset_y: f32,
+    #[serde(default)]
+    pub rotation: f32,
+}
+
+impl Default for VideoTransform {
+    fn default() -> Self {
+        Self { scale: 1.0, offset_x: 0.0, offset_y: 0.0, rotation: 0.0 }
+    }
+}
+
+impl VideoTransform {
+    pub fn is_identity(&self) -> bool {
+        (self.scale - 1.0).abs() < 1e-5
+            && self.offset_x.abs() < 1e-5
+            && self.offset_y.abs() < 1e-5
+            && self.rotation.abs() < 1e-5
+    }
+}
+
+/// One kept source span of the recording, in seconds from its source clip's start.
+///
+/// Spans are played back to back along the timeline. `source` indexes the edit's source
+/// list: 0 is the primary clip, 1+ is `EditModel::sources[source - 1]`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EditSegment {
+    pub start: f64,
+    pub end: f64,
+    #[serde(default)]
+    pub source: u16,
+    /// Empty timeline seconds before this span. Non-ripple trims change this instead of moving
+    /// later spans; gaps are black/silent in exports and can be closed to ripple them away.
+    #[serde(default)]
+    pub gap_before: f64,
+    /// Playback speed multiplier. `0.0` holds a single frozen frame for the span's length.
+    #[serde(default = "default_speed")]
+    pub speed: f64,
+    /// Plays the span backwards when true. A freeze holds the end frame instead of the start.
+    #[serde(default)]
+    pub reverse: bool,
+    /// Transition from this span into the next span on the timeline.
+    #[serde(default)]
+    pub transition: TransitionKind,
+    #[serde(default = "default_transition_seconds")]
+    pub transition_seconds: f64,
+    /// Picture scale, offset and rotation for this span.
+    #[serde(default)]
+    pub transform: VideoTransform,
+    /// Linear audio gain for the span's linked audio, `1.0` is unity.
+    #[serde(default = "default_audio_volume")]
+    pub volume: f32,
+    /// Linked audio fade-in duration in seconds.
+    #[serde(default)]
+    pub fade_in: f32,
+    /// Linked audio fade-out duration in seconds.
+    #[serde(default)]
+    pub fade_out: f32,
+}
+
+impl EditSegment {
+    /// A primary-source span at normal speed with no transition.
+    pub fn new(start: f64, end: f64) -> Self {
+        Self {
+            start,
+            end,
+            source: 0,
+            gap_before: 0.0,
+            speed: default_speed(),
+            reverse: false,
+            transition: TransitionKind::None,
+            transition_seconds: default_transition_seconds(),
+            transform: VideoTransform::default(),
+            volume: default_audio_volume(),
+            fade_in: 0.0,
+            fade_out: 0.0,
+        }
+    }
+
+    /// Whether the span holds one frame for its whole duration.
+    pub fn is_freeze(&self) -> bool {
+        !self.speed.is_finite() || self.speed <= 0.0
+    }
+
+    /// The span's played length on the timeline, after speed changes.
+    pub fn length(&self) -> f64 {
+        let source_length = (self.end - self.start).max(0.0);
+        if self.is_freeze() { source_length } else { source_length / self.speed }
+    }
+
+    /// Maps a timeline moment inside this span to a source second, respecting speed, reverse
+    /// and freeze.
+    pub fn source_at(&self, local_seconds: f64) -> f64 {
+        let local = local_seconds.clamp(0.0, self.length());
+        if self.is_freeze() {
+            return if self.reverse { (self.end - 0.05).max(self.start) } else { self.start };
+        }
+        let offset = local * self.speed;
+        if self.reverse {
+            (self.end - offset).clamp(self.start, self.end)
+        } else {
+            (self.start + offset).clamp(self.start, self.end)
+        }
+    }
+
+    /// Maps a source second inside this span to its local timeline second, or `None` when the
+    /// source moment falls outside the span.
+    pub fn local_time(&self, source_seconds: f64) -> Option<f64> {
+        if source_seconds < self.start - 1e-9 || source_seconds > self.end + 1e-9 {
+            return None;
+        }
+        if self.is_freeze() {
+            return Some(0.0);
+        }
+        let offset =
+            if self.reverse { self.end - source_seconds } else { source_seconds - self.start };
+        Some((offset / self.speed).clamp(0.0, self.length()))
+    }
+}
+
+/// Duration of the incoming transition dip at the start of span `index`, shared by preview,
+/// export video and export audio.
+pub fn transition_fade_in(spans: &[EditSegment], index: usize) -> f64 {
+    if index == 0 || index >= spans.len() {
+        return 0.0;
+    }
+    let previous = spans[index - 1];
+    let current = spans[index];
+    if current.gap_before > 0.001 || previous.transition == TransitionKind::None {
+        return 0.0;
+    }
+    (previous.transition_seconds / 2.0).min(previous.length()).min(current.length())
+}
+
+/// Duration of the outgoing transition dip at the end of span `index`.
+pub fn transition_fade_out(spans: &[EditSegment], index: usize) -> f64 {
+    if index + 1 >= spans.len() {
+        return 0.0;
+    }
+    let current = spans[index];
+    let next = spans[index + 1];
+    if next.gap_before > 0.001 || current.transition == TransitionKind::None {
+        return 0.0;
+    }
+    (current.transition_seconds / 2.0).min(current.length()).min(next.length())
+}
+
+/// Output frame shape for an edited clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameAspect {
+    #[default]
+    Original,
+    /// 16:9 landscape.
+    Landscape,
+    /// 9:16 vertical, for Shorts, Reels and TikTok.
+    Portrait,
+    /// 1:1 square.
+    Square,
+}
+
+impl FrameAspect {
+    pub const ALL: [FrameAspect; 4] =
+        [FrameAspect::Original, FrameAspect::Landscape, FrameAspect::Portrait, FrameAspect::Square];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FrameAspect::Original => "Original",
+            FrameAspect::Landscape => "16:9",
+            FrameAspect::Portrait => "9:16",
+            FrameAspect::Square => "1:1",
+        }
+    }
+
+    /// Width divided by height for a fixed frame shape.
+    pub fn ratio(self) -> Option<f32> {
+        match self {
+            FrameAspect::Original => None,
+            FrameAspect::Landscape => Some(16.0 / 9.0),
+            FrameAspect::Portrait => Some(9.0 / 16.0),
+            FrameAspect::Square => Some(1.0),
+        }
+    }
+}
+
+fn default_saturation() -> f32 {
+    1.0
+}
+
+/// Simple picture grade applied on export. `brightness` and `contrast` are -1..1 (0 is neutral);
+/// `saturation` is 0..2 (1 is neutral).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ColourAdjust {
+    #[serde(default)]
+    pub brightness: f32,
+    #[serde(default)]
+    pub contrast: f32,
+    #[serde(default = "default_saturation")]
+    pub saturation: f32,
+}
+
+impl Default for ColourAdjust {
+    fn default() -> Self {
+        Self { brightness: 0.0, contrast: 0.0, saturation: 1.0 }
+    }
+}
+
+impl ColourAdjust {
+    pub fn is_neutral(&self) -> bool {
+        self.brightness.abs() < 1e-4
+            && self.contrast.abs() < 1e-4
+            && (self.saturation - 1.0).abs() < 1e-4
+    }
+}
+
+/// Preset look for burned-in captions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionStyle {
+    #[default]
+    Classic,
+    Boxed,
+    Bold,
+    LowerThird,
+    Minimal,
+    Highlight,
+}
+
+impl CaptionStyle {
+    pub const ALL: [CaptionStyle; 6] = [
+        CaptionStyle::Classic,
+        CaptionStyle::Boxed,
+        CaptionStyle::Bold,
+        CaptionStyle::LowerThird,
+        CaptionStyle::Minimal,
+        CaptionStyle::Highlight,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CaptionStyle::Classic => "Classic",
+            CaptionStyle::Boxed => "Boxed",
+            CaptionStyle::Bold => "Bold",
+            CaptionStyle::LowerThird => "Lower third",
+            CaptionStyle::Minimal => "Minimal",
+            CaptionStyle::Highlight => "Highlight",
+        }
+    }
+}
+
+/// Clip-wide picture settings: fades, colour grade, captions and the output frame shape.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct ClipSettings {
+    /// Seconds fading in from black at the start of the timeline.
+    #[serde(default)]
+    pub fade_in: f32,
+    /// Seconds fading out to black at the end of the timeline.
+    #[serde(default)]
+    pub fade_out: f32,
+    #[serde(default)]
+    pub colour: ColourAdjust,
+    #[serde(default)]
+    pub aspect: FrameAspect,
+    /// For a forced aspect, fill the bars with a blurred copy of the picture instead of black.
+    #[serde(default)]
+    pub background_blur: bool,
+    #[serde(default)]
+    pub caption_style: CaptionStyle,
+}
+
+/// Font family of a text overlay. The interface maps these to its own UI fonts and the exporter
+/// maps them to matching system font files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextFont {
+    #[default]
+    Sans,
+    Serif,
+    Mono,
+}
+
+impl TextFont {
+    pub const ALL: [TextFont; 3] = [TextFont::Sans, TextFont::Serif, TextFont::Mono];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TextFont::Sans => "Sans",
+            TextFont::Serif => "Serif",
+            TextFont::Mono => "Mono",
+        }
+    }
+}
+
+fn default_text_weight() -> u32 {
+    700
+}
+
+fn default_text_opacity() -> f32 {
+    1.0
+}
+
+fn default_key_scale() -> f32 {
+    1.0
+}
+
+/// One animation key for a text overlay. `at` is seconds after the overlay starts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextKeyframe {
+    pub at: f64,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default = "default_key_scale")]
+    pub scale: f32,
+    #[serde(default = "default_text_opacity")]
+    pub opacity: f32,
+}
+
+/// The interpolated position, size multiplier and opacity of a text overlay at one moment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextPose {
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    pub opacity: f32,
+}
+
+/// A text overlay shown over the edited picture.
+///
+/// Geometry is normalised to the final picture: `x`/`y` are the centre of the text, `size` is
+/// the font size as a fraction of the picture height. Times are timeline seconds after cuts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextOverlay {
+    pub id: String,
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+    /// Persistent overlay layer/row. Overlays on one layer never overlap in time.
+    #[serde(default)]
+    pub layer: u16,
+    #[serde(default = "default_text_x")]
+    pub x: f32,
+    #[serde(default = "default_text_y")]
+    pub y: f32,
+    #[serde(default = "default_text_size")]
+    pub size: f32,
+    #[serde(default = "default_text_color")]
+    pub color: String,
+    #[serde(default)]
+    pub font: TextFont,
+    #[serde(default = "default_text_weight")]
+    pub weight: u32,
+    #[serde(default = "default_text_outline")]
+    pub outline: bool,
+    #[serde(default = "default_text_opacity")]
+    pub opacity: f32,
+    /// Optional motion keys; empty keeps the static values above. `at` is relative to `start`.
+    #[serde(default)]
+    pub keyframes: Vec<TextKeyframe>,
+}
+
+fn default_text_x() -> f32 {
+    0.5
+}
+fn default_text_y() -> f32 {
+    0.72
+}
+fn default_text_size() -> f32 {
+    0.085
+}
+fn default_text_color() -> String {
+    "#ffffff".into()
+}
+fn default_text_outline() -> bool {
+    true
+}
+
+impl TextOverlay {
+    /// Whether the overlay is on screen at a timeline moment.
+    pub fn active_at(&self, seconds: f64) -> bool {
+        (self.start..self.end).contains(&seconds)
+    }
+
+    /// The pose at a timeline moment. With motion keys the values interpolate between the
+    /// surrounding keys (clamped at the first and last key); without keys the static values
+    /// above win.
+    pub fn pose_at(&self, seconds: f64) -> TextPose {
+        if self.keyframes.is_empty() {
+            return TextPose { x: self.x, y: self.y, scale: 1.0, opacity: self.opacity };
+        }
+        let relative = (seconds - self.start).clamp(0.0, (self.end - self.start).max(0.0)) as f32;
+        let mut previous: Option<&TextKeyframe> = None;
+        let mut next: Option<&TextKeyframe> = None;
+        for key in &self.keyframes {
+            if key.at as f32 <= relative {
+                if previous.is_none_or(|old| key.at >= old.at) {
+                    previous = Some(key);
+                }
+            } else if next.is_none_or(|old| key.at <= old.at) {
+                next = Some(key);
+            }
+        }
+        match (previous, next) {
+            (Some(a), Some(b)) if b.at > a.at => {
+                let along =
+                    ((relative - a.at as f32) / (b.at as f32 - a.at as f32)).clamp(0.0, 1.0);
+                TextPose {
+                    x: a.x + (b.x - a.x) * along,
+                    y: a.y + (b.y - a.y) * along,
+                    scale: (a.scale + (b.scale - a.scale) * along).max(0.1),
+                    opacity: (a.opacity + (b.opacity - a.opacity) * along).clamp(0.0, 1.0),
+                }
+            }
+            (Some(key), _) | (_, Some(key)) => {
+                TextPose { x: key.x, y: key.y, scale: key.scale.max(0.1), opacity: key.opacity }
+            }
+            _ => TextPose { x: self.x, y: self.y, scale: 1.0, opacity: self.opacity },
+        }
+    }
+}
+
+/// What a non-text graphic overlay draws on the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphicKind {
+    #[default]
+    Image,
+    Sticker,
+    Shape,
+    BlurBox,
+}
+
+impl GraphicKind {
+    pub const ALL: [GraphicKind; 4] =
+        [GraphicKind::Image, GraphicKind::Sticker, GraphicKind::Shape, GraphicKind::BlurBox];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GraphicKind::Image => "Image",
+            GraphicKind::Sticker => "Sticker",
+            GraphicKind::Shape => "Shape",
+            GraphicKind::BlurBox => "Blur box",
+        }
+    }
+}
+
+/// Shape drawn by a [`GraphicKind::Shape`] overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeKind {
+    #[default]
+    Rectangle,
+    Ellipse,
+}
+
+impl ShapeKind {
+    pub const ALL: [ShapeKind; 2] = [ShapeKind::Rectangle, ShapeKind::Ellipse];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ShapeKind::Rectangle => "Rectangle",
+            ShapeKind::Ellipse => "Ellipse",
+        }
+    }
+}
+
+fn default_graphic_x() -> f32 {
+    0.5
+}
+fn default_graphic_y() -> f32 {
+    0.5
+}
+fn default_graphic_width() -> f32 {
+    0.32
+}
+fn default_graphic_height() -> f32 {
+    0.24
+}
+fn default_graphic_radius() -> f32 {
+    0.12
+}
+fn default_blur_strength() -> f32 {
+    20.0
+}
+fn default_sticker() -> String {
+    "★".into()
+}
+
+/// A non-text graphic overlay: image, sticker, shape or blur box.
+///
+/// Geometry is normalised to the final picture: `x`/`y` are the centre, `width`/`height` are
+/// fractions of the picture's dimensions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphicOverlay {
+    pub id: String,
+    pub kind: GraphicKind,
+    pub start: f64,
+    pub end: f64,
+    /// Persistent overlay layer/row. Overlays on one layer never overlap in time.
+    #[serde(default)]
+    pub layer: u16,
+    #[serde(default = "default_graphic_x")]
+    pub x: f32,
+    #[serde(default = "default_graphic_y")]
+    pub y: f32,
+    #[serde(default = "default_graphic_width")]
+    pub width: f32,
+    #[serde(default = "default_graphic_height")]
+    pub height: f32,
+    #[serde(default = "default_text_opacity")]
+    pub opacity: f32,
+    #[serde(default = "default_text_color")]
+    pub color: String,
+    #[serde(default)]
+    pub shape: ShapeKind,
+    /// Image file path for `GraphicKind::Image`.
+    #[serde(default)]
+    pub path: String,
+    /// Symbol drawn for `GraphicKind::Sticker`.
+    #[serde(default = "default_sticker")]
+    pub sticker: String,
+    /// Blur radius in pixels for `GraphicKind::BlurBox`.
+    #[serde(default = "default_blur_strength")]
+    pub blur: f32,
+    /// Corner radius as a fraction of the shorter side for `ShapeKind::Rectangle`.
+    #[serde(default = "default_graphic_radius")]
+    pub radius: f32,
+}
+
+impl GraphicOverlay {
+    /// Whether the overlay is on screen at a timeline moment.
+    pub fn active_at(&self, seconds: f64) -> bool {
+        (self.start..self.end).contains(&seconds)
+    }
+}
+
+/// One caption cue shown at the bottom of the picture.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptionCue {
+    pub id: String,
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    /// Persistent overlay layer/row. Overlays on one layer never overlap in time.
+    #[serde(default)]
+    pub layer: u16,
+}
+
+impl CaptionCue {
+    pub fn active_at(&self, seconds: f64) -> bool {
+        (self.start..self.end).contains(&seconds)
+    }
+}
+
 /// The edit model of one clip.
 ///
-/// The recording is never modified, the edits live next to it.
+/// The recording is never modified, the edits live next to it. The trim fields are the original
+/// single-span model; when `segments` is non-empty it is the authoritative list of kept source
+/// spans (already ordered, played back-to-back).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EditModel {
     pub clip_id: String,
     /// Trim interval in seconds, relative to the start of the clip.
     pub trim_start: f64,
     pub trim_end: f64,
-    /// Per track gain and mute state.
+    /// Per-track mute state shared by the viewer and the editor's Audio tab. Muted tracks
+    /// are silent in preview and export; unmuted audio stays as recorded.
     pub tracks: Vec<TrackEdit>,
-    /// Whether the game audio is ducked while the microphone is loud.
-    #[serde(default)]
-    pub duck_under_mic: bool,
-    /// Which track carries the microphone, for the ducking.
-    #[serde(default)]
-    pub duck_stream_index: u32,
     /// Bumped on every change, so undo and redo can be ordered.
     pub version: u32,
+    /// Split/kept spans of the recording, ordered along the timeline. Empty means the single
+    /// span `trim_start..trim_end`.
+    #[serde(default)]
+    pub segments: Vec<EditSegment>,
+    /// Library clip ids of extra sources referenced by segments (`source >= 1`).
+    #[serde(default)]
+    pub sources: Vec<String>,
+    /// Clip-wide fades, colour grade and output frame shape.
+    #[serde(default)]
+    pub settings: ClipSettings,
+    /// Text overlays on the timeline.
+    #[serde(default)]
+    pub texts: Vec<TextOverlay>,
+    /// Non-text graphic overlays: images, stickers, shapes and blur boxes.
+    #[serde(default)]
+    pub graphics: Vec<GraphicOverlay>,
+    /// Captions burned in at the bottom of the picture.
+    #[serde(default)]
+    pub captions: Vec<CaptionCue>,
+    /// Markers on the timeline, in seconds.
+    #[serde(default)]
+    pub markers: Vec<f64>,
+    /// True after the audio tracks have been detached from the video spans. While false,
+    /// audio follows the video spans with only per-track mute state. Once detached, the
+    /// independent clips in `audio_clips` drive preview and export.
+    #[serde(default)]
+    pub audio_detached: bool,
+    /// Independent per-track audio clips used after Detach Audio.
+    #[serde(default)]
+    pub audio_clips: Vec<AudioClip>,
 }
 
 impl EditModel {
-    /// The length of the trimmed interval.
+    /// The kept source spans, in timeline order.
+    pub fn spans(&self) -> Vec<EditSegment> {
+        if self.segments.is_empty() {
+            vec![EditSegment::new(self.trim_start, self.trim_end)]
+        } else {
+            self.segments.clone()
+        }
+    }
+
+    /// The video timeline length, including held gaps before spans.
+    pub fn video_duration(&self) -> f64 {
+        if self.segments.is_empty() {
+            (self.trim_end - self.trim_start).max(0.0)
+        } else {
+            self.segments.iter().map(|span| span.gap_before.max(0.0) + span.length()).sum()
+        }
+    }
+
+    /// The end of the last detached audio clip, or zero when audio is still linked.
+    pub fn audio_end(&self) -> f64 {
+        if !self.audio_detached {
+            return 0.0;
+        }
+        self.audio_clips
+            .iter()
+            .map(|clip| clip.end)
+            .filter(|end| end.is_finite())
+            .fold(0.0, f64::max)
+    }
+
+    /// The length of the edited timeline: video spans plus any audio-only tail after detach.
     pub fn duration(&self) -> f64 {
-        (self.trim_end - self.trim_start).max(0.0)
+        self.video_duration().max(self.audio_end())
+    }
+
+    /// Whether a timeline moment falls inside an empty gap rather than a kept span.
+    pub fn gap_at(&self, seconds: f64) -> Option<usize> {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return None;
+        }
+        let mut cursor = 0.0;
+        let spans = self.spans();
+        for (index, span) in spans.iter().enumerate() {
+            let gap = span.gap_before.max(0.0);
+            if seconds < cursor + gap {
+                return Some(index);
+            }
+            cursor += gap + span.length();
+            if seconds < cursor {
+                return None;
+            }
+        }
+        if self.duration() > cursor + 1e-6 && seconds >= cursor - 1e-9 {
+            return Some(spans.len());
+        }
+        None
+    }
+
+    /// Keeps the legacy trim bounds in step with the kept spans. Call after changing segments.
+    /// Using the span union keeps reverse and multi-source orders from producing empty bounds.
+    pub fn sync_trim_bounds(&mut self) {
+        if !self.segments.is_empty() {
+            // Legacy trim bounds describe the primary recording, not extra appended sources.
+            let primary: Vec<&EditSegment> =
+                self.segments.iter().filter(|span| span.source == 0).collect();
+            let bounds =
+                if primary.is_empty() { self.segments.iter().collect::<Vec<_>>() } else { primary };
+            self.trim_start =
+                bounds.iter().map(|span| span.start).fold(f64::INFINITY, f64::min).max(0.0);
+            self.trim_end = bounds.iter().map(|span| span.end).fold(f64::NEG_INFINITY, f64::max);
+        }
+    }
+
+    /// Maps a timeline moment back to the source recording, clamping to the timeline bounds.
+    pub fn timeline_to_source(&self, seconds: f64) -> Option<f64> {
+        let spans = self.spans();
+        let total = self.duration();
+        if !seconds.is_finite() || total <= 0.0 {
+            return spans.first().map(|span| span.source_at(0.0));
+        }
+        let seconds = seconds.clamp(0.0, total);
+        if seconds >= total {
+            return spans.last().map(|span| span.source_at(span.length()));
+        }
+        let mut cursor = 0.0;
+        for span in &spans {
+            cursor += span.gap_before.max(0.0);
+            if seconds < cursor {
+                return None;
+            }
+            let length = span.length();
+            if seconds < cursor + length || (seconds - (cursor + length)).abs() < f64::EPSILON {
+                return Some(span.source_at((seconds - cursor).clamp(0.0, length)));
+            }
+            cursor += length;
+        }
+        spans.last().map(|span| span.source_at(span.length()))
+    }
+
+    /// Maps a source moment into timeline seconds. Returns `None` when that moment was cut.
+    pub fn source_to_timeline(&self, source: f64) -> Option<f64> {
+        let mut cursor = 0.0;
+        for span in self.spans() {
+            cursor += span.gap_before.max(0.0);
+            if let Some(local) = span.local_time(source) {
+                return Some(cursor + local);
+            }
+            cursor += span.length();
+        }
+        None
     }
 }
 
-/// The gain and mute state of one track.
+/// A standalone editor draft shown as its own card in the library.
+///
+/// Drafts keep their own id and timestamp while [`EditorDraft::edits`] still carries the id of
+/// the primary source recording ([`EditorDraft::clip_id`]), so existing export and media lookup
+/// continue to resolve the recording while the original clip stays untouched.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditorDraft {
+    pub draft_id: String,
+    /// The source recording's clip id. Matches `edits.clip_id`.
+    pub clip_id: String,
+    pub created_at_unix: u64,
+    pub updated_at_unix: u64,
+    pub edits: EditModel,
+}
+
+/// One volume automation key for a recorded track. `at` is absolute timeline seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AudioKeyframe {
+    pub at: f64,
+    #[serde(default = "default_audio_volume")]
+    pub volume: f32,
+}
+
+/// Interpolated volume multiplier from a track's automation keys at a timeline moment.
+/// Empty keys mean unity gain; before the first key and after the last key the nearest value holds.
+pub fn audio_keyframe_gain(keys: &[AudioKeyframe], timeline_seconds: f64) -> f32 {
+    if keys.is_empty() {
+        return 1.0;
+    }
+    let value = |volume: f32| if volume.is_finite() { volume.clamp(0.0, 2.0) } else { 1.0 };
+    let mut previous: Option<&AudioKeyframe> = None;
+    let mut next: Option<&AudioKeyframe> = None;
+    for key in keys {
+        if !key.at.is_finite() {
+            continue;
+        }
+        if key.at <= timeline_seconds {
+            if previous.is_none_or(|old| key.at >= old.at) {
+                previous = Some(key);
+            }
+        } else if next.is_none_or(|old| key.at <= old.at) {
+            next = Some(key);
+        }
+    }
+    match (previous, next) {
+        (Some(a), Some(b)) if b.at > a.at => {
+            let along = ((timeline_seconds - a.at) / (b.at - a.at)).clamp(0.0, 1.0) as f32;
+            value(a.volume) + (value(b.volume) - value(a.volume)) * along
+        }
+        (Some(key), _) | (_, Some(key)) => value(key.volume),
+        _ => 1.0,
+    }
+}
+
+/// One audio track's post-record mix state: mute, level, channel fold and automation.
+/// The viewer and the editor's Audio tab can change each track without touching the recording.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrackEdit {
     /// Index of the stream inside the container.
     pub stream_index: u32,
-    /// Gain in decibels.
-    pub gain_db: f64,
+    #[serde(default)]
     pub muted: bool,
+    /// Linear track gain, `1.0` is unity and `2.0` is +200% (about +6 dB).
+    #[serde(default = "default_audio_volume")]
+    pub volume: f32,
+    /// Fold left and right to mono in both ears for this track.
+    #[serde(default)]
+    pub mono: bool,
+    /// Optional volume automation keys over the edited timeline.
+    #[serde(default)]
+    pub keyframes: Vec<AudioKeyframe>,
 }
 
-/// A prepared track for the editor: a browser friendly audio file plus its waveform peaks.
+impl TrackEdit {
+    /// An unmuted, unity-gain stereo track with no automation.
+    pub fn neutral(stream_index: u32) -> Self {
+        Self {
+            stream_index,
+            muted: false,
+            volume: default_audio_volume(),
+            mono: false,
+            keyframes: Vec::new(),
+        }
+    }
+
+    /// Effective linear track gain before clip-level envelopes: mute, base volume, then
+    /// automation keys.
+    pub fn gain_at(&self, timeline_seconds: f64) -> f32 {
+        if self.muted {
+            return 0.0;
+        }
+        let volume = if self.volume.is_finite() { self.volume.clamp(0.0, 2.0) } else { 1.0 };
+        volume * audio_keyframe_gain(&self.keyframes, timeline_seconds)
+    }
+}
+
+fn default_audio_speed() -> f64 {
+    1.0
+}
+
+/// One independent audio clip on the editor timeline after Detach Audio.
+///
+/// The clip plays `source_start..source_end` from one source audio stream, optionally reversed
+/// or at a constant speed, over the timeline interval `start..end`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioClip {
+    pub id: String,
+    /// Source index: 0 is the primary recording, 1.. indexes `EditModel::sources`.
+    #[serde(default)]
+    pub source: u16,
+    /// Audio stream index inside the source container.
+    pub stream_index: u32,
+    /// Timeline interval in seconds.
+    pub start: f64,
+    pub end: f64,
+    /// Source interval in seconds.
+    #[serde(default)]
+    pub source_start: f64,
+    #[serde(default)]
+    pub source_end: f64,
+    #[serde(default = "default_audio_speed")]
+    pub speed: f64,
+    #[serde(default)]
+    pub reverse: bool,
+    /// Linear gain for this detached clip, `1.0` is unity.
+    #[serde(default = "default_audio_volume")]
+    pub volume: f32,
+    /// Fade-in duration in timeline seconds.
+    #[serde(default)]
+    pub fade_in: f32,
+    /// Fade-out duration in timeline seconds.
+    #[serde(default)]
+    pub fade_out: f32,
+    /// Transition audio dip baked into this clip when audio was detached.
+    #[serde(default)]
+    pub transition_fade_in: f32,
+    #[serde(default)]
+    pub transition_fade_out: f32,
+}
+
+impl AudioClip {
+    /// Creates a clip whose timeline length matches its source span and speed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: impl Into<String>,
+        source: u16,
+        stream_index: u32,
+        start: f64,
+        source_start: f64,
+        source_end: f64,
+        speed: f64,
+        reverse: bool,
+    ) -> Self {
+        let speed = if speed.is_finite() && speed > 0.0 { speed } else { 1.0 };
+        let end = start + (source_end - source_start).max(0.0) / speed;
+        Self {
+            id: id.into(),
+            source,
+            stream_index,
+            start,
+            end,
+            source_start,
+            source_end,
+            speed,
+            reverse,
+            volume: default_audio_volume(),
+            fade_in: 0.0,
+            fade_out: 0.0,
+            transition_fade_in: 0.0,
+            transition_fade_out: 0.0,
+        }
+    }
+
+    /// Timeline length in seconds.
+    pub fn duration(&self) -> f64 {
+        (self.end - self.start).max(0.0)
+    }
+
+    /// Recomputes `end` from the source range and speed.
+    pub fn sync_end(&mut self) {
+        let speed = if self.speed.is_finite() && self.speed > 0.0 { self.speed } else { 1.0 };
+        self.end = self.start + (self.source_end - self.source_start).max(0.0) / speed;
+    }
+
+    /// Maps a timeline-local moment into source seconds.
+    pub fn source_at(&self, local: f64) -> f64 {
+        let speed = if self.speed.is_finite() && self.speed > 0.0 { self.speed } else { 1.0 };
+        let span = local.max(0.0) * speed;
+        if self.reverse { self.source_end - span } else { self.source_start + span }
+    }
+
+    /// Whether a timeline moment lies inside this clip.
+    pub fn contains(&self, seconds: f64) -> bool {
+        (self.start..=self.end).contains(&seconds)
+    }
+}
+
+/// How an edited clip is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportPreset {
+    /// Re-encode for exact cuts and full quality.
+    #[default]
+    Exact,
+    /// Stream-copy when the edit is a simple trim with no overlays or audio changes.
+    Fast,
+    /// Re-encode to fit a size cap for Discord.
+    Discord,
+}
+
+impl ExportPreset {
+    pub const ALL: [ExportPreset; 3] =
+        [ExportPreset::Exact, ExportPreset::Fast, ExportPreset::Discord];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportPreset::Exact => "Exact",
+            ExportPreset::Fast => "Fast",
+            ExportPreset::Discord => "Discord",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            ExportPreset::Exact => "Frame-exact MP4, full quality",
+            ExportPreset::Fast => "Instant stream copy for simple trims",
+            ExportPreset::Discord => "Fits Discord's upload limit",
+        }
+    }
+}
+
+/// Output resolution limit for an export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportResolution {
+    #[default]
+    Source,
+    P2160,
+    P1440,
+    P1080,
+    P720,
+}
+
+impl ExportResolution {
+    pub const ALL: [ExportResolution; 5] = [
+        ExportResolution::Source,
+        ExportResolution::P2160,
+        ExportResolution::P1440,
+        ExportResolution::P1080,
+        ExportResolution::P720,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportResolution::Source => "Source",
+            ExportResolution::P2160 => "4K",
+            ExportResolution::P1440 => "1440p",
+            ExportResolution::P1080 => "1080p",
+            ExportResolution::P720 => "720p",
+        }
+    }
+
+    /// Longest side cap in pixels, if any.
+    pub fn max_side(self) -> Option<u32> {
+        match self {
+            ExportResolution::Source => None,
+            ExportResolution::P2160 => Some(3840),
+            ExportResolution::P1440 => Some(2560),
+            ExportResolution::P1080 => Some(1920),
+            ExportResolution::P720 => Some(1280),
+        }
+    }
+}
+
+/// Output frame-rate option. `Source` keeps the effective rate of the edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFps {
+    #[default]
+    Source,
+    Fps30,
+    Fps60,
+}
+
+impl ExportFps {
+    pub const ALL: [ExportFps; 3] = [ExportFps::Source, ExportFps::Fps30, ExportFps::Fps60];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportFps::Source => "Source",
+            ExportFps::Fps30 => "30 fps",
+            ExportFps::Fps60 => "60 fps",
+        }
+    }
+
+    pub fn value(self) -> Option<u32> {
+        match self {
+            ExportFps::Source => None,
+            ExportFps::Fps30 => Some(30),
+            ExportFps::Fps60 => Some(60),
+        }
+    }
+}
+
+/// Where an edited clip lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportDestination {
+    /// Add the exported file to the library as a new clip.
+    #[default]
+    Library,
+    /// Write beside the source clip in its `Exports` folder.
+    ExportsFolder,
+}
+
+/// File format of an exported edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    #[default]
+    Mp4,
+    Gif,
+}
+
+impl ExportFormat {
+    pub const ALL: [ExportFormat; 2] = [ExportFormat::Mp4, ExportFormat::Gif];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportFormat::Mp4 => "MP4",
+            ExportFormat::Gif => "GIF",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Mp4 => "mp4",
+            ExportFormat::Gif => "gif",
+        }
+    }
+}
+
+/// Options for writing an edited clip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportOptions {
+    #[serde(default)]
+    pub preset: ExportPreset,
+    #[serde(default)]
+    pub resolution: ExportResolution,
+    #[serde(default)]
+    pub fps: ExportFps,
+    /// Output quality from 0 (smaller file) to 100 (best quality).
+    #[serde(default = "default_export_quality")]
+    pub quality: u8,
+    #[serde(default)]
+    pub destination: ExportDestination,
+    #[serde(default)]
+    pub format: ExportFormat,
+    /// Size cap in megabytes for the Discord preset. Zero means 20 MB.
+    #[serde(default)]
+    pub max_size_mb: u32,
+}
+
+fn default_export_quality() -> u8 {
+    70
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            preset: ExportPreset::Exact,
+            resolution: ExportResolution::Source,
+            fps: ExportFps::Source,
+            quality: default_export_quality(),
+            destination: ExportDestination::Library,
+            format: ExportFormat::Mp4,
+            max_size_mb: 20,
+        }
+    }
+}
+
+/// A prepared audio track used for playback and export.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedTrack {
     pub stream_index: u32,
     pub label: String,
-    /// The extracted audio file the webview plays.
+    /// The extracted audio file the player reads.
     pub audio_path: String,
-    /// The waveform peaks, as a list of `[min, max]` pairs per bucket.
-    pub peaks: Vec<[f32; 2]>,
-    pub peaks_per_second: f32,
     pub duration_seconds: f64,
-    /// The kind of source that was recorded into this track, when it is known. This is
-    /// how the editor knows which track is the microphone.
+    /// Most negative full-scale sample (-1..0) per summary bucket across the source duration.
+    /// Starts at zero so every column stays anchored to the waveform baseline.
     #[serde(default)]
-    pub source_kind: Option<AudioSourceKind>,
+    pub min: Vec<f32>,
+    /// Most positive full-scale sample (0..1) per summary bucket across the source duration.
+    #[serde(default)]
+    pub max: Vec<f32>,
+    /// Full-scale RMS envelope (0..1) matching `min`/`max`, drawn as the bright inner waveform.
+    #[serde(default)]
+    pub rms: Vec<f32>,
 }
 
 /// Everything the editor needs to open one clip.
@@ -1142,9 +2256,18 @@ pub enum Command {
     PrepareClipPlayback {
         clip_id: String,
     },
+    /// Prepare an extra editor source clip with cached WAV tracks and waveform peaks.
+    PrepareEditorSource {
+        clip_id: String,
+    },
     /// Export the edited clip.
     ExportClip {
         edits: EditModel,
+    },
+    /// Export an edited clip with preset, resolution and destination options.
+    ExportProject {
+        edits: EditModel,
+        options: ExportOptions,
     },
     /// Save a trimmed copy of a clip as a new library clip.
     SaveClipCopy {
@@ -1269,7 +2392,7 @@ pub enum Reply {
     ClipPrepared {
         clip: PreparedClip,
     },
-    /// Independent playback tracks for the viewer, without waveform peaks.
+    /// Independent playback tracks for the viewer, with cached waveform peaks.
     ClipPlayback {
         clip: PreparedClip,
     },

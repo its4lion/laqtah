@@ -264,9 +264,16 @@ fn window_close_keeps_capture_but_full_quit_stops_capture_export_and_window() {
         trim_start: 0.0,
         trim_end: 2.0,
         tracks: vec![],
-        duck_under_mic: false,
-        duck_stream_index: 0,
         version: 1,
+        segments: Vec::new(),
+        sources: Vec::new(),
+        settings: Default::default(),
+        texts: Vec::new(),
+        graphics: Vec::new(),
+        captions: Vec::new(),
+        markers: Vec::new(),
+        audio_detached: false,
+        audio_clips: Vec::new(),
     };
     let export = std::thread::spawn(move || {
         ControllerClient::connect(&socket).unwrap().send(&Command::ExportClip { edits }).unwrap()
@@ -407,9 +414,16 @@ fn native_tray_and_notifications_use_one_recorder_and_quit_all_owned_workers() {
         trim_start: 0.0,
         trim_end: 2.0,
         tracks: vec![],
-        duck_under_mic: false,
-        duck_stream_index: 0,
         version: 1,
+        segments: Vec::new(),
+        sources: Vec::new(),
+        settings: Default::default(),
+        texts: Vec::new(),
+        graphics: Vec::new(),
+        captions: Vec::new(),
+        markers: Vec::new(),
+        audio_detached: false,
+        audio_clips: Vec::new(),
     };
     let export = std::thread::spawn(move || {
         ControllerClient::connect(&socket).unwrap().send(&Command::ExportClip { edits }).unwrap()

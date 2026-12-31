@@ -7,6 +7,9 @@ edition = "2024"
 name = "laqtah"
 path = "src/main.rs"
 
+[features]
+hot = ["laqtah-ui/hot"]
+
 [dependencies]
 anyhow = "1"
 laqtah-capabilities = { path = "../laqtah-capabilities" }

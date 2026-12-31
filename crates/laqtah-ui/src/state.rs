@@ -14,8 +14,8 @@ use crate::viewer_timeline::{
 use chrono::Datelike;
 use laqtah_contract::{
     AudioSourceKind, Capabilities, CaptureMode, CaptureState, CaptureStatus, ClipSummary,
-    DesktopStatus, EditModel, PreparedClip, RecordingChange, RecordingDefaults, Reply, SaveResult,
-    SaveShortcut, UpdateStatus,
+    DesktopStatus, EditModel, EditorDraft, PreparedClip, RecordingChange, RecordingDefaults, Reply,
+    SaveResult, SaveShortcut, UpdateStatus,
 };
 use laqtah_ipc::ui_instance::Target;
 use laqtah_media::edits as edit_helpers;
@@ -23,6 +23,7 @@ use laqtah_media::hover::{HoverCache, HoverFrames};
 use laqtah_storage::appearance::{
     AppearanceMode, AppearancePreferences, MotionChoice, PalettePreset, ThemeChoice,
 };
+use laqtah_storage::editor_layout::EditorLayoutPreferences;
 use laqtah_storage::onboarding::OnboardingRecord;
 use rune::{Image, ImageCache, Pixels};
 use std::{
@@ -34,6 +35,24 @@ use std::{
     sync::{Arc, mpsc::Sender},
     time::{Duration, Instant},
 };
+
+/// Serialized background writer for standalone drafts, so slider and typing commits never
+/// block the interface thread on an fsync. Jobs run in order, so the newest draft wins.
+fn draft_save_queue() -> &'static std::sync::mpsc::Sender<(std::path::PathBuf, EditorDraft)> {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<(std::path::PathBuf, EditorDraft)>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<(std::path::PathBuf, EditorDraft)>();
+        let _ = std::thread::Builder::new().name("draft-save".into()).spawn(move || {
+            while let Ok((root, draft)) = receiver.recv() {
+                if let Err(error) = edit_helpers::save_draft(&root, &draft) {
+                    eprintln!("laqtah: could not save draft {}: {error:#}", draft.draft_id);
+                }
+            }
+        });
+        sender
+    })
+}
 
 /// The size the library's thumbnails are drawn at, in points. The controller makes the stills
 /// 320 pixels wide, so this is the size that keeps them sharp on a 2x screen.
@@ -211,6 +230,47 @@ impl GameFilter {
     }
 }
 
+/// One card in the library grid: a real recording or a standalone editor draft.
+#[derive(Clone, Copy)]
+pub enum LibraryEntry<'a> {
+    Clip(&'a ClipSummary),
+    Draft { draft: &'a EditorDraft, source: &'a ClipSummary },
+}
+
+impl<'a> LibraryEntry<'a> {
+    fn created_at_unix(self) -> u64 {
+        match self {
+            Self::Clip(clip) => clip.created_at_unix,
+            Self::Draft { draft, .. } => draft.created_at_unix,
+        }
+    }
+
+    fn size_bytes(self) -> Option<u64> {
+        match self {
+            Self::Clip(clip) => clip.size_bytes,
+            Self::Draft { .. } => None,
+        }
+    }
+
+    fn title(self) -> String {
+        match self {
+            Self::Clip(clip) => clip_title(clip),
+            Self::Draft { draft, .. } => draft_title(draft),
+        }
+    }
+
+    fn game(self) -> Option<&'a str> {
+        match self {
+            Self::Clip(clip) => clip_game(clip),
+            Self::Draft { source, .. } => clip_game(source),
+        }
+    }
+
+    pub fn is_draft(&self) -> bool {
+        matches!(*self, Self::Draft { .. })
+    }
+}
+
 /// The heading used for clips whose library summary has no game.
 pub const NO_GAME_LABEL: &str = "No game";
 
@@ -323,9 +383,10 @@ pub enum SettingsSection {
 
 /// The UI's recording-mode choice for the Audio page.
 ///
-/// The Audio page's two layouts. "All PC audio" records one default system output; "Separate
-/// sources" records any explicit combination of devices and applications. Microphones always
-/// live in their own card and are never disabled by switching layouts.
+/// The Audio page's two layouts. "All PC audio" records every detected playback output (each
+/// as its own track); "Separate sources" records any explicit combination of devices and
+/// applications. Microphones always live in their own card and are never disabled by switching
+/// layouts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AudioMode {
     #[default]
@@ -351,6 +412,40 @@ impl AudioMode {
 
 fn is_microphone(kind: AudioSourceKind) -> bool {
     matches!(kind, AudioSourceKind::DefaultInput | AudioSourceKind::Input)
+}
+
+/// A source that represents system playback rather than a microphone or one application.
+fn is_playback_source(kind: AudioSourceKind) -> bool {
+    matches!(
+        kind,
+        AudioSourceKind::DefaultOutput | AudioSourceKind::OutputMonitor | AudioSourceKind::Output
+    )
+}
+
+/// The playback devices "All PC audio" records.
+///
+/// Explicit playback endpoints/monitors cover every detected output (including the device that
+/// is currently the system default), so the dynamic `DefaultOutput` pseudo-source is only the
+/// fallback when a backend reports no explicit devices. Selecting both would record the
+/// default device twice.
+fn all_pc_playback_ids(capabilities: &Capabilities) -> Vec<&str> {
+    let explicit: Vec<&str> = capabilities
+        .audio_sources
+        .iter()
+        .filter(|source| {
+            matches!(source.kind, AudioSourceKind::OutputMonitor | AudioSourceKind::Output)
+        })
+        .map(|source| source.id.as_str())
+        .collect();
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    capabilities
+        .audio_sources
+        .iter()
+        .filter(|source| source.kind == AudioSourceKind::DefaultOutput)
+        .map(|source| source.id.as_str())
+        .collect()
 }
 
 /// How the controller connection is doing.
@@ -545,6 +640,8 @@ pub struct State {
     /// Whether appearance changes should be written to `config.toml` (the real window) or
     /// kept in memory (tests and scripted headless renders).
     pub(crate) persist_appearance: bool,
+    /// Whether editor panel size changes should be written to `config.toml`.
+    pub(crate) persist_editor_layout: bool,
     pub recording_menu_open: bool,
     pub quality_menu_open: bool,
     pub replay_menu_open: bool,
@@ -558,6 +655,9 @@ pub struct State {
     pub last_screen_target: Option<String>,
     pub audio_sources_expanded: bool,
     pub audio_mode: AudioMode,
+    /// Application labels discovered during this window session, so the Audio page can remind
+    /// the user which inactive apps will reappear once they play audio again.
+    pub remembered_audio_apps: Vec<String>,
     /// Whether the mode was derived from the loaded selection or chosen by the user. Once set,
     /// capability refreshes never replace the user's mode.
     audio_mode_initialized: bool,
@@ -592,6 +692,8 @@ pub struct State {
     pub update_notes_open: bool,
     pub library: Option<LibraryInfo>,
     pub clips: Vec<ClipSummary>,
+    /// Standalone editor drafts, stored outside the recordings and listed as their own cards.
+    pub drafts: Vec<EditorDraft>,
     pub clips_loaded: bool,
     pub pending: Option<Pending>,
     pub notice: Option<Notice>,
@@ -603,6 +705,8 @@ pub struct State {
     pub library_favorites: bool,
     /// Which library header select is open, if any.
     pub library_menu: Option<String>,
+    /// The draft whose delete confirmation is open on its library card.
+    pub draft_delete_confirm: Option<String>,
     /// The card whose muted hover preview is on screen, after the hover delay.
     pub hover_clip: Option<String>,
     active_hover: Option<ActiveHover>,
@@ -613,13 +717,36 @@ pub struct State {
     pub prepared: Option<PreparedClip>,
     /// The decoded frames of the opened clip.
     pub preview: Option<Preview>,
-    /// The edits of the opened clip: trim, gain, mute, ducking.
+    /// The edits of the opened clip: trim, spans, overlays and saved viewer track mutes.
     pub edits: Option<EditModel>,
+    /// The standalone draft currently open in the editor, when one is being edited.
+    pub active_draft_id: Option<String>,
+    /// A draft loaded from disk while its source recording is being prepared.
+    pending_draft_edits: Option<EditorDraft>,
+    /// Initial edits copied from the viewer or a clip when creating a new draft.
+    new_draft_base: Option<EditModel>,
+    /// True while the editor is waiting for a source recording so it can create its draft.
+    creating_new_draft: bool,
     pub history: edit_helpers::History,
-    pub solo_track: Option<u32>,
+    /// Edit model before the current continuous gesture (slider drag or typing session), so
+    /// preview updates stay live while undo history and disk see one commit on release/blur.
+    pub(crate) live_edit_origin: Option<EditModel>,
     pub preview_muted: bool,
+    /// Timeline editor state for the open clip.
+    pub editor: crate::editor::EditorState,
+    /// Decoded image overlays for the editor preview, keyed by graphic id.
+    pub graphic_pixels: HashMap<String, Pixels>,
+    /// Image path requested for each graphic id, so a replacement decodes again and stale
+    /// background results are discarded.
+    pub(crate) graphic_source_paths: HashMap<String, String>,
+    pub(crate) graphic_pixels_tx: std::sync::mpsc::Sender<(String, String, Pixels)>,
+    pub(crate) graphic_pixels_rx: std::sync::mpsc::Receiver<(String, String, Pixels)>,
     /// Whether an export is running.
     pub exporting: bool,
+    /// Progress (0..=1) of the running editor export, when known.
+    pub export_progress: Option<f64>,
+    /// Why the last editor export failed, shown inline in the export dialog.
+    pub export_error: Option<String>,
     pub(crate) persist_edits: bool,
     /// The stills the library shows, by clip id.
     pub thumbnails: HashMap<String, Image>,
@@ -631,6 +758,11 @@ pub struct State {
     pub viewer_fullscreen: bool,
     /// Whether the viewer's audio-track dropdown is open above the timeline.
     pub viewer_audio_menu: bool,
+    /// Whether the viewer timeline draws an audio waveform over the filmstrip.
+    pub viewer_show_waveform: bool,
+    /// Specific track stream whose waveform is pinned in the viewer, or `None` for the first
+    /// audible track.
+    pub viewer_waveform_track: Option<u32>,
     /// Which trim edge is being dragged right now: `true` for the in point, `false` for out.
     pub viewer_trim_edge: Option<bool>,
     pub viewer_delete_confirm: bool,
@@ -643,7 +775,7 @@ pub struct State {
     /// preview because it needs per-track mixing.
     pub viewer_media: Option<rune::Player>,
     viewer_media_state: Option<rune::PlayerState>,
-    /// The viewer's playback tracks prepared without waveform peaks.
+    /// The viewer's playback tracks prepared with waveform peaks.
     pub viewer_prepared: Option<PreparedClip>,
     /// The mixer that plays the viewer's independent tracks while Rune's video plays muted.
     viewer_audio: Option<ViewerAudio>,
@@ -663,6 +795,9 @@ pub struct State {
     /// The viewer filmstrip, decoded in memory for this open viewer only.
     pub viewer_strip: Option<Filmstrip>,
     viewer_strip_generation: u64,
+    /// The editor filmstrip for the clip open in the timeline editor.
+    pub editor_strip: Option<Filmstrip>,
+    editor_strip_generation: u64,
     /// Rune's setup waker, handed to each viewer player so end-of-stream wakes the loop.
     pub viewer_waker: Option<rune::Waker>,
     pub viewer_volume: u8,
@@ -676,7 +811,7 @@ pub struct State {
     pub viewer_update_progress: Option<f64>,
     pub library_scroll: Rc<Cell<f32>>,
     /// The frame count the view last drew, so a new frame asks for a new frame.
-    preview_generation: u64,
+    pub(crate) preview_generation: u64,
     /// The window's content size, as the last layout measured it (the app resizes itself on
     /// Linux's borderless window).
     pub window: (f32, f32),
@@ -692,11 +827,12 @@ pub struct State {
     #[allow(dead_code)]
     shortcut_bindings: Vec<SaveShortcut>,
     open_on_load: bool,
-    actions: Option<Sender<Action>>,
+    pub(crate) actions: Option<Sender<Action>>,
 }
 
 impl Default for State {
     fn default() -> Self {
+        let (graphic_pixels_tx, graphic_pixels_rx) = std::sync::mpsc::channel();
         Self {
             view: View::Library,
             onboarding: None,
@@ -711,6 +847,7 @@ impl Default for State {
             settings_menu: None,
             appearance: AppearancePreferences::default(),
             persist_appearance: false,
+            persist_editor_layout: false,
             recording_menu_open: false,
             quality_menu_open: false,
             replay_menu_open: false,
@@ -722,6 +859,7 @@ impl Default for State {
             last_screen_target: None,
             audio_sources_expanded: false,
             audio_mode: AudioMode::AllPcAudio,
+            remembered_audio_apps: Vec::new(),
             audio_mode_initialized: false,
             audio_watch_active: false,
             mic_level: 0,
@@ -741,6 +879,7 @@ impl Default for State {
             update_notes_open: false,
             library: None,
             clips: Vec::new(),
+            drafts: Vec::new(),
             clips_loaded: false,
             pending: None,
             notice: None,
@@ -750,6 +889,7 @@ impl Default for State {
             library_game_filter: GameFilter::default(),
             library_favorites: false,
             library_menu: None,
+            draft_delete_confirm: None,
             hover_clip: None,
             active_hover: None,
             hover_scroll: 0.0,
@@ -763,10 +903,21 @@ impl Default for State {
             shortcut_ids: Vec::new(),
             shortcut_bindings: Vec::new(),
             edits: None,
+            active_draft_id: None,
+            pending_draft_edits: None,
+            new_draft_base: None,
+            creating_new_draft: false,
             history: edit_helpers::History::default(),
-            solo_track: None,
+            live_edit_origin: None,
             preview_muted: false,
+            editor: crate::editor::EditorState::default(),
+            graphic_pixels: HashMap::new(),
+            graphic_source_paths: HashMap::new(),
+            graphic_pixels_tx,
+            graphic_pixels_rx,
             exporting: false,
+            export_progress: None,
+            export_error: None,
             persist_edits: false,
             thumbnails: HashMap::new(),
             asked: HashSet::new(),
@@ -774,6 +925,8 @@ impl Default for State {
             viewer_details: false,
             viewer_fullscreen: false,
             viewer_audio_menu: false,
+            viewer_show_waveform: false,
+            viewer_waveform_track: None,
             viewer_trim_edge: None,
             viewer_delete_confirm: false,
             viewer_scrub: None,
@@ -790,6 +943,8 @@ impl Default for State {
             viewer_saved_edits: None,
             viewer_timeline: ViewerTimeline::default(),
             viewer_strip: None,
+            editor_strip: None,
+            editor_strip_generation: 0,
             viewer_save_dialog: false,
             viewer_copy_progress: None,
             viewer_update_progress: None,
@@ -897,10 +1052,13 @@ impl State {
         }
     }
 
-    fn send(&mut self, action: Action, pending: Option<Pending>) {
+    pub(crate) fn send(&mut self, action: Action, pending: Option<Pending>) -> bool {
         if self.actions.as_ref().is_some_and(|actions| actions.send(action).is_ok()) {
             self.pending = pending;
             self.notice = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -1163,8 +1321,9 @@ impl State {
         {
             return;
         }
-        self.update_checking = true;
-        self.send(Action::CheckForUpdates, self.pending);
+        if self.send(Action::CheckForUpdates, self.pending) {
+            self.update_checking = true;
+        }
     }
 
     /// Stops reporting one release version; a newer version appears again.
@@ -1320,33 +1479,44 @@ impl State {
         self.change_recording(RecordingChange::SaveSeconds(seconds));
     }
 
-    /// Switches the Audio page layout and makes "All PC audio" obey its default-output rule.
+    /// Switches the Audio page layout and makes "All PC audio" include every playback output.
     ///
-    /// "All PC audio" disables any selected non-microphone source other than the default
-    /// output and enables the default output when available. Microphones are never touched.
-    /// Switching to "Separate sources" leaves the explicit selection alone so the user can add
-    /// or remove any device or application in the unified source list.
+    /// "All PC audio" enables every detected playback device (each becomes its own track),
+    /// disables selected applications and other non-microphone extras, and never touches
+    /// microphones. Switching to "Separate sources" leaves the explicit selection alone so the
+    /// user can add or remove any device or application in the unified source list.
     pub fn set_audio_mode(&mut self, mode: AudioMode) {
         self.audio_mode_initialized = true;
         if self.audio_mode == mode || !self.can_change_capture() {
             return;
         }
         self.audio_mode = mode;
-        if mode != AudioMode::AllPcAudio {
+        if mode == AudioMode::AllPcAudio {
+            self.sync_all_pc_audio();
+        }
+    }
+
+    /// Reconciles the selected sources with "All PC audio": every detected playback device is
+    /// enabled, selected applications and the redundant default alias are left out, and
+    /// microphones keep whatever the user set.
+    fn sync_all_pc_audio(&mut self) {
+        if !self.audio_mode_initialized || self.audio_mode != AudioMode::AllPcAudio {
             return;
         }
         let (Some(defaults), Some(capabilities)) = (&self.defaults, &self.capabilities) else {
             return;
         };
-        let kind_of = |id: &str| {
-            capabilities.audio_sources.iter().find(|source| source.id == id).map(|s| s.kind)
-        };
+        let playback_ids: HashSet<&str> = all_pc_playback_ids(capabilities).into_iter().collect();
+        if playback_ids.is_empty() {
+            return;
+        }
         let mut changes = Vec::new();
         for id in &defaults.capture.audio_source_ids {
-            let Some(kind) = kind_of(id) else {
+            let Some(source) = capabilities.audio_sources.iter().find(|source| source.id == *id)
+            else {
                 continue;
             };
-            if is_microphone(kind) || kind == AudioSourceKind::DefaultOutput {
+            if is_microphone(source.kind) || playback_ids.contains(id.as_str()) {
                 continue;
             }
             changes.push(RecordingChange::AudioSource { id: id.clone(), enabled: false });
@@ -1354,7 +1524,7 @@ impl State {
         for source in capabilities
             .audio_sources
             .iter()
-            .filter(|source| source.kind == AudioSourceKind::DefaultOutput)
+            .filter(|source| playback_ids.contains(source.id.as_str()))
             .filter(|source| !defaults.capture.audio_source_ids.contains(&source.id))
         {
             changes.push(RecordingChange::AudioSource { id: source.id.clone(), enabled: true });
@@ -1363,8 +1533,8 @@ impl State {
     }
 
     /// Derives the starting layout from the saved explicit source selection. Runs once, when both
-    /// the defaults and the capabilities are first available; later capability refreshes never
-    /// override a layout the user chose.
+    /// the defaults and the capabilities are first available. Later capability refreshes keep
+    /// the chosen layout and, in All PC audio mode, add newly connected playback devices.
     fn initialize_audio_mode(&mut self) {
         if self.audio_mode_initialized {
             return;
@@ -1373,15 +1543,34 @@ impl State {
             return;
         };
         let selected = &defaults.capture.audio_source_ids;
-        let separate = selected.iter().any(|id| {
-            capabilities.audio_sources.iter().find(|source| source.id == *id).is_some_and(
-                |source| {
-                    !is_microphone(source.kind) && source.kind != AudioSourceKind::DefaultOutput
-                },
-            )
-        });
+        let desired = all_pc_playback_ids(capabilities);
+        let selected_sources: Vec<&laqtah_contract::AudioSource> = selected
+            .iter()
+            .filter_map(|id| capabilities.audio_sources.iter().find(|source| source.id == *id))
+            .collect();
+        let has_non_playback = selected_sources
+            .iter()
+            .any(|source| !is_microphone(source.kind) && !is_playback_source(source.kind));
+        let selected_playback: Vec<&laqtah_contract::AudioSource> = selected_sources
+            .iter()
+            .copied()
+            .filter(|source| is_playback_source(source.kind))
+            .collect();
+        let selected_explicit =
+            selected_playback.iter().any(|source| source.kind != AudioSourceKind::DefaultOutput);
+        let selected_default_alias =
+            selected_playback.iter().any(|source| source.kind == AudioSourceKind::DefaultOutput);
+        let all_desired_selected = !desired.is_empty()
+            && desired.iter().all(|want| selected.iter().any(|have| have.as_str() == *want));
+        // A legacy All PC audio selection stored only the default output; treat it as the
+        // simple layout and let the sync below replace it with every explicit playback device.
+        let separate = has_non_playback
+            || (selected_explicit && (selected_default_alias || !all_desired_selected));
         self.audio_mode = if separate { AudioMode::Separate } else { AudioMode::AllPcAudio };
         self.audio_mode_initialized = true;
+        if !separate {
+            self.sync_all_pc_audio();
+        }
     }
 
     /// Toggles one source without changing the Audio page layout.
@@ -1598,10 +1787,16 @@ impl State {
         if unchanged {
             return;
         }
+        let previous = self.defaults.as_ref().map(|defaults| defaults.capture.audio_volume(&id));
         if let Some(defaults) = self.defaults.as_mut() {
             defaults.capture.set_audio_volume(&id, percent);
         }
-        self.save_setting(Action::ChangeAudioVolume { id, percent });
+        if !self.save_setting(Action::ChangeAudioVolume { id: id.clone(), percent }) {
+            if let (Some(previous), Some(defaults)) = (previous, self.defaults.as_mut()) {
+                defaults.capture.set_audio_volume(&id, previous);
+            }
+            self.notice = Some(Notice::error("Could not reach the recorder bridge."));
+        }
     }
 
     pub fn can_change_capture(&self) -> bool {
@@ -1625,7 +1820,9 @@ impl State {
             |state: &mut State, result, _| match result {
                 Ok(Some(path)) if state.can_change_capture() => {
                     match path.into_os_string().into_string() {
-                        Ok(root) => state.save_setting(Action::SetLibrary(root)),
+                        Ok(root) => {
+                            let _ = state.save_setting(Action::SetLibrary(root));
+                        }
                         Err(_) => {
                             state.apply(Update::Error(
                                 "The folder path must be valid Unicode.".into(),
@@ -1647,10 +1844,13 @@ impl State {
         );
     }
 
-    fn save_setting(&mut self, action: Action) {
+    fn save_setting(&mut self, action: Action) -> bool {
         if self.actions.as_ref().is_some_and(|actions| actions.send(action).is_ok()) {
             self.settings_saving = true;
             self.notice = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -1663,7 +1863,10 @@ impl State {
     pub fn retry(&mut self) {
         self.connection = Connection::Connecting;
         self.connection_error = None;
-        self.send(Action::Retry, None);
+        if !self.send(Action::Retry, None) {
+            self.connection = Connection::Offline;
+            self.connection_error = Some("Could not reach the recorder bridge.".into());
+        }
     }
 
     /// True while an audio-settings surface is on screen. The first-run setup reuses the same
@@ -1696,10 +1899,13 @@ impl State {
         if self.connection != Connection::Ready {
             return;
         }
-        if let Some(actions) = &self.actions {
-            let _ = actions.send(Action::RefreshCapabilities);
+        if self
+            .actions
+            .as_ref()
+            .is_some_and(|actions| actions.send(Action::RefreshCapabilities).is_ok())
+        {
+            self.last_capabilities_refresh = Some(Instant::now());
         }
-        self.last_capabilities_refresh = Some(Instant::now());
     }
 
     /// The fallback poll. Events from the bridge are the normal path; this catches a missed
@@ -1735,6 +1941,16 @@ impl State {
         self.appearance = AppearancePreferences::load();
         self.persist_appearance = true;
         self.apply_color_scheme();
+    }
+
+    /// Loads the saved editor panel sizes for a real window. Headless renders and tests keep
+    /// the deterministic defaults unless a scene sets them.
+    pub(crate) fn load_editor_layout(&mut self) {
+        let layout = EditorLayoutPreferences::load();
+        self.editor.assets_w = layout.assets_width;
+        self.editor.inspector_w = layout.inspector_width;
+        self.editor.timeline_h = layout.timeline_height;
+        self.persist_editor_layout = true;
     }
 
     /// Whether the window should draw dark, following the OS only when Appearance is System.
@@ -1804,6 +2020,7 @@ impl State {
             return;
         }
         if view != self.view {
+            self.commit_live_edit();
             self.clear_clip();
             self.stop_hover_preview();
         }
@@ -1856,16 +2073,159 @@ impl State {
             .map(|clip| clip.clip_id.clone())
             .collect();
         for clip_id in wanted {
-            self.asked.insert(clip_id.clone());
-            self.send(Action::Thumbnail(clip_id), None);
+            if self.send(Action::Thumbnail(clip_id.clone()), None) {
+                self.asked.insert(clip_id);
+            }
+        }
+    }
+
+    fn library_root_dir(&self) -> Option<std::path::PathBuf> {
+        let root = std::path::PathBuf::from(&self.library.as_ref()?.root);
+        root.is_dir().then_some(root)
+    }
+
+    /// Re-reads standalone editor drafts from the current library root.
+    pub fn reload_drafts(&mut self) {
+        if self.active_draft_id.is_some() {
+            return;
+        }
+        let Some(root) = self.library_root_dir() else {
+            self.drafts.clear();
+            return;
+        };
+        self.drafts = edit_helpers::list_drafts(&root);
+    }
+
+    fn persist_draft(&mut self, draft: &EditorDraft) {
+        if !self.persist_edits {
+            return;
+        }
+        let Some(root) = self.library_root_dir() else {
+            return;
+        };
+        let _ = draft_save_queue().send((root, draft.clone()));
+    }
+
+    fn create_draft_record(&mut self, clip_id: String, mut edits: EditModel) -> EditorDraft {
+        let now = unix_now();
+        edits.clip_id = clip_id.clone();
+        let draft = EditorDraft {
+            draft_id: format!("draft-{}", laqtah_storage::storage::new_clip_id()),
+            clip_id,
+            created_at_unix: now,
+            updated_at_unix: now,
+            edits,
+        };
+        self.drafts.push(draft.clone());
+        self.active_draft_id = Some(draft.draft_id.clone());
+        self.persist_draft(&draft);
+        draft
+    }
+
+    fn finish_new_draft(&mut self, prepared: PreparedClip, mut edits: EditModel) {
+        crate::editor::prepare_loaded_edits(&mut edits, prepared.duration_seconds);
+        self.creating_new_draft = false;
+        let draft = self.create_draft_record(prepared.clip_id.clone(), edits);
+        self.editor_loaded(prepared, draft.edits);
+    }
+
+    /// Starts a fresh standalone draft for a recording, leaving the source clip untouched.
+    pub(crate) fn begin_new_draft_for_clip(&mut self, clip_id: String) {
+        self.graphic_pixels.clear();
+        self.graphic_source_paths.clear();
+        self.preview = None;
+        self.prepared = None;
+        self.edits = None;
+        self.editor_strip = None;
+        self.preview_generation = 0;
+        self.history = edit_helpers::History::default();
+        self.notice = None;
+        self.editor.reset_for_clip();
+        self.active_draft_id = None;
+        self.pending_draft_edits = None;
+        self.new_draft_base = None;
+        self.creating_new_draft = true;
+        self.persist_edits = true;
+        self.selected_clip = Some(clip_id.clone());
+        self.view = View::Editor;
+        if self.connection == Connection::Ready {
+            self.send(Action::OpenClip(clip_id), None);
+        } else {
+            self.notice = Some(Notice::error("The recorder is offline; connect to edit clips."));
+        }
+    }
+
+    /// Whether a source preparation reply still belongs to the open editor session.
+    fn editor_wants_source(&self, clip_id: &str) -> bool {
+        if self.editor.pending_external.as_deref() == Some(clip_id) {
+            return true;
+        }
+        self.edits
+            .as_ref()
+            .is_some_and(|edits| edits.sources.iter().any(|source| source == clip_id))
+    }
+
+    /// Opens a saved standalone draft in the timeline editor.
+    pub fn open_draft(&mut self, draft_id: String) {
+        self.stop_hover_preview();
+        self.library_menu = None;
+        self.draft_delete_confirm = None;
+        let Some(draft) = self.drafts.iter().find(|draft| draft.draft_id == draft_id).cloned()
+        else {
+            return;
+        };
+        if !self.clips.iter().any(|clip| clip.clip_id == draft.clip_id) {
+            self.notice = Some(Notice::error("The source clip for this draft is missing."));
+            return;
+        }
+        self.clear_clip();
+        self.selected_clip = Some(draft.clip_id.clone());
+        self.active_draft_id = Some(draft.draft_id.clone());
+        self.pending_draft_edits = Some(draft.clone());
+        self.creating_new_draft = false;
+        self.new_draft_base = None;
+        self.persist_edits = true;
+        self.view = View::Editor;
+        self.notice = None;
+        self.editor.reset_for_clip();
+        if self.connection == Connection::Ready && self.actions.is_some() {
+            self.preview = None;
+            self.send(Action::OpenClip(draft.clip_id.clone()), None);
+        } else {
+            self.notice = Some(Notice::error("The recorder is offline; connect to edit drafts."));
+        }
+    }
+
+    pub fn ask_delete_draft(&mut self, draft_id: String) {
+        if self.drafts.iter().any(|draft| draft.draft_id == draft_id) {
+            self.draft_delete_confirm = Some(draft_id);
+        }
+    }
+
+    pub fn cancel_delete_draft(&mut self) {
+        self.draft_delete_confirm = None;
+    }
+
+    pub fn confirm_delete_draft(&mut self) {
+        let Some(draft_id) = self.draft_delete_confirm.take() else {
+            return;
+        };
+        if self.active_draft_id.as_deref() == Some(draft_id.as_str()) {
+            return;
+        }
+        self.drafts.retain(|draft| draft.draft_id != draft_id);
+        if let Some(root) = self.library_root_dir() {
+            edit_helpers::remove_draft(&root, &draft_id);
         }
     }
 
     /// Opens the saved recording in the Library viewer.
     pub fn open_viewer(&mut self, id: String) {
+        let keep_fullscreen = self.viewer_fullscreen && self.view == View::Viewer;
         self.stop_hover_preview();
         self.library_menu = None;
         self.clear_clip();
+        self.viewer_fullscreen = keep_fullscreen;
         self.selected_clip = Some(id);
         self.notice = None;
         if self.selected().is_none() {
@@ -1905,23 +2265,23 @@ impl State {
             return;
         }
         if self.connection == Connection::Ready
-            && self.actions.is_some()
             && let Some(id) = self.selected_clip.clone()
+            && self.send(Action::PrepareViewerPlayback(id), None)
         {
             self.viewer_playback_requested = true;
-            self.send(Action::PrepareViewerPlayback(id), None);
         }
     }
 
-    /// Opens the saved file in Rune's native player. Audio starts at the viewer's volume and
-    /// uses the clip's default mix track until the viewer track mixer is ready.
+    /// Opens the saved file in Rune's native player. While track preparation is possible the
+    /// native default mix starts muted, so a clip with saved mutes never briefly plays the wrong
+    /// mix; the mixer takes over when ready and the native audio returns if preparation fails.
     fn open_native_viewer(&mut self) {
         self.viewer_media = None;
         self.viewer_media_state = None;
         let Some(clip) = self.selected() else { return };
         let player = rune::Player::file(Path::new(&clip.path));
         player.set_volume(f32::from(self.viewer_volume) / 100.0);
-        player.set_muted(self.preview_muted);
+        player.set_muted(self.native_viewer_should_mute());
         if let Some(waker) = &self.viewer_waker {
             player.set_waker(waker.clone());
         }
@@ -1957,7 +2317,25 @@ impl State {
         self.viewer_playback_requested = true;
         if has_tracks {
             self.viewer_audio = Some(ViewerAudio::open(clip, tracks, volume));
+        } else {
+            // No prepared tracks: fall back to the native player's own mix.
+            if let Some(player) = &self.viewer_media {
+                player.set_volume(f32::from(self.viewer_volume) / 100.0);
+                player.set_muted(self.native_viewer_should_mute());
+            }
         }
+    }
+
+    /// Whether Rune's native player must stay silent: either the user muted it, the track mixer
+    /// owns playback, or the prepared tracks are still on their way. Until preparation finishes
+    /// the native default mix could leak muted or wrong per-track audio.
+    fn native_viewer_should_mute(&self) -> bool {
+        self.preview_muted
+            || self.viewer_audio_active
+            || (self.connection == Connection::Ready
+                && self.actions.is_some()
+                && self.viewer_audio_error.is_none()
+                && self.viewer_prepared.as_ref().is_none_or(|clip| !clip.tracks.is_empty()))
     }
 
     /// Applies the viewer's current volume and mute state to the native player and track mixer.
@@ -1972,7 +2350,7 @@ impl State {
                 player.set_muted(true);
             } else {
                 player.set_volume(f32::from(self.viewer_volume) / 100.0);
-                player.set_muted(self.preview_muted);
+                player.set_muted(self.native_viewer_should_mute());
             }
         }
     }
@@ -2052,8 +2430,24 @@ impl State {
         self.viewer_audio_menu = false;
     }
 
+    /// Toggles one track's waveform overlay on the viewer timeline. Clicking the active track's
+    /// waveform icon again hides it; clicking another track switches the source and shows it.
+    pub fn toggle_viewer_waveform_track(&mut self, stream_index: u32) {
+        if self.view != View::Viewer {
+            return;
+        }
+        if self.viewer_show_waveform && self.viewer_waveform_track == Some(stream_index) {
+            self.viewer_show_waveform = false;
+            return;
+        }
+        self.viewer_waveform_track = Some(stream_index);
+        self.viewer_show_waveform = true;
+        self.request_viewer_playback();
+    }
+
     pub fn edit_clip(&mut self) {
         if let Some(id) = self.selected_clip.clone() {
+            let base = self.edits.clone().filter(|edits| edits.clip_id == id);
             self.preview_generation = 0;
             self.preview_muted = false;
             self.persist_edits = true;
@@ -2065,18 +2459,22 @@ impl State {
             self.viewer_strip = None;
             self.viewer_strip_generation = 0;
             self.view = View::Editor;
-            // The editor request computes waveforms and reuses the cached WAV tracks the
-            // viewer prepared for per-track playback.
+            self.editor.reset_for_clip();
+            self.active_draft_id = None;
+            self.pending_draft_edits = None;
+            self.new_draft_base = base;
+            self.creating_new_draft = true;
+            // The editor reuses the prepared playback tracks the viewer cached.
             if self.prepared.is_none() {
                 self.preview = None;
                 self.send(Action::OpenClip(id), self.pending);
-            } else {
-                if self.preview.is_none()
-                    && let (Some(prepared), Some(edits)) = (&self.prepared, &self.edits)
-                {
-                    self.preview = Some(Preview::open(prepared.clone(), edits.clone()));
-                }
-                self.update_preview_mix();
+            } else if let Some(prepared) = self.prepared.clone() {
+                let base = self
+                    .new_draft_base
+                    .take()
+                    .filter(|edits| edits.clip_id == prepared.clip_id)
+                    .unwrap_or_else(|| edit_helpers::load(&prepared));
+                self.finish_new_draft(prepared, base);
             }
         }
     }
@@ -2157,8 +2555,12 @@ impl State {
             return false;
         }
         next.version = edits.version.saturating_add(1);
+        let saved_trim =
+            self.viewer_saved_edits.as_ref().map(|saved| (saved.trim_start, saved.trim_end));
+        self.viewer_trim_dirty = saved_trim.is_none_or(|(saved_start, saved_end)| {
+            (next.trim_start - saved_start).abs() > 1e-6 || (next.trim_end - saved_end).abs() > 1e-6
+        });
         self.edits = Some(next);
-        self.viewer_trim_dirty = true;
         self.update_preview_mix();
         true
     }
@@ -2443,6 +2845,8 @@ impl State {
         self.viewer_details = false;
         self.viewer_fullscreen = false;
         self.viewer_audio_menu = false;
+        self.viewer_show_waveform = false;
+        self.viewer_waveform_track = None;
         self.viewer_scrub = None;
         self.viewer_media = None;
         self.viewer_media_state = None;
@@ -2450,14 +2854,23 @@ impl State {
         self.viewer_timeline.reset();
         self.viewer_strip = None;
         self.viewer_strip_generation = 0;
+        self.editor_strip = None;
+        self.editor_strip_generation = 0;
+        self.graphic_pixels.clear();
+        self.graphic_source_paths.clear();
         self.open_on_load = false;
         self.selected_clip = None;
         self.prepared = None;
         self.preview = None;
         self.preview_generation = 0;
         self.edits = None;
+        self.active_draft_id = None;
+        self.pending_draft_edits = None;
+        self.new_draft_base = None;
+        self.creating_new_draft = false;
+        self.draft_delete_confirm = None;
         self.history = edit_helpers::History::default();
-        self.solo_track = None;
+        self.live_edit_origin = None;
         self.preview_muted = false;
         self.viewer_trim_edge = None;
         self.viewer_delete_confirm = false;
@@ -2559,17 +2972,14 @@ impl State {
         });
     }
 
-    pub fn toggle_mute(&mut self, stream_index: u32) {
-        self.change_edits(|edits| {
-            if let Some(track) = edits.tracks.iter_mut().find(|t| t.stream_index == stream_index) {
-                track.muted = !track.muted;
-            }
-        });
-    }
-
-    /// Toggles one track in the viewer and persists the track mute without committing any
-    /// pending viewer trim handles. The clip keeps playing with the new mix immediately.
-    pub fn toggle_viewer_track_mute(&mut self, stream_index: u32) {
+    /// Applies one track-field edit in the viewer without committing pending trim handles.
+    /// Continuous slider moves pass `persist = false`; release persists just the track change.
+    fn edit_viewer_track(
+        &mut self,
+        stream_index: u32,
+        persist: bool,
+        change: impl FnOnce(&mut laqtah_contract::TrackEdit),
+    ) {
         if self.view != View::Viewer {
             return;
         }
@@ -2582,38 +2992,50 @@ impl State {
             return;
         };
         let mut next = current.clone();
-        next.tracks[position].muted = !next.tracks[position].muted;
-        next.version = current.version.saturating_add(1);
-
-        let mut saved =
-            self.viewer_saved_edits.clone().filter(|saved| saved.clip_id == current.clip_id);
-        if let Some(saved) = saved.as_mut() {
-            if let Some(track) = saved.tracks.iter_mut().find(|t| t.stream_index == stream_index) {
-                track.muted = next.tracks[position].muted;
+        change(&mut next.tracks[position]);
+        let changed = next.tracks[position] != current.tracks[position];
+        if changed {
+            next.version = current.version.saturating_add(1);
+        }
+        if persist {
+            let mut saved =
+                self.viewer_saved_edits.clone().filter(|saved| saved.clip_id == current.clip_id);
+            if let Some(saved) = saved.as_mut() {
+                if let Some(track) =
+                    saved.tracks.iter_mut().find(|track| track.stream_index == stream_index)
+                {
+                    *track = next.tracks[position].clone();
+                } else {
+                    saved.tracks = next.tracks.clone();
+                }
+                saved.version = saved.version.saturating_add(1);
             } else {
-                saved.tracks = next.tracks.clone();
+                saved = Some(next.clone());
             }
-            saved.version = saved.version.saturating_add(1);
-        } else {
-            saved = Some(next.clone());
+            if let Some(saved) = &saved
+                && let Some(video) = self.current_video_path()
+                && let Err(error) = edit_helpers::save(saved, &video)
+            {
+                self.notice = Some(Notice::error(format!("Could not save edits: {error:#}")));
+            }
+            self.viewer_saved_edits = saved;
         }
-        if let Some(saved) = &saved
-            && let Some(video) = self.current_video_path()
-            && let Err(error) = edit_helpers::save(saved, &video)
-        {
-            self.notice = Some(Notice::error(format!("Could not save edits: {error:#}")));
+        if changed {
+            self.edits = Some(next);
+            self.update_preview_mix();
         }
-        self.viewer_saved_edits = saved;
-        self.edits = Some(next);
-        self.update_preview_mix();
     }
 
-    pub fn adjust_gain(&mut self, stream_index: u32, delta: f64) {
-        self.change_edits(|edits| {
-            if let Some(track) = edits.tracks.iter_mut().find(|t| t.stream_index == stream_index) {
-                track.gain_db = (track.gain_db + delta).clamp(-60.0, 12.0);
-            }
-        });
+    /// Toggles one track in the viewer and persists the track mute without committing any
+    /// pending viewer trim handles. The clip keeps playing with the new mix immediately.
+    pub fn toggle_viewer_track_mute(&mut self, stream_index: u32) {
+        self.edit_viewer_track(stream_index, true, |track| track.muted = !track.muted);
+    }
+
+    /// Sets one viewer track's gain live while its slider is dragged; release persists it.
+    pub fn viewer_set_track_volume_live(&mut self, stream_index: u32, volume: f32, done: bool) {
+        let volume = if volume.is_finite() { volume.clamp(0.0, 2.0) } else { 1.0 };
+        self.edit_viewer_track(stream_index, done, move |track| track.volume = volume);
     }
 
     pub fn toggle_preview_mute(&mut self) {
@@ -2629,12 +3051,63 @@ impl State {
         self.update_preview_mix();
     }
 
-    pub fn toggle_solo(&mut self, stream_index: u32) {
-        self.solo_track = (self.solo_track != Some(stream_index)).then_some(stream_index);
+    /// Applies a change for immediate preview during a continuous gesture without recording
+    /// undo history or writing the edit record to disk. The first call captures the starting
+    /// model for one coalesced history entry.
+    pub(crate) fn live_edit(&mut self, change: impl FnOnce(&mut EditModel)) {
+        let Some(current) = &self.edits else { return };
+        let mut next = current.clone();
+        change(&mut next);
+        if next != *current {
+            if self.live_edit_origin.is_none() {
+                self.live_edit_origin = Some(current.clone());
+            }
+            self.apply_live_edits(next);
+        }
+    }
+
+    pub(crate) fn apply_live_edits(&mut self, mut edits: EditModel) {
+        if let Some(current) = &self.edits {
+            edits.version = current.version.saturating_add(1);
+        }
+        self.edits = Some(edits);
+        self.editor_refresh_filmstrip();
+        crate::editor::clamp_selection(self);
+        self.editor_refresh_graphic_pixels();
         self.update_preview_mix();
     }
 
-    fn change_edits(&mut self, change: impl FnOnce(&mut EditModel)) {
+    /// Ends a continuous gesture, recording one undo entry and persisting once if it changed.
+    pub(crate) fn commit_live_edit(&mut self) {
+        let Some(origin) = self.live_edit_origin.take() else { return };
+        let Some(current) = self.edits.clone() else {
+            self.edits = Some(origin);
+            return;
+        };
+        if crate::editor::same_edit_content(&current, &origin) {
+            let mut restored = origin;
+            if let Some(previous) = &self.edits {
+                restored.version = previous.version;
+            }
+            self.edits = Some(restored);
+            self.update_preview_mix();
+            return;
+        }
+        self.history.record(&origin);
+        self.apply_edits(current);
+    }
+
+    pub(crate) fn editor_live_change(&mut self, done: bool, change: impl FnOnce(&mut EditModel)) {
+        self.live_edit(change);
+        if done {
+            self.commit_live_edit();
+        }
+    }
+
+    pub(crate) fn change_edits(&mut self, change: impl FnOnce(&mut EditModel)) {
+        // Any discrete change finishes a pending typing or slider gesture first, so history
+        // keeps the pre-gesture model as its undo point.
+        self.commit_live_edit();
         let Some(current) = &self.edits else { return };
         let mut next = current.clone();
         change(&mut next);
@@ -2645,38 +3118,72 @@ impl State {
     }
 
     pub fn undo(&mut self) {
+        self.commit_live_edit();
         if let Some(current) = &self.edits
             && let Some(previous) = self.history.undo(current)
         {
             self.apply_edits(previous);
+            if matches!(
+                self.editor.selection,
+                crate::editor::EditorSelection::Segment(_) | crate::editor::EditorSelection::Gap(_)
+            ) {
+                self.editor.selection = crate::editor::EditorSelection::None;
+                self.editor.inspector_tab = crate::editor::InspectorTab::General;
+            }
+            self.sync_editor_text_buffer();
         }
     }
 
     pub fn redo(&mut self) {
+        self.commit_live_edit();
         if let Some(current) = &self.edits
             && let Some(next) = self.history.redo(current)
         {
             self.apply_edits(next);
+            if matches!(
+                self.editor.selection,
+                crate::editor::EditorSelection::Segment(_) | crate::editor::EditorSelection::Gap(_)
+            ) {
+                self.editor.selection = crate::editor::EditorSelection::None;
+                self.editor.inspector_tab = crate::editor::InspectorTab::General;
+            }
+            self.sync_editor_text_buffer();
         }
     }
 
-    fn apply_edits(&mut self, mut edits: EditModel) {
+    pub(crate) fn apply_edits(&mut self, mut edits: EditModel) {
         if let Some(current) = &self.edits {
             edits.version = current.version.saturating_add(1);
         }
         // Commit the small edit record before returning to Rune. Closing the window right
         // after an edit must not discard it or wait for unrelated controller jobs.
-        if self.persist_edits
-            && let Some(video) = self.current_video_path()
-            && let Err(error) = edit_helpers::save(&edits, &video)
-        {
-            self.notice = Some(Notice::error(format!("Could not save edits: {error:#}")));
+        if self.persist_edits {
+            if let Some(draft_id) = self.active_draft_id.clone() {
+                let now = unix_now();
+                let updated =
+                    self.drafts.iter_mut().find(|draft| draft.draft_id == draft_id).map(|draft| {
+                        draft.edits = edits.clone();
+                        draft.updated_at_unix = now;
+                        draft.clone()
+                    });
+                if let Some(draft) = updated {
+                    self.persist_draft(&draft);
+                }
+            } else if let Some(video) = self.current_video_path()
+                && let Err(error) = edit_helpers::save(&edits, &video)
+            {
+                self.notice = Some(Notice::error(format!("Could not save edits: {error:#}")));
+            }
         }
         self.edits = Some(edits);
+        self.editor.timeline_view = self.editor_workspace_duration();
+        self.editor_refresh_filmstrip();
+        crate::editor::clamp_selection(self);
+        self.editor_refresh_graphic_pixels();
         self.update_preview_mix();
     }
 
-    fn update_preview_mix(&self) {
+    pub(crate) fn update_preview_mix(&self) {
         if self.view == View::Viewer {
             // The viewer mixer plays the independent tracks while Rune's video keeps its own
             // clock; the custom preview stays paused and only supplies timeline frames.
@@ -2700,12 +3207,7 @@ impl State {
             return;
         }
         if let (Some(preview), Some(edits)) = (&self.preview, &self.edits) {
-            let mut edits = edits.clone();
-            for track in &mut edits.tracks {
-                track.muted = self.preview_muted
-                    || self.solo_track.map_or(track.muted, |solo| track.stream_index != solo);
-            }
-            preview.set_edits(edits);
+            preview.set_edits(edits.clone());
         }
     }
 
@@ -2784,6 +3286,11 @@ impl State {
             && let Some(player) = &self.viewer_media
         {
             return self.viewer_scrub.unwrap_or_else(|| player.time());
+        }
+        if self.view == View::Editor
+            && (self.preview.is_none() || self.editor.drag_segment.is_some())
+        {
+            return self.editor.playhead_fallback;
         }
         self.preview.as_ref().map(|preview| preview.position()).unwrap_or(0.0)
     }
@@ -2879,7 +3386,12 @@ impl State {
         let strip_generation = self.viewer_strip.as_ref().map_or(0, Filmstrip::generation);
         let strip_changed = strip_generation != self.viewer_strip_generation;
         self.viewer_strip_generation = strip_generation;
+        let editor_strip_generation = self.editor_strip.as_ref().map_or(0, Filmstrip::generation);
+        let editor_strip_changed = editor_strip_generation != self.editor_strip_generation;
+        self.editor_strip_generation = editor_strip_generation;
+        let graphic_pixels_changed = self.poll_graphic_pixels();
         let base = controls_changed
+            || graphic_pixels_changed
             || settings_toast_expired
             || toast_expired
             || shortcut_changed
@@ -2889,7 +3401,8 @@ impl State {
             || native_playing
             || viewer_audio_changed
             || timeline_changed
-            || strip_changed;
+            || strip_changed
+            || editor_strip_changed;
         let Some(preview) = &self.preview else { return base };
         let generation = preview.generation();
         if generation == self.preview_generation {
@@ -2975,6 +3488,14 @@ impl State {
             Update::Offline(message) => {
                 self.connection = Connection::Offline;
                 self.settings_saving = false;
+                self.settings_saved_until = None;
+                self.update_checking = false;
+                self.exporting = false;
+                self.export_progress = None;
+                self.viewer_copy_progress = None;
+                self.viewer_update_progress = None;
+                self.viewer_playback_requested = false;
+                self.viewer_save_dialog = false;
                 self.connection_error = Some(message);
                 self.pending = None;
                 self.asked.clear();
@@ -3002,6 +3523,7 @@ impl State {
             Update::Clips(clips) => {
                 self.clips = clips;
                 self.clips_loaded = true;
+                self.reload_drafts();
                 if self
                     .hover_clip
                     .as_deref()
@@ -3045,6 +3567,7 @@ impl State {
             }
             Update::ClipDeleted { clip_id } => {
                 self.clips.retain(|clip| clip.clip_id != clip_id);
+                self.drafts.retain(|draft| draft.clip_id != clip_id);
                 self.thumbnails.remove(&clip_id);
                 self.asked.remove(&clip_id);
                 if self.selected_clip.as_deref() == Some(clip_id.as_str()) {
@@ -3056,12 +3579,57 @@ impl State {
             }
             Update::ExportFinished(result) => {
                 self.exporting = false;
+                self.export_progress = None;
                 self.notice = Some(match result {
                     Ok((path, seconds)) => {
                         Notice::info(format!("Exported {path} ({seconds:.1} s)"))
                     }
                     Err(message) => Notice::error(message),
                 });
+                true
+            }
+            Update::ExportProgress(progress) => {
+                if !self.exporting {
+                    return false;
+                }
+                let progress = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
+                if self.export_progress == Some(progress) {
+                    return false;
+                }
+                self.export_progress = Some(progress);
+                true
+            }
+            Update::ExportProjectFinished(result) => {
+                self.exporting = false;
+                self.export_progress = None;
+                match result {
+                    Ok(ExportOutcome::Clip(clip)) => {
+                        self.editor.export_open = false;
+                        self.export_error = None;
+                        self.clips.retain(|existing| existing.clip_id != clip.clip_id);
+                        self.clips.push(clip.clone());
+                        self.clips_loaded = true;
+                        self.request_thumbnails();
+                        self.notice =
+                            Some(Notice::info(format!("Saved new clip: {}", clip_title(&clip))));
+                    }
+                    Ok(ExportOutcome::File { path, duration_seconds }) => {
+                        self.editor.export_open = false;
+                        self.export_error = None;
+                        self.notice = Some(Notice::info(format!(
+                            "Exported {path} ({duration_seconds:.1} s)"
+                        )));
+                    }
+                    Err(message) => {
+                        if message.to_lowercase().contains("cancel") {
+                            self.export_error = None;
+                            self.notice = Some(Notice::info("Export cancelled"));
+                        } else {
+                            self.export_error = Some(message.clone());
+                            self.notice = Some(Notice::error(message));
+                        }
+                    }
+                }
                 true
             }
             Update::ClipCopyProgress(progress) => {
@@ -3085,7 +3653,11 @@ impl State {
                         self.toast =
                             Some(ToastNotice { message: "New clip created".into(), error: false });
                         self.toast_until = toast_until;
-                        self.open_viewer(clip.clip_id);
+                        if self.view == View::Viewer {
+                            self.open_viewer(clip.clip_id);
+                        } else {
+                            self.selected_clip = Some(clip.clip_id);
+                        }
                         self.request_thumbnails();
                     }
                     Err(message) => {
@@ -3127,7 +3699,11 @@ impl State {
                         self.toast =
                             Some(ToastNotice { message: "Clip updated".into(), error: false });
                         self.toast_until = toast_until;
-                        self.open_viewer(clip.clip_id);
+                        if self.view == View::Viewer {
+                            self.open_viewer(clip.clip_id);
+                        } else {
+                            self.selected_clip = Some(clip.clip_id);
+                        }
                         self.request_thumbnails();
                     }
                     Err(message) => {
@@ -3158,12 +3734,34 @@ impl State {
                 {
                     return false;
                 }
-                let edits = edit_helpers::load(&clip);
-                self.preview = Some(Preview::open(clip.clone(), edits.clone()));
-                self.edits = Some(edits);
-                self.prepared = Some(clip);
-                self.preview_generation = 0;
-                self.update_preview_mix();
+                let edits = if self.creating_new_draft {
+                    let mut base = self
+                        .new_draft_base
+                        .take()
+                        .filter(|edits| edits.clip_id == clip.clip_id)
+                        .unwrap_or_else(|| edit_helpers::load(&clip));
+                    crate::editor::prepare_loaded_edits(&mut base, clip.duration_seconds);
+                    self.creating_new_draft = false;
+                    let draft = self.create_draft_record(clip.clip_id.clone(), base);
+                    draft.edits
+                } else if let Some(draft_id) = self.active_draft_id.clone() {
+                    self.pending_draft_edits
+                        .take()
+                        .filter(|draft| draft.draft_id == draft_id && draft.clip_id == clip.clip_id)
+                        .map(|draft| draft.edits)
+                        .or_else(|| {
+                            self.drafts
+                                .iter()
+                                .find(|draft| {
+                                    draft.draft_id == draft_id && draft.clip_id == clip.clip_id
+                                })
+                                .map(|draft| draft.edits.clone())
+                        })
+                        .unwrap_or_else(|| edit_helpers::load(&clip))
+                } else {
+                    edit_helpers::load(&clip)
+                };
+                self.editor_loaded(clip, edits);
                 true
             }
             Update::ViewerPrepared(clip) => {
@@ -3175,17 +3773,43 @@ impl State {
                 self.update_preview_mix();
                 true
             }
+            Update::EditorSourcePrepared(clip) => {
+                if self.view != View::Editor || !self.editor_wants_source(&clip.clip_id) {
+                    return false;
+                }
+                self.editor_add_source_prepared(clip);
+                true
+            }
+            Update::EditorSourceFailed { clip_id, message } => {
+                if self.view != View::Editor || !self.editor_wants_source(&clip_id) {
+                    return false;
+                }
+                if self.editor.pending_external.as_deref() == Some(clip_id.as_str()) {
+                    self.editor.pending_external = None;
+                }
+                self.notice = Some(Notice::error(format!(
+                    "Could not prepare source clip {clip_id}: {message}"
+                )));
+                true
+            }
             Update::ViewerPrepareFailed { clip_id, message } => {
                 if self.view != View::Viewer || self.selected_clip.as_deref() != Some(&clip_id) {
                     return false;
                 }
                 self.viewer_audio_error = Some(message);
+                self.viewer_playback_requested = false;
+                // Track preparation failed; let the native player carry the clip's audio again.
+                if let Some(player) = &self.viewer_media {
+                    player.set_volume(f32::from(self.viewer_volume) / 100.0);
+                    player.set_muted(self.native_viewer_should_mute());
+                }
                 true
             }
             Update::PrepareFailed { clip_id, message } => {
                 if self.view != View::Editor || self.selected_clip.as_deref() != Some(&clip_id) {
                     return false;
                 }
+                self.creating_new_draft = false;
                 self.notice = Some(Notice::error(message));
                 true
             }
@@ -3228,12 +3852,32 @@ impl State {
                 changed
             }
             Update::Capabilities(capabilities) => {
+                let app_labels: Vec<String> = capabilities
+                    .audio_sources
+                    .iter()
+                    .filter(|source| source.kind == AudioSourceKind::Application)
+                    .map(|source| source.label.clone())
+                    .collect();
                 self.capabilities = Some(capabilities);
+                for label in app_labels {
+                    if !self
+                        .remembered_audio_apps
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(&label))
+                    {
+                        self.remembered_audio_apps.push(label);
+                    }
+                }
+                if self.remembered_audio_apps.len() > 12 {
+                    let excess = self.remembered_audio_apps.len() - 12;
+                    self.remembered_audio_apps.drain(..excess);
+                }
                 // An event-driven refresh may not have passed through `refresh_capabilities`;
                 // counting the reply here keeps the fallback poll from stacking another request
                 // immediately after the sources just arrived.
                 self.last_capabilities_refresh = Some(Instant::now());
                 self.initialize_audio_mode();
+                self.sync_all_pc_audio();
                 true
             }
             Update::Desktop(status) => {
@@ -3259,15 +3903,21 @@ impl State {
                 true
             }
             Update::Library(info) => {
-                if self.library.as_ref().is_some_and(|library| library.root != info.root) {
+                let root_changed =
+                    self.library.as_ref().is_none_or(|library| library.root != info.root);
+                if root_changed && self.library.is_some() {
                     self.thumbnails.clear();
                     self.asked.clear();
                     self.clips.clear();
+                    self.drafts.clear();
                     self.clips_loaded = false;
                     self.library_scroll.set(0.0);
                     self.stop_hover_for_capture();
                 }
                 self.library = Some(info);
+                if root_changed || self.active_draft_id.is_none() {
+                    self.reload_drafts();
+                }
                 true
             }
             Update::Saved(result) => {
@@ -3482,6 +4132,70 @@ impl State {
         sections.into_iter().map(|(bucket, clips)| (bucket.label(), clips)).collect()
     }
 
+    /// The library grid's date sections, mixing real recordings with standalone drafts.
+    pub fn library_sections(&self) -> Vec<(String, Vec<LibraryEntry<'_>>)> {
+        self.library_sections_at(unix_now())
+    }
+
+    pub(crate) fn library_sections_at(
+        &self,
+        now_unix: u64,
+    ) -> Vec<(String, Vec<LibraryEntry<'_>>)> {
+        let today = local_date(now_unix);
+        let query = self.library_search.text.trim().to_lowercase();
+        let mut entries: Vec<(DateBucket, LibraryEntry<'_>)> = Vec::new();
+        for clip in &self.clips {
+            if (query.is_empty()
+                || clip_title(clip).to_lowercase().contains(&query)
+                || clip.game.as_ref().is_some_and(|game| game.to_lowercase().contains(&query)))
+                && self.library_game_filter.matches(clip)
+                && (!self.library_favorites || clip.favorite)
+            {
+                entries.push((
+                    date_bucket(local_date(clip.created_at_unix), today),
+                    LibraryEntry::Clip(clip),
+                ));
+            }
+        }
+        if !self.library_favorites {
+            for draft in &self.drafts {
+                let Some(source) = self.clips.iter().find(|clip| clip.clip_id == draft.clip_id)
+                else {
+                    continue;
+                };
+                if !self.library_game_filter.matches(source) {
+                    continue;
+                }
+                if !query.is_empty()
+                    && !draft_title(draft).to_lowercase().contains(&query)
+                    && !clip_title(source).to_lowercase().contains(&query)
+                    && !source
+                        .game
+                        .as_ref()
+                        .is_some_and(|game| game.to_lowercase().contains(&query))
+                {
+                    continue;
+                }
+                entries.push((
+                    date_bucket(local_date(draft.created_at_unix), today),
+                    LibraryEntry::Draft { draft, source },
+                ));
+            }
+        }
+        let sort = self.library_sort;
+        entries.sort_by(|(a_bucket, a), (b_bucket, b)| {
+            a_bucket.order().cmp(&b_bucket.order()).then_with(|| compare_entry_sort(sort, *a, *b))
+        });
+        let mut sections: Vec<(DateBucket, Vec<LibraryEntry<'_>>)> = Vec::new();
+        for (bucket, entry) in entries {
+            match sections.last_mut() {
+                Some((current, section)) if *current == bucket => section.push(entry),
+                _ => sections.push((bucket, vec![entry])),
+            }
+        }
+        sections.into_iter().map(|(bucket, entries)| (bucket.label(), entries)).collect()
+    }
+
     fn clips_in_buckets(&self, now_unix: u64) -> Vec<(DateBucket, &ClipSummary)> {
         let today = local_date(now_unix);
         let query = self.library_search.text.trim().to_lowercase();
@@ -3594,6 +4308,15 @@ impl State {
     }
 }
 
+/// Where an editor export ended up.
+#[derive(Debug, Clone)]
+pub enum ExportOutcome {
+    /// A new library clip was created.
+    Clip(ClipSummary),
+    /// A file was written to an export folder.
+    File { path: String, duration_seconds: f64 },
+}
+
 /// One message from the controller bridge.
 #[derive(Debug, Clone)]
 pub enum Update {
@@ -3635,8 +4358,14 @@ pub enum Update {
         edits: EditModel,
     },
     Prepared(PreparedClip),
-    /// Independent playback tracks for the viewer, without waveform peaks.
+    /// Independent playback tracks for the viewer, with cached waveform peaks.
     ViewerPrepared(PreparedClip),
+    /// Prepared media of an extra source clip referenced by the editor timeline.
+    EditorSourcePrepared(PreparedClip),
+    EditorSourceFailed {
+        clip_id: String,
+        message: String,
+    },
     ViewerPrepareFailed {
         clip_id: String,
         message: String,
@@ -3647,6 +4376,8 @@ pub enum Update {
         path: String,
     },
     ExportFinished(Result<(String, f64), String>),
+    ExportProgress(f64),
+    ExportProjectFinished(Result<ExportOutcome, String>),
     ClipCopyProgress(f64),
     ClipCopyFinished {
         result: Result<ClipSummary, String>,
@@ -3743,12 +4474,16 @@ fn compare_text(a: &str, b: &str) -> Ordering {
 }
 
 /// "No game" last, then games A–Z.
-fn compare_game(a: &ClipSummary, b: &ClipSummary) -> Ordering {
-    let (a, b) = (clip_game(a), clip_game(b));
+fn compare_game_names(a: Option<&str>, b: Option<&str>) -> Ordering {
     a.is_none().cmp(&b.is_none()).then_with(|| match (a, b) {
         (Some(a), Some(b)) => compare_text(a, b),
         _ => Ordering::Equal,
     })
+}
+
+/// "No game" last, then games A–Z.
+fn compare_game(a: &ClipSummary, b: &ClipSummary) -> Ordering {
+    compare_game_names(clip_game(a), clip_game(b))
 }
 
 /// Sizes are compared as numbers; a clip whose size is unknown always lands last.
@@ -3775,6 +4510,30 @@ fn compare_sort(sort: LibrarySort, a: &ClipSummary, b: &ClipSummary) -> Ordering
         LibrarySort::Game => {
             compare_game(a, b).then_with(|| b.created_at_unix.cmp(&a.created_at_unix))
         }
+    }
+}
+
+fn compare_entry_sort(sort: LibrarySort, a: LibraryEntry<'_>, b: LibraryEntry<'_>) -> Ordering {
+    match sort {
+        LibrarySort::Newest => b.created_at_unix().cmp(&a.created_at_unix()),
+        LibrarySort::Oldest => a.created_at_unix().cmp(&b.created_at_unix()),
+        LibrarySort::Largest => compare_size(a.size_bytes(), b.size_bytes(), true),
+        LibrarySort::Smallest => compare_size(a.size_bytes(), b.size_bytes(), false),
+        LibrarySort::NameAsc => compare_text(&a.title(), &b.title()),
+        // Inside one date section, "Game" groups by game and reads newest first within it.
+        LibrarySort::Game => compare_game_names(a.game(), b.game())
+            .then_with(|| b.created_at_unix().cmp(&a.created_at_unix())),
+    }
+}
+
+pub fn draft_title(draft: &EditorDraft) -> String {
+    let stamp = i64::try_from(draft.created_at_unix)
+        .ok()
+        .and_then(|seconds| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0))
+        .map(|utc| utc.with_timezone(&chrono::Local).format("%m/%d/%Y %I:%M:%S %p").to_string());
+    match stamp {
+        Some(stamp) => format!("Draft - {stamp}"),
+        None => "Draft".into(),
     }
 }
 
