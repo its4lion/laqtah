@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "builds": [
+    {
+      "version": "0.0.0-dev-3",
+      "commit": "314d055aa6af451848e618885dbccc03e7dfa458",
+      "published_at": "2026-12-31T12:11:26Z",
+      "items": [
+        {
+          "title": "Add timeline editor, drafts, captions and audio workflow",
+          "url": "https://github.com/its4lion/laqtah/commit/314d055aa6af451848e618885dbccc03e7dfa458"
+        },
+        {
+          "title": "Remove Editor button from sidebar",
+          "url": "https://github.com/its4lion/laqtah/commit/ce99980430110c7885cd7ebc8a613cbd5a36475e"
+        },
+        {
+          "title": "Align titlebar tabs with the sidebar border",
+          "url": "https://github.com/its4lion/laqtah/commit/284b305f461b4958f790b9e137c54d14383aa972"
+        },
+        {
+          "title": "Redesign settings and add viewer audio controls",
+          "url": "https://github.com/its4lion/laqtah/commit/49ba7951b2381e5419490d58b9c02e40e5937f6f"
+        }
+      ]
+    },
+    {
+      "version": "0.0.0-dev-2",
+      "commit": "b3c798a578fe3008b206b0b383897efb9d19b3a3",
+      "published_at": "2026-12-24T02:10:50Z",
+      "items": [
+        {
+          "title": "Store all user preferences in config.toml",
+          "url": "https://github.com/its4lion/laqtah/commit/b3c798a578fe3008b206b0b383897efb9d19b3a3"
+        }
+      ]
+    },
+    {
+      "version": "0.0.0-dev-1",
+      "commit": "77ac8db8b6286c91ac5cee4915fe52608c78d077",
+      "published_at": "2026-12-20T11:48:23Z",
+      "items": [
+        {
+          "title": "Switch releases to dev pre-releases and the dev-notes branch",
+          "url": "https://github.com/its4lion/laqtah/commit/77ac8db8b6286c91ac5cee4915fe52608c78d077"
+        }
+      ]
+    }
+  ]
+}
