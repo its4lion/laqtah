@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Version of the wire contract.
-pub const CONTRACT_VERSION: u32 = 38;
+pub const CONTRACT_VERSION: u32 = 39;
 /// Maximum size of one JSON request or reply line on the private controller socket.
 pub const MAX_IPC_LINE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -2240,8 +2240,13 @@ pub enum Command {
     },
     /// The clips in the library.
     ListClips,
-    /// Delete a clip. This is an explicit action of the user.
+    /// Soft-delete a clip. This is an explicit action of the user and can be undone with
+    /// [`Command::RestoreClip`].
     DeleteClip {
+        clip_id: String,
+    },
+    /// Restore a soft-deleted clip with its edits, drafts, covers and favorite metadata.
+    RestoreClip {
         clip_id: String,
     },
     /// Read a clip's saved edit model without preparing tracks or waveforms.
@@ -2384,6 +2389,10 @@ pub enum Reply {
     },
     Deleted {
         clip_id: String,
+    },
+    /// A soft-deleted clip that was restored to the library.
+    Restored {
+        clip: ClipSummary,
     },
     ClipEdits {
         clip_id: String,

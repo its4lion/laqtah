@@ -719,6 +719,12 @@ impl Controller {
                 self.library()?.delete(&clip_id)?;
                 Ok(Reply::Deleted { clip_id })
             }
+            Command::RestoreClip { clip_id } => {
+                let _guard =
+                    self.begin_media(MEDIA_WAIT, "Wait for the media job before restoring a clip")?;
+                let clip = self.library()?.restore(&clip_id)?;
+                Ok(Reply::Restored { clip })
+            }
             Command::ClipEdits { clip_id } => {
                 let (path, metadata) = self.library()?.locate(&clip_id)?;
                 let streams = metadata

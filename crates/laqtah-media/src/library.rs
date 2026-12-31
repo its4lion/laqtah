@@ -10,12 +10,38 @@ use anyhow::{Context, Result, bail};
 use laqtah_contract::{AudioTrack, CONTRACT_VERSION, ClipMetadata, ClipSummary, ProbeSummary};
 use laqtah_storage::storage;
 pub use laqtah_storage::storage::{new_clip_id, unix_millis, unix_seconds};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 /// The folder used when the game is not known.
 pub const UNKNOWN_GAME: &str = "Desktop";
+/// Current on-disk trash manifest version.
+const TRASH_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TrashedClipDraft {
+    draft_id: String,
+    /// File inside the clip trash entry holding the draft JSON.
+    file: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClipTrashManifest {
+    version: u32,
+    clip_id: String,
+    trashed_at_unix: u64,
+    record: ClipRecord,
+    /// File inside the clip trash entry holding the recording.
+    recording: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edits: Option<String>,
+    #[serde(default)]
+    covers: Vec<String>,
+    #[serde(default)]
+    drafts: Vec<TrashedClipDraft>,
+}
 
 /// The video containers the library recognises.
 pub const VIDEO_EXTENSIONS: [&str; 6] = ["mp4", "mkv", "mov", "webm", "avi", "m4v"];
@@ -340,24 +366,177 @@ impl Library {
         summary_from(&record, video)
     }
 
-    /// Deletes a clip, its catalog entry and its edits.
+    /// Soft-deletes a clip into `.laqtah/trash/` so [`Library::restore`] can undo it.
     ///
-    /// This is an explicit action of the user. Only files inside the library are removed, and
-    /// the clip is resolved through its id, so a path from the interface never reaches the
+    /// The recording, catalog entry, edits, drafts referencing the clip and cover stills all
+    /// move into one trash entry with a JSON manifest. Only files inside the library are moved,
+    /// and the clip is resolved through its id, so a path from the interface never reaches the
     /// filesystem unchecked.
     pub fn delete(&self, clip_id: &str) -> Result<PathBuf> {
         let path = self.find(clip_id)?;
-        let covers = covers_of(&path, clip_id);
         let mut catalog = Catalog::load(&self.root)?;
-        remove_recording(&path);
-        for cover in covers {
-            let _ = std::fs::remove_file(cover);
+        let record = catalog
+            .clips
+            .get(clip_id)
+            .cloned()
+            .with_context(|| format!("no clip with the id {clip_id}"))?;
+        let covers = covers_of(&path, clip_id);
+        let drafts: Vec<_> = crate::edits::list_drafts(&self.root)
+            .into_iter()
+            .filter(|draft| draft.clip_id == clip_id)
+            .collect();
+        let edits_source = crate::edits::path_in(&self.root, clip_id);
+        let edits_existed = edits_source.is_file();
+        let entry =
+            clip_trash_dir(&self.root).join(format!("{:x}-{}", id_hash(clip_id), new_clip_id()));
+        let extension = path.extension().and_then(|value| value.to_str()).unwrap_or("");
+        let recording_name = if extension.is_empty() {
+            "recording".to_string()
+        } else {
+            format!("recording.{extension}")
+        };
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let attempt: Result<()> = (|| {
+            std::fs::create_dir_all(&entry)
+                .with_context(|| format!("failed to create {}", entry.display()))?;
+            let recording_trash = entry.join(&recording_name);
+            crate::edits::move_file(&path, &recording_trash)?;
+            moved.push((path.clone(), recording_trash));
+            let mut edits = None;
+            if edits_existed {
+                let name = "edits.json".to_string();
+                let destination = entry.join(&name);
+                crate::edits::move_file(&edits_source, &destination)?;
+                moved.push((edits_source.clone(), destination));
+                edits = Some(name);
+            }
+            let mut trashed_covers = Vec::new();
+            for cover in covers {
+                let Some(name) = cover.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let relative = format!("covers/{name}");
+                let destination = entry.join("covers").join(name);
+                crate::edits::move_file(&cover, &destination)?;
+                moved.push((cover, destination));
+                trashed_covers.push(relative);
+            }
+            let mut trashed_drafts = Vec::new();
+            for (index, draft) in drafts.into_iter().enumerate() {
+                let file_name = format!("{index}-{:x}.json", id_hash(&draft.draft_id));
+                let relative = format!("drafts/{file_name}");
+                let destination = entry.join("drafts").join(&file_name);
+                let source = crate::edits::draft_path(&self.root, &draft.draft_id);
+                crate::edits::archive_draft_to(&self.root, &draft.draft_id, &destination)?;
+                moved.push((source, destination));
+                trashed_drafts.push(TrashedClipDraft { draft_id: draft.draft_id, file: relative });
+            }
+            let manifest = ClipTrashManifest {
+                version: TRASH_VERSION,
+                clip_id: clip_id.to_string(),
+                trashed_at_unix: unix_seconds(),
+                record,
+                recording: recording_name.clone(),
+                edits,
+                covers: trashed_covers,
+                drafts: trashed_drafts,
+            };
+            storage::write_json(&entry.join("manifest.json"), &manifest)?;
+            catalog.clips.remove(clip_id);
+            catalog.save(&self.root)?;
+            Ok(())
+        })();
+        if let Err(error) = attempt {
+            for (original, archived) in moved.into_iter().rev() {
+                let _ = std::fs::rename(archived, original);
+            }
+            let _ = std::fs::remove_dir_all(&entry);
+            return Err(error);
         }
-        catalog.clips.remove(clip_id);
-        catalog.save(&self.root)?;
-        crate::edits::remove(&self.root, clip_id);
-        crate::edits::remove_drafts_for_clip(&self.root, clip_id);
         Ok(path)
+    }
+
+    /// Restores a soft-deleted clip with its metadata, favorite, edits, drafts and covers.
+    pub fn restore(&self, clip_id: &str) -> Result<ClipSummary> {
+        if clip_id.trim().is_empty() {
+            bail!("Choose a clip to restore");
+        }
+        let (entry, manifest) = clip_trash_entries(&self.root)
+            .into_iter()
+            .find(|(_, manifest)| manifest.clip_id == clip_id)
+            .with_context(|| format!("no deleted clip with the id {clip_id}"))?;
+        if manifest.version > TRASH_VERSION {
+            bail!("the deleted clip was saved by a newer Laqtah version");
+        }
+        let mut catalog = Catalog::load(&self.root)?;
+        if catalog.clips.contains_key(clip_id) {
+            bail!("a clip with the id {clip_id} already exists in the library");
+        }
+        let recording_source = trash_payload_path(&entry, &manifest.recording)?;
+        if !recording_source.is_file() {
+            bail!("the deleted recording for {clip_id} is missing");
+        }
+        let destination = restore_destination(&self.root, &catalog, &manifest.record.path)?;
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        let relative = catalog::relative_path(&self.root, &destination)
+            .with_context(|| format!("{} is outside the library root", destination.display()))?;
+        crate::edits::move_file(&recording_source, &destination)?;
+        let mut moved: Vec<(PathBuf, PathBuf)> = vec![(recording_source, destination.clone())];
+        let mut record = manifest.record.clone();
+        record.path = relative;
+        record.file_id = catalog::file_id_of(&destination);
+        let attempt: Result<()> = (|| {
+            if let Some(name) = &manifest.edits {
+                let source = trash_payload_path(&entry, name)?;
+                if source.is_file() {
+                    let edits_destination = crate::edits::path_in(&self.root, clip_id);
+                    if edits_destination.exists() {
+                        let _ = std::fs::remove_file(&edits_destination);
+                    }
+                    crate::edits::move_file(&source, &edits_destination)?;
+                    moved.push((source, edits_destination));
+                }
+            }
+            let covers_destination = Catalog::dir(&self.root).join("covers");
+            std::fs::create_dir_all(&covers_destination)
+                .with_context(|| format!("failed to create {}", covers_destination.display()))?;
+            for cover in &manifest.covers {
+                let source = trash_payload_path(&entry, cover)?;
+                if !source.is_file() {
+                    continue;
+                }
+                let Some(name) = source.file_name() else {
+                    continue;
+                };
+                let destination = covers_destination.join(name);
+                if destination.exists() {
+                    let _ = std::fs::remove_file(&destination);
+                }
+                crate::edits::move_file(&source, &destination)?;
+                moved.push((source, destination));
+            }
+            for draft in &manifest.drafts {
+                let source = trash_payload_path(&entry, &draft.file)?;
+                let destination = crate::edits::draft_path(&self.root, &draft.draft_id);
+                crate::edits::restore_archived_draft(&self.root, &draft.draft_id, &source)?;
+                moved.push((source, destination));
+            }
+            catalog.clips.insert(clip_id.to_string(), record.clone());
+            catalog.save(&self.root)?;
+            Ok(())
+        })();
+        if let Err(error) = attempt {
+            for (original, restored) in moved.into_iter().rev() {
+                let _ = std::fs::rename(restored, original);
+            }
+            return Err(error);
+        }
+        std::fs::remove_dir_all(&entry)
+            .with_context(|| format!("Could not remove {}", entry.display()))?;
+        Ok(summary_from(&record, &destination))
     }
 
     /// Deletes the oldest, unstarred clips while the library is over a byte budget.
@@ -587,6 +766,84 @@ fn fallback_metadata(root: &Path, video: &Path) -> ClipMetadata {
 fn remove_recording(path: &Path) {
     if let Err(error) = std::fs::remove_file(path) {
         eprintln!("{} could not be removed: {error:#}", path.display());
+    }
+}
+
+fn clip_trash_dir(root: &Path) -> PathBuf {
+    crate::edits::trash_dir(root).join("clips")
+}
+
+fn clip_trash_entries(root: &Path) -> Vec<(PathBuf, ClipTrashManifest)> {
+    let Ok(entries) = std::fs::read_dir(clip_trash_dir(root)) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(manifest) = storage::read_json::<ClipTrashManifest>(&path.join("manifest.json"))
+        else {
+            continue;
+        };
+        found.push((path, manifest));
+    }
+    found.sort_by(|a, b| b.1.trashed_at_unix.cmp(&a.1.trashed_at_unix).then_with(|| a.0.cmp(&b.0)));
+    found
+}
+
+fn trash_payload_path(entry: &Path, relative: &str) -> Result<PathBuf> {
+    catalog::resolve_path(entry, relative)
+        .with_context(|| format!("invalid trash entry path {relative}"))
+}
+
+fn path_occupied(root: &Path, catalog: &Catalog, path: &Path) -> bool {
+    if path.exists() || path.symlink_metadata().is_ok() {
+        return true;
+    }
+    catalog::relative_path(root, path)
+        .is_some_and(|relative| catalog.clips.values().any(|record| record.path == relative))
+}
+
+fn restore_destination(root: &Path, catalog: &Catalog, stored: &str) -> Result<PathBuf> {
+    let original = catalog::resolve_path(root, stored)
+        .with_context(|| format!("invalid stored clip path {stored}"))?;
+    if !path_occupied(root, catalog, &original) {
+        return Ok(original);
+    }
+    let folder = original.parent().context("stored clip has no folder")?;
+    let name = original
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("stored clip has no filename")?;
+    let file = Path::new(name);
+    let stem = file.file_stem().and_then(|stem| stem.to_str()).unwrap_or("clip");
+    let extension = file.extension().and_then(|extension| extension.to_str());
+    for index in 1..=999 {
+        let stem = if index == 1 {
+            format!("{stem} (restored)")
+        } else {
+            format!("{stem} (restored {index})")
+        };
+        let candidate = match extension {
+            Some(extension) => folder.join(format!("{stem}.{extension}")),
+            None => folder.join(&stem),
+        };
+        if !path_occupied(root, catalog, &candidate) {
+            return Ok(candidate);
+        }
+    }
+    loop {
+        let suffix = new_clip_id();
+        let stem = format!("{stem} (restored {suffix})");
+        let candidate = match extension {
+            Some(extension) => folder.join(format!("{stem}.{extension}")),
+            None => folder.join(&stem),
+        };
+        if !path_occupied(root, catalog, &candidate) {
+            return Ok(candidate);
+        }
     }
 }
 
@@ -1171,6 +1428,130 @@ mod tests {
         let still_there = library.scan().expect("scan again").pop().expect("one is left");
         assert_eq!(still_there.clip_id, "clip-starred");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deleting_a_clip_is_soft_and_restore_brings_back_its_sidecars() {
+        use laqtah_contract::EditorDraft;
+
+        let (root, library) = test_library("soft-delete");
+        let video = root.join("Valorant").join("ace.mp4");
+        std::fs::create_dir_all(video.parent().unwrap()).unwrap();
+        std::fs::write(&video, b"recording bytes").unwrap();
+        library
+            .write_metadata(&video, &test_metadata("clip-ace", Some("Valorant")))
+            .expect("write catalog entry");
+        library.set_favorite("clip-ace", true).expect("star the clip");
+        let mut clip_edits = crate::edits::initial_for("clip-ace", 10.0, &[1]);
+        clip_edits.trim_start = 1.0;
+        clip_edits.trim_end = 5.0;
+        crate::edits::save(&clip_edits, &video).expect("save edits");
+        let draft = EditorDraft {
+            draft_id: "draft-ace".into(),
+            clip_id: "clip-ace".into(),
+            created_at_unix: 100,
+            updated_at_unix: 120,
+            edits: clip_edits.clone(),
+        };
+        crate::edits::save_draft(&root, &draft).expect("save draft");
+        let cover = Catalog::dir(&root)
+            .join("covers")
+            .join(format!("cover-{:x}-7.png", id_hash("clip-ace")));
+        std::fs::create_dir_all(cover.parent().unwrap()).unwrap();
+        std::fs::write(&cover, b"cover bytes").unwrap();
+
+        library.delete("clip-ace").expect("soft delete the clip");
+        assert!(!video.exists(), "the recording left its live path");
+        assert!(library.scan().expect("scan after delete").is_empty());
+        assert!(!crate::edits::path_in(&root, "clip-ace").exists());
+        assert!(crate::edits::list_drafts(&root).is_empty());
+        assert!(!cover.exists());
+        assert!(clip_trash_dir(&root).is_dir(), "the clip moved into durable trash");
+
+        let restored = library.restore("clip-ace").expect("restore the clip");
+        assert_eq!(restored.clip_id, "clip-ace");
+        assert!(restored.favorite, "favorite metadata is restored");
+        assert_eq!(PathBuf::from(&restored.path), video);
+        assert_eq!(std::fs::read(&video).unwrap(), b"recording bytes");
+        assert_eq!(crate::edits::load_for(&video, "clip-ace", 10.0, &[1]), clip_edits);
+        assert_eq!(crate::edits::list_drafts(&root), vec![draft]);
+        assert_eq!(covers_of(&video, "clip-ace"), vec![cover]);
+        let clips = library.scan().expect("scan after restore");
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].clip_id, "clip-ace");
+        assert!(clips[0].favorite);
+        assert!(clip_trash_entries(&root).is_empty(), "the trash entry is removed");
+        assert!(library.restore("clip-ace").is_err(), "it cannot be restored twice");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn restoring_onto_an_occupied_path_uses_a_unique_name_and_keeps_metadata() {
+        let (root, library) = test_library("restore-collision");
+        let video = root.join("Valorant").join("ace.mp4");
+        std::fs::create_dir_all(video.parent().unwrap()).unwrap();
+        std::fs::write(&video, b"original recording").unwrap();
+        library
+            .write_metadata(&video, &test_metadata("clip-ace", Some("Valorant")))
+            .expect("write catalog entry");
+        library.set_favorite("clip-ace", true).expect("star the clip");
+
+        library.delete("clip-ace").expect("soft delete");
+        std::fs::write(&video, b"new occupant").expect("occupy the original path");
+        let restored = library.restore("clip-ace").expect("restore with collision");
+        let restored_path = PathBuf::from(&restored.path);
+        assert_ne!(restored_path, video);
+        assert_eq!(restored_path.parent(), video.parent());
+        assert_eq!(std::fs::read(&restored_path).unwrap(), b"original recording");
+        assert_eq!(std::fs::read(&video).unwrap(), b"new occupant");
+        assert!(restored.favorite);
+        assert_eq!(restored.created_at_unix, 1);
+        let catalog = Catalog::load(&root).unwrap();
+        assert_eq!(
+            catalog.clips["clip-ace"].path,
+            catalog::relative_path(&root, &restored_path).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn restoring_an_unknown_clip_reports_the_id() {
+        let (root, library) = test_library("restore-unknown");
+        let error = library.restore("clip-missing").expect_err("unknown clip");
+        assert!(format!("{error:#}").contains("clip-missing"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn restoring_a_manifest_that_escapes_the_library_is_refused() {
+        let (root, library) = test_library("restore-escape");
+        let outside = root.with_extension("outside-restore.mp4");
+        std::fs::write(&outside, b"outside").unwrap();
+        let entry = clip_trash_dir(&root).join("escape");
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(entry.join("recording.mp4"), b"archived").unwrap();
+        let manifest = ClipTrashManifest {
+            version: TRASH_VERSION,
+            clip_id: "clip-escape".into(),
+            trashed_at_unix: 1,
+            record: ClipRecord {
+                path: "../outside-restore.mp4".into(),
+                favorite: false,
+                file_id: None,
+                fingerprint: None,
+                metadata: test_metadata("clip-escape", None),
+            },
+            recording: "recording.mp4".into(),
+            edits: None,
+            covers: Vec::new(),
+            drafts: Vec::new(),
+        };
+        storage::write_json(&entry.join("manifest.json"), &manifest).unwrap();
+        assert!(library.restore("clip-escape").is_err());
+        assert!(outside.is_file());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_file(&outside);
     }
 
     #[test]
