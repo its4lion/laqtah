@@ -86,6 +86,11 @@ pub enum Action {
     OpenClip(String),
     /// Prepares a clip's saved audio tracks for per-track viewer playback.
     PrepareViewerPlayback(String),
+    /// Stars or unstars a clip in the library.
+    SetFavorite {
+        clip_id: String,
+        favorite: bool,
+    },
     DeleteClip(String),
     OpenFolder(std::path::PathBuf),
     /// Asks for a still of a clip, for the library's grid.
@@ -323,6 +328,16 @@ fn worker(handle: AppHandle<State>, actions: Receiver<Action>) {
                     }
                     Action::PrepareEditorSource(clip_id) => {
                         prepare_editor_source(&handle, &mut link, clip_id)
+                    }
+                    Action::SetFavorite { clip_id, favorite } => {
+                        match request(Command::SetFavorite { clip_id, favorite }) {
+                            Ok(Reply::Clips { clips }) => send(&handle, Update::Clips(clips)),
+                            Ok(_) => send(
+                                &handle,
+                                Update::Error("Could not update the clip's favorite state.".into()),
+                            ),
+                            Err(failure) => fail(&handle, &mut link, failure),
+                        }
                     }
                     Action::DeleteClip(clip_id) => match request(Command::DeleteClip { clip_id }) {
                         Ok(Reply::Deleted { clip_id }) => {

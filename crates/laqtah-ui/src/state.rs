@@ -4055,6 +4055,17 @@ impl State {
         self.reset_library_scroll(tx);
     }
 
+    /// Stars or unstars a library clip. The controller's refreshed list is the source of truth.
+    pub fn toggle_favorite(&mut self, clip_id: String) {
+        if self.connection != Connection::Ready {
+            return;
+        }
+        let favorite =
+            self.clips.iter().find(|clip| clip.clip_id == clip_id).map(|clip| !clip.favorite);
+        let Some(favorite) = favorite else { return };
+        self.send(Action::SetFavorite { clip_id, favorite }, self.pending);
+    }
+
     /// Shows only favorites, or every clip, without changing the sort or game filter.
     pub fn toggle_library_favorites(&mut self, tx: &mut rune::Tx) {
         self.library_favorites = !self.library_favorites;

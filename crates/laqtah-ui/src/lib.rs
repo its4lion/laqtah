@@ -5806,6 +5806,103 @@ mod tests {
     }
 
     #[test]
+    fn clip_favorite_star_sends_set_favorite_without_opening_the_viewer() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.clips = sample_clips();
+        state.clips_loaded = true;
+        let mut rt = Runtime::new(state, view::view, (1180.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        click(&mut rt, "clip-favorite-sample-0");
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::SetFavorite { clip_id: "sample-0".into(), favorite: false })
+        );
+        assert!(actions.try_recv().is_err(), "one star press sends one favorite change");
+        assert_eq!(rt.state.view, state::View::Library, "the star must not open the viewer");
+        assert!(rt.state.selected_clip.is_none());
+
+        click(&mut rt, "clip-favorite-sample-1");
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::SetFavorite { clip_id: "sample-1".into(), favorite: true })
+        );
+        assert_eq!(rt.state.view, state::View::Library);
+    }
+
+    #[test]
+    fn clip_favorite_star_follows_the_controller_clip_update() {
+        let mut rt =
+            Runtime::new(sample_library(), view::view, (1180.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let star = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("clip-favorite-sample-0"))
+                .expect("the favorite star is on the first card")
+        };
+        let before = star(&rt);
+        assert_eq!(before.role, "button");
+        assert_eq!(before.label.as_deref(), Some("Remove from favorites"));
+        assert_eq!(before.help.as_deref(), Some("Remove from favorites"));
+
+        let mut clips = rt.state.clips.clone();
+        clips[0].favorite = false;
+        rt.state.apply(state::Update::Clips(clips));
+        rt.invalidate();
+        rt.frame(0.0);
+        let after = star(&rt);
+        assert_eq!(after.label.as_deref(), Some("Add to favorites"));
+        assert_eq!(after.help.as_deref(), Some("Add to favorites"));
+        assert_ne!(
+            before.effective_fill, after.effective_fill,
+            "a favorite clip's star keeps its active fill"
+        );
+    }
+
+    #[test]
+    fn clip_favorite_star_is_disabled_offline() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.clips = sample_clips();
+        state.clips_loaded = true;
+        state.apply(state::Update::Offline("Recorder unavailable".into()));
+        let mut rt = Runtime::new(state, view::view, (1180.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let star = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("clip-favorite-sample-0"))
+            .expect("the favorite star is on the first card");
+        assert!(star.disabled);
+        click(&mut rt, "clip-favorite-sample-0");
+        assert!(actions.try_recv().is_err(), "an offline star sends no action");
+        assert_eq!(rt.state.view, state::View::Library);
+    }
+
+    #[test]
+    fn draft_cards_have_no_favorite_star() {
+        let mut state = sample_library();
+        state.drafts = sample_drafts(&state.clips);
+        let mut rt = Runtime::new(state, view::view, (1180.0, 1200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let drafts: Vec<String> =
+            rt.state.drafts.iter().map(|draft| draft.draft_id.clone()).collect();
+        assert_eq!(drafts.len(), 2);
+        for draft_id in &drafts {
+            assert!(rt.find(&format!("draft-card-{draft_id}")).is_some());
+            assert!(rt.find(&format!("clip-favorite-{draft_id}")).is_none());
+        }
+        let stars = rt
+            .elements()
+            .into_iter()
+            .filter(|element| {
+                element.key.as_deref().is_some_and(|key| key.starts_with("clip-favorite-"))
+            })
+            .count();
+        assert_eq!(stars, rt.state.clips.len(), "only real clips get favorite stars");
+    }
+
+    #[test]
     fn library_renders_date_sections_and_has_no_group_by_game_control() {
         let mut state = sample_library();
         state.clips = vec![
