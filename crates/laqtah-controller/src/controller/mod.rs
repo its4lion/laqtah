@@ -129,6 +129,19 @@ fn wait_for_media_slot<'media>(
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+/// Sleeps for `duration`, waking promptly when a background worker is asked to stop.
+fn wait_background(stop: &AtomicBool, duration: Duration) -> bool {
+    let deadline = std::time::Instant::now() + duration;
+    while std::time::Instant::now() < deadline {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_secs(1)));
+    }
+    !stop.load(Ordering::SeqCst)
+}
+
 /// Resolves the primary recording followed by every extra source referenced by `model`.
 fn timeline_export_inputs(
     library: &Library,
@@ -217,6 +230,11 @@ impl Controller {
         let stored_shortcuts =
             laqtah_storage::shortcuts::StoredShortcuts::load().unwrap_or_default();
         let stored_settings = laqtah_storage::settings::StoredSettings::load();
+        let trash_retention_days = stored_settings
+            .as_ref()
+            .map_or(DEFAULT_TRASH_RETENTION_DAYS, |settings| settings.trash_retention_days);
+        let _ = library
+            .purge_expired_trash(trash_retention_days, laqtah_media::library::unix_seconds());
         let save_sound = stored_settings.as_ref().is_none_or(|settings| settings.save_sound);
         // An enabled preference is applied again on every start. A failed write is reported in
         // the desktop status and never keeps the recorder from running.
@@ -459,7 +477,40 @@ impl Controller {
             .lock()
             .map_err(|_| anyhow::anyhow!("Desktop unavailable"))?
             .push(watcher);
+        self.start_trash_purge_worker()?;
         Ok(())
+    }
+
+    fn start_trash_purge_worker(self: &Arc<Self>) -> Result<()> {
+        let this = Arc::clone(self);
+        let stop = self.background_stop.clone();
+        let worker = std::thread::Builder::new().name("trash-purge".into()).spawn(move || {
+            const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+            while wait_background(&stop, SWEEP_INTERVAL) {
+                if this.is_quitting() {
+                    continue;
+                }
+                if let Err(error) = this.purge_trash_now() {
+                    eprintln!("Automatic trash cleanup failed: {error:#}");
+                }
+            }
+        })?;
+        self.background_workers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Trash worker unavailable"))?
+            .push(worker);
+        Ok(())
+    }
+
+    fn purge_trash_now(&self) -> Result<usize> {
+        let days = Self::trash_retention_days();
+        if days == 0 {
+            return Ok(0);
+        }
+        let _guard =
+            self.begin_media(MEDIA_WAIT, "Wait for the media job before cleaning trash")?;
+        let library = self.library()?;
+        Ok(library.purge_expired_trash(days, laqtah_media::library::unix_seconds()))
     }
 
     #[cfg(unix)]
@@ -1115,6 +1166,20 @@ impl Controller {
                 self.change_defaults(|settings| settings.keep_gb = gigabytes)?;
                 self.library_reply()
             }
+            Command::SetTrashRetentionDays { days } => {
+                let _guard = self.begin_media(
+                    MEDIA_WAIT,
+                    "Wait for the media job before changing trash retention",
+                )?;
+                self.change_defaults(|settings| settings.trash_retention_days = days)?;
+                let library = self.library()?;
+                let purged =
+                    library.purge_expired_trash(days, laqtah_media::library::unix_seconds());
+                if purged > 0 {
+                    eprintln!("Trash cleanup removed {purged} expired item(s)");
+                }
+                self.library_reply()
+            }
             Command::SetLibrary { root } => {
                 let _guard = self.begin_media(MEDIA_WAIT, "Wait for the current media job")?;
                 let path = PathBuf::from(root);
@@ -1465,6 +1530,7 @@ impl Controller {
         let mut options_before = before.clone();
         options_before.auto_record = desired.auto_record;
         options_before.keep_gb = desired.keep_gb;
+        options_before.trash_retention_days = desired.trash_retention_days;
         options_before.save_seconds = desired.save_seconds;
         options_before.save_sound = desired.save_sound;
         options_before.autostart = desired.autostart;
@@ -1904,6 +1970,7 @@ impl Controller {
             used_bytes: Some(library.disk_usage()),
             free_bytes: library::free_bytes(library.root()),
             limit_bytes: Some(Self::library_limit_bytes()),
+            trash_retention_days: Self::trash_retention_days(),
         })
     }
 
@@ -1911,6 +1978,11 @@ impl Controller {
         let limit_gb =
             laqtah_storage::settings::StoredSettings::load().map_or(0, |settings| settings.keep_gb);
         u64::from(limit_gb) * 1024 * 1024 * 1024
+    }
+
+    fn trash_retention_days() -> u32 {
+        laqtah_storage::settings::StoredSettings::load()
+            .map_or(DEFAULT_TRASH_RETENTION_DAYS, |settings| settings.trash_retention_days)
     }
 
     fn engine_request(&self, action: engine::Action) -> Result<Reply> {

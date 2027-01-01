@@ -1064,6 +1064,7 @@ fn library() -> state::LibraryInfo {
         used_bytes: Some(9_800_000_000),
         free_bytes: Some(214_000_000_000),
         limit_bytes: Some(0),
+        trash_retention_days: laqtah_contract::DEFAULT_TRASH_RETENTION_DAYS,
     }
 }
 
@@ -1457,6 +1458,26 @@ mod tests {
         click(&mut rt, "option2");
         assert_eq!(actions.try_recv(), Ok(Action::SetStorageLimit(10)));
         assert_eq!(rt.state.library.unwrap().limit_bytes, Some(0));
+    }
+
+    #[test]
+    fn trash_retention_sits_alongside_storage_limit_and_sends_the_chosen_days() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Library;
+        let mut rt = Runtime::new(state, view::view, view::MIN_WINDOW, Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("storage-limit-trigger").is_some());
+        assert!(rt.find("trash-retention-trigger").is_some());
+        click(&mut rt, "trash-retention-trigger");
+        click(&mut rt, "option2");
+        assert_eq!(actions.try_recv(), Ok(Action::SetTrashRetentionDays(3)));
+        assert!(actions.try_recv().is_err(), "one choice sends one retention change");
+        assert_eq!(
+            rt.state.library.as_ref().unwrap().trash_retention_days,
+            7,
+            "the controller's library reply is the source of truth"
+        );
     }
 
     #[test]

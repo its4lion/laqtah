@@ -545,6 +545,20 @@ pub fn purge_draft(root: &Path, draft_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Permanently removes standalone draft trash entries deleted at or before `cutoff_unix`.
+pub fn purge_expired_drafts(root: &Path, cutoff_unix: u64) -> usize {
+    let mut removed = 0;
+    for (entry, manifest) in draft_trash_entries(root) {
+        if manifest.version <= TRASH_VERSION
+            && manifest.trashed_at_unix <= cutoff_unix
+            && std::fs::remove_dir_all(&entry).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Moves one live draft's JSON file to an explicit archive path for a clip trash entry.
 pub(crate) fn archive_draft_to(
     root: &Path,

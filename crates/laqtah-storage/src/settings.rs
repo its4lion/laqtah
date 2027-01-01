@@ -5,8 +5,8 @@ use crate::{config_file, state, storage};
 use anyhow::Result;
 use config_file::{CapturePreferences, FileConfig};
 use laqtah_contract::{
-    AudioVolume, CaptureMode, CaptureSettings, Quality, ReplayStorage, UpdateChannel, VideoCodec,
-    VideoEncoder,
+    AudioVolume, CaptureMode, CaptureSettings, DEFAULT_TRASH_RETENTION_DAYS, Quality,
+    ReplayStorage, UpdateChannel, VideoCodec, VideoEncoder,
 };
 
 /// The public update feed. It lives on the one-commit `dev-notes` branch and carries both
@@ -60,6 +60,7 @@ pub struct StoredSettings {
     pub save_sound: bool,
     pub autostart: bool,
     pub keep_gb: u32,
+    pub trash_retention_days: u32,
     pub updater: UpdaterSettings,
 }
 
@@ -85,6 +86,7 @@ impl Default for StoredSettings {
             save_sound: true,
             autostart: false,
             keep_gb: 0,
+            trash_retention_days: DEFAULT_TRASH_RETENTION_DAYS,
             updater: UpdaterSettings::default(),
         }
     }
@@ -112,6 +114,7 @@ impl StoredSettings {
             save_sound: capture.save_sound,
             autostart: capture.autostart,
             keep_gb: capture.keep_gb,
+            trash_retention_days: capture.trash_retention_days,
             updater: UpdaterSettings {
                 feed_url: DEFAULT_FEED_URL.to_owned(),
                 channel: config.updater.channel,
@@ -142,6 +145,7 @@ impl StoredSettings {
             save_sound: self.save_sound,
             autostart: self.autostart,
             keep_gb: self.keep_gb,
+            trash_retention_days: self.trash_retention_days,
         };
         config.updater.channel = self.updater.channel;
         config.updater.enabled = self.updater.enabled;
@@ -217,6 +221,7 @@ impl StoredSettings {
             save_sound,
             autostart,
             keep_gb,
+            trash_retention_days,
             updater
         );
     }
@@ -308,6 +313,27 @@ mod tests {
         assert!(merged.auto_record);
         assert_eq!(merged.capture().audio_bitrate_kbps, 192);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_retention_defaults_to_seven_days_and_round_trips_in_config_toml() {
+        let root = std::env::temp_dir().join(crate::storage::new_clip_id());
+        let before = StoredSettings::default();
+        assert_eq!(before.trash_retention_days, 7);
+        let desired = StoredSettings { trash_retention_days: 30, ..before.clone() };
+        let mut latest = StoredSettings { auto_record: true, ..before.clone() };
+        desired.merge_into(&before, &mut latest);
+        assert!(latest.auto_record);
+        assert_eq!(latest.trash_retention_days, 30);
+
+        let saved = StoredSettings::update_in(&root, &before, |settings| {
+            settings.trash_retention_days = 14;
+        })
+        .unwrap();
+        assert_eq!(saved.trash_retention_days, 14);
+        let config = config_file::load_from(&root).unwrap();
+        assert_eq!(config.capture.trash_retention_days, 14);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

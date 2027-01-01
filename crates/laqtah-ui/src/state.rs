@@ -556,6 +556,7 @@ pub struct LibraryInfo {
     pub used_bytes: Option<u64>,
     pub free_bytes: Option<u64>,
     pub limit_bytes: Option<u64>,
+    pub trash_retention_days: u32,
 }
 
 /// Where the window should open on launch.
@@ -1886,6 +1887,12 @@ impl State {
     pub fn set_storage_limit(&mut self, gigabytes: u32) {
         if self.connection == Connection::Ready && !self.settings_saving {
             self.save_setting(Action::SetStorageLimit(gigabytes));
+        }
+    }
+
+    pub fn set_trash_retention_days(&mut self, days: u32) {
+        if self.connection == Connection::Ready && !self.settings_saving {
+            self.save_setting(Action::SetTrashRetentionDays(days));
         }
     }
 
@@ -4520,8 +4527,14 @@ impl Update {
             Reply::Capabilities { capabilities } => Some(Update::Capabilities(capabilities)),
             Reply::Desktop { status } => Some(Update::Desktop(status)),
             Reply::UpdateStatus { status } => Some(Update::UpdateStatus(status)),
-            Reply::Library { root, used_bytes, free_bytes, limit_bytes } => {
-                Some(Update::Library(LibraryInfo { root, used_bytes, free_bytes, limit_bytes }))
+            Reply::Library { root, used_bytes, free_bytes, limit_bytes, trash_retention_days } => {
+                Some(Update::Library(LibraryInfo {
+                    root,
+                    used_bytes,
+                    free_bytes,
+                    limit_bytes,
+                    trash_retention_days,
+                }))
             }
             Reply::Saved { result } => Some(Update::Saved(result)),
             Reply::SessionSaved { result } => Some(Update::Saved(result)),

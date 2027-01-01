@@ -539,6 +539,29 @@ impl Library {
         Ok(summary_from(&record, &destination))
     }
 
+    /// Permanently deletes trashed clips and drafts older than `retention_days`.
+    ///
+    /// Zero disables automatic purging. The cutoff is inclusive: entries deleted at or before
+    /// `now_unix - retention_days` are removed. Returns how many trash entries were removed.
+    pub fn purge_expired_trash(&self, retention_days: u32, now_unix: u64) -> usize {
+        if retention_days == 0 {
+            return 0;
+        }
+        let retention_seconds = u64::from(retention_days).saturating_mul(86_400);
+        let cutoff_unix = now_unix.saturating_sub(retention_seconds);
+        let mut removed = 0;
+        for (entry, manifest) in clip_trash_entries(&self.root) {
+            if manifest.version <= TRASH_VERSION
+                && manifest.trashed_at_unix <= cutoff_unix
+                && std::fs::remove_dir_all(&entry).is_ok()
+            {
+                removed += 1;
+            }
+        }
+        removed += crate::edits::purge_expired_drafts(&self.root, cutoff_unix);
+        removed
+    }
+
     /// Deletes the oldest, unstarred clips while the library is over a byte budget.
     ///
     /// Automatic cleanup only runs after a save: an interactive request never waits on it,
@@ -1511,6 +1534,44 @@ mod tests {
             catalog.clips["clip-ace"].path,
             catalog::relative_path(&root, &restored_path).unwrap()
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn expired_trash_is_purged_and_recent_trash_is_kept() {
+        let (root, library) = test_library("trash-purge");
+        let video = root.join("Valorant").join("ace.mp4");
+        std::fs::create_dir_all(video.parent().unwrap()).unwrap();
+        std::fs::write(&video, b"recording bytes").unwrap();
+        library
+            .write_metadata(&video, &test_metadata("clip-ace", Some("Valorant")))
+            .expect("write catalog entry");
+        library.delete("clip-ace").expect("soft delete the clip");
+
+        let draft = laqtah_contract::EditorDraft {
+            draft_id: "draft-purge".into(),
+            clip_id: "clip-ace".into(),
+            created_at_unix: 10,
+            updated_at_unix: 20,
+            edits: crate::edits::initial_for("clip-ace", 10.0, &[1]),
+        };
+        crate::edits::save_draft(&root, &draft).expect("save draft");
+        crate::edits::trash_draft(&root, &draft.draft_id).expect("trash draft");
+        assert_eq!(clip_trash_entries(&root).len(), 1);
+
+        let deleted_at = unix_seconds();
+        assert_eq!(library.purge_expired_trash(0, deleted_at + 30 * 86_400), 0);
+        assert_eq!(clip_trash_entries(&root).len(), 1, "zero days disables purging");
+        assert_eq!(library.purge_expired_trash(7, deleted_at + 6 * 86_400), 0);
+        assert_eq!(clip_trash_entries(&root).len(), 1, "recent trash is kept");
+
+        assert_eq!(library.purge_expired_trash(7, deleted_at + 8 * 86_400), 2);
+        assert!(clip_trash_entries(&root).is_empty());
+        let draft_entries = std::fs::read_dir(crate::edits::drafts_trash_dir(&root))
+            .map_or(0, |entries| entries.count());
+        assert_eq!(draft_entries, 0);
+        assert!(library.restore("clip-ace").is_err());
+        assert!(crate::edits::restore_draft(&root, &draft.draft_id).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -80,6 +80,8 @@ pub enum Action {
     },
     SetLibrary(String),
     SetStorageLimit(u32),
+    /// Days trashed clips and drafts are kept before permanent deletion; zero keeps forever.
+    SetTrashRetentionDays(u32),
     /// Reads a clip's trim edits for the viewer without preparing editor media.
     LoadClipEdits(String),
     /// Opens a clip in the editor: the controller prepares its tracks and peaks.
@@ -310,6 +312,9 @@ fn worker(handle: AppHandle<State>, actions: Receiver<Action>) {
                     Action::SetStorageLimit(gigabytes) => {
                         write_setting(&handle, &mut link, Command::SetStorageLimit { gigabytes });
                     }
+                    Action::SetTrashRetentionDays(days) => {
+                        write_setting(&handle, &mut link, Command::SetTrashRetentionDays { days });
+                    }
                     Action::LoadClipEdits(clip_id) => {
                         match request(Command::ClipEdits { clip_id }) {
                             Ok(Reply::ClipEdits { clip_id, edits }) => {
@@ -476,10 +481,16 @@ fn clips(handle: &AppHandle<State>, link: &mut Link) {
 
 fn library(handle: &AppHandle<State>, link: &mut Link) {
     match request(Command::LibraryRoot) {
-        Ok(Reply::Library { root, used_bytes, free_bytes, limit_bytes }) => {
+        Ok(Reply::Library { root, used_bytes, free_bytes, limit_bytes, trash_retention_days }) => {
             send(
                 handle,
-                Update::Library(LibraryInfo { root, used_bytes, free_bytes, limit_bytes }),
+                Update::Library(LibraryInfo {
+                    root,
+                    used_bytes,
+                    free_bytes,
+                    limit_bytes,
+                    trash_retention_days,
+                }),
             );
         }
         Ok(_) => {}
@@ -669,10 +680,16 @@ fn write_setting(handle: &AppHandle<State>, link: &mut Link, command: Command) {
             send(handle, Update::Defaults(defaults));
             true
         }
-        Ok(Reply::Library { root, used_bytes, free_bytes, limit_bytes }) => {
+        Ok(Reply::Library { root, used_bytes, free_bytes, limit_bytes, trash_retention_days }) => {
             send(
                 handle,
-                Update::Library(LibraryInfo { root, used_bytes, free_bytes, limit_bytes }),
+                Update::Library(LibraryInfo {
+                    root,
+                    used_bytes,
+                    free_bytes,
+                    limit_bytes,
+                    trash_retention_days,
+                }),
             );
             if refresh_clips {
                 clips(handle, link);

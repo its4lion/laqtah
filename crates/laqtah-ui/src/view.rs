@@ -4659,6 +4659,55 @@ fn storage_limit_select(kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
         .build(kit, overlays)
 }
 
+fn trash_retention_label(days: u32) -> String {
+    match days {
+        0 => "Never".into(),
+        1 => "1 day".into(),
+        _ => format!("{days} days"),
+    }
+}
+
+fn trash_retention_select(kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+    const KEY: &str = "trash-retention";
+    const CHOICES: [u32; 7] = [0, 1, 3, 7, 14, 30, 90];
+    let current = s.library.as_ref().map(|info| info.trash_retention_days);
+    let mut options = CHOICES.to_vec();
+    if let Some(days) = current {
+        options.push(days);
+        options.sort_unstable();
+        options.dedup();
+    }
+    let labels: Vec<_> = options.iter().copied().map(trash_retention_label).collect();
+    let selected = current
+        .and_then(|days| options.iter().position(|&option| option == days))
+        .map(|index| labels[index].as_str());
+    Select::new(KEY, &labels)
+        .appearance(SelectAppearance::Field)
+        .width(218.0)
+        .label("Trash retention")
+        .current(selected)
+        .placeholder(current.map_or_else(
+            || trash_retention_label(laqtah_contract::DEFAULT_TRASH_RETENTION_DAYS),
+            trash_retention_label,
+        ))
+        .disabled(s.connection != Connection::Ready || s.library.is_none() || s.settings_saving)
+        .open(s.settings_menu.as_deref() == Some(KEY))
+        .on_toggle(|s: &mut State| {
+            s.settings_menu = (s.settings_menu.as_deref() != Some(KEY)).then(|| KEY.to_string());
+        })
+        .on_close(|s: &mut State| s.settings_menu = None)
+        .on_choose(move |s: &mut State, label, _| {
+            s.settings_menu = None;
+            if let Some(index) = labels.iter().position(|option| option == label) {
+                let days = options[index];
+                if current != Some(days) {
+                    s.set_trash_retention_days(days);
+                }
+            }
+        })
+        .build(kit, overlays)
+}
+
 fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>, wide: bool) -> El {
     use SettingsSection::*;
     use rune_theme_opencode::icons;
@@ -4729,6 +4778,7 @@ fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>, wide: 
                 ("Change folder", "path location"),
                 ("Used and free space", "disk"),
                 ("Storage limit", "disk quota"),
+                ("Trash retention", "trash recycle bin purge auto delete days retention"),
             ],
         ),
         (
@@ -4884,8 +4934,9 @@ fn settings_library(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>
                 bytes_label(s.library.as_ref().and_then(|info| info.free_bytes)),
             ),
             settings_row(t, "Storage limit", storage_limit_select(kit, s, overlays)),
+            settings_row(t, "Trash retention", trash_retention_select(kit, s, overlays)),
             settings_message(
-                "At the limit, new replay saves pause until you free space or raise the limit. Saved clips are kept.",
+                "Trashed clips and drafts are permanently deleted after the retention time; Never keeps them until deleted manually. At the storage limit, new replay saves pause until you free space or raise the limit. Saved clips are kept.",
                 t.text_secondary,
             ),
         ],
