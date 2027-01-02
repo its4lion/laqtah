@@ -98,10 +98,16 @@ const INSPECTOR_TITLE: TextStyle = TextStyle::new(16.0, 650.0);
 /// The height of the app's own title bar, where the recording controls sit.
 pub const TITLEBAR_HEIGHT: f32 = 46.0;
 
+/// Horizontal padding on each side of the library content.
+const LIBRARY_PADDING: f32 = 26.0;
+/// Space between library card columns and rows.
+const LIBRARY_CARD_GAP: f32 = 16.0;
 /// Keeps library stills near 260 points wide instead of stretching four huge cards across a
 /// wide window: about six columns at 1760 points, up to eight on an ultrawide display.
+///
+/// `width` is the usable content width inside the library padding, not the workspace width.
 fn library_columns(width: f32) -> usize {
-    let columns = ((width + 16.0) / 276.0).floor() as usize;
+    let columns = ((width + LIBRARY_CARD_GAP) / (260.0 + LIBRARY_CARD_GAP)).floor() as usize;
     columns.clamp(2, 8)
 }
 
@@ -120,7 +126,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let compact = cx.window_layout_with("workspace", |rect| rect[2] < 860.0).unwrap_or(false);
     let wide_settings =
         cx.window_layout_with("workspace", |rect| rect[2] >= 1020.0).unwrap_or(false);
-    let columns = cx.window_layout_with("workspace", |rect| library_columns(rect[2])).unwrap_or(3);
+    let columns = cx
+        .window_layout_with("workspace", |rect| {
+            library_columns((rect[2] - LIBRARY_PADDING * 2.0).max(0.0))
+        })
+        .unwrap_or(3);
     let mut overlays = Vec::new();
     let body = if let Some(step) = s.onboarding {
         onboarding(&t, kit, s, step, cx, &mut overlays)
@@ -2121,9 +2131,10 @@ fn library(
         .child(el().grow(1.0));
     let mut body = col()
         .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
-        .padding(26.0)
-        .gap(16.0)
+        .padding(LIBRARY_PADDING)
+        .gap(LIBRARY_CARD_GAP)
         .fill(t.bg)
         .child(
             page_header(
@@ -2265,9 +2276,11 @@ fn grid_scroll(s: &State) -> El {
     let offset = s.library_scroll.clone();
     col()
         .key("clip-grid")
+        .w_full()
         .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
-        .gap(16.0)
+        .gap(LIBRARY_CARD_GAP)
         .scroll(ScrollSpec { stick_bottom: false })
         .on_scroll_offset(move |at| offset.set(at.offset[1]))
 }
@@ -2283,7 +2296,7 @@ fn library_rows(
 ) -> Vec<El> {
     let mut rows = Vec::new();
     for row_of_entries in entries.chunks(columns) {
-        let mut row = row().w_full().gap(16.0);
+        let mut row = row().w_full().min_w(0.0).gap(LIBRARY_CARD_GAP);
         for entry in row_of_entries {
             let card = match *entry {
                 LibraryEntry::Clip(clip) => clip_card(t, kit, s, clip, reduced_motion),
@@ -2334,7 +2347,7 @@ fn date_grouped_library_grid(
                     )
                     .child(chip(kit, &count_label, t.text_secondary)),
             )
-            .child(col().w_full().gap(16.0).children(library_rows(
+            .child(col().w_full().min_w(0.0).gap(LIBRARY_CARD_GAP).children(library_rows(
                 t,
                 kit,
                 s,
@@ -2450,6 +2463,7 @@ fn draft_card(
     col()
         .key(format!("draft-card-{id}"))
         .w_full()
+        .min_w(0.0)
         .gap(6.0)
         .padding(10.0)
         .radius(tok::radius::LG)
@@ -2554,6 +2568,8 @@ fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary, reduced_m
 
     let mut card = col()
         .key(format!("clip-card-{id}"))
+        .w_full()
+        .min_w(0.0)
         .role("button")
         .label(format!("Open {title}"))
         .focusable(true)
@@ -5677,11 +5693,12 @@ fn status_copy(t: &tok::Theme, s: &State) -> StatusCopy {
 }
 
 fn page_header(t: &tok::Theme, title: &str, subtitle: &str, right: El) -> El {
-    let mut heading = col().grow(1.0).gap(3.0).child(text(title).font(DISPLAY).color(t.text));
+    let mut heading =
+        col().grow(1.0).min_w(0.0).gap(3.0).child(text(title).font(DISPLAY).color(t.text));
     if !subtitle.is_empty() {
         heading = heading.child(text(subtitle).font(SUBTITLE).color(t.text_secondary).truncate());
     }
-    row().w_full().gap(12.0).center_y().child(heading).child(right)
+    row().w_full().min_w(0.0).gap(12.0).center_y().child(heading).child(right)
 }
 
 fn section(t: &tok::Theme, title: &str) -> El {
@@ -5782,6 +5799,9 @@ mod tests {
     #[test]
     fn the_library_keeps_cards_small_as_the_window_grows() {
         assert_eq!(library_columns(680.0), 2);
+        assert_eq!(library_columns(1036.0), 3);
+        assert_eq!(library_columns(1087.9), 3);
+        assert_eq!(library_columns(1088.0), 4);
         assert_eq!(library_columns(1100.0), 4);
         assert_eq!(library_columns(1660.0), 6);
         assert_eq!(library_columns(4000.0), 8);
