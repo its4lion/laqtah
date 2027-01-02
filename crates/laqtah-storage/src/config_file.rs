@@ -9,8 +9,8 @@ use crate::onboarding::OnboardingRecord;
 use crate::storage;
 use anyhow::{Context, Result};
 use laqtah_contract::{
-    AudioVolume, CaptureMode, Quality, ReplayStorage, SaveShortcut, UpdateChannel, VideoCodec,
-    VideoEncoder,
+    AudioVolume, CaptureMode, DEFAULT_TRASH_RETENTION_DAYS, Quality, ReplayStorage, SaveShortcut,
+    UpdateChannel, VideoCodec, VideoEncoder,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -48,6 +48,7 @@ pub struct CapturePreferences {
     pub save_sound: bool,
     pub autostart: bool,
     pub keep_gb: u32,
+    pub trash_retention_days: u32,
 }
 
 impl Default for CapturePreferences {
@@ -72,6 +73,7 @@ impl Default for CapturePreferences {
             save_sound: true,
             autostart: false,
             keep_gb: 0,
+            trash_retention_days: DEFAULT_TRASH_RETENTION_DAYS,
         }
     }
 }
@@ -225,6 +227,8 @@ mod tests {
         assert!(!config.updater.enabled);
         assert!(!config.shortcuts.disabled);
         assert!(config.shortcuts.keys.is_empty());
+        assert_eq!(config.capture.trash_retention_days, DEFAULT_TRASH_RETENTION_DAYS);
+        assert_eq!(config.capture.trash_retention_days, 7);
     }
 
     #[test]
@@ -234,6 +238,7 @@ mod tests {
         config.capture.target_id = "HDMI-A-1".into();
         config.capture.audio_source_ids = vec!["default_input".into()];
         config.capture.save_seconds = Some(30);
+        config.capture.trash_retention_days = 14;
         config.library.root = "/tmp/Laqtah".into();
         config.shortcuts.keys = vec![
             ShortcutPreference { trigger: "Super+F10".into(), seconds: None },

@@ -10,14 +10,19 @@ pub fn read() -> Result<Vec<Reply>> {
     let library = library::Library::new(library::Library::default_root());
     let clips = library.scan()?;
     let cache = editor::editor_cache_dir().ok();
+    let stored = laqtah_storage::settings::StoredSettings::load();
     let mut replies = vec![Reply::Library {
         root: library.root().to_string_lossy().into_owned(),
         used_bytes: Some(library.disk_usage()),
         free_bytes: library::free_bytes(library.root()),
         limit_bytes: Some(
-            laqtah_storage::settings::StoredSettings::load()
-                .map_or(0, |settings| u64::from(settings.keep_gb) * 1024 * 1024 * 1024),
+            stored.as_ref().map_or(0, |settings| u64::from(settings.keep_gb) * 1024 * 1024 * 1024),
         ),
+        trash_retention_days: stored
+            .as_ref()
+            .map_or(laqtah_contract::DEFAULT_TRASH_RETENTION_DAYS, |settings| {
+                settings.trash_retention_days
+            }),
     }];
     let thumbnails = clips.iter().filter_map(|clip| {
         let path =

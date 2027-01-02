@@ -1,7 +1,8 @@
-//! The delete command: an explicit action that removes exactly one clip and its sidecar.
-use laqtah_contract::{AudioTrack, ClipMetadata, Command, Reply};
+//! The delete and restore commands: soft deletion into durable trash and its undo.
+use laqtah_contract::{AudioTrack, ClipMetadata, Command, EditorDraft, Reply};
 use laqtah_controller::controller::Controller;
-use laqtah_media::library::{Library, new_clip_id};
+use laqtah_media::library::{Library, covers_of, id_hash, new_clip_id};
+use laqtah_media::{catalog::Catalog, edits};
 use std::sync::Arc;
 
 /// A library with one filed clip, built without media, the delete command never opens one.
@@ -60,7 +61,7 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn the_delete_command_removes_one_clip_and_its_sidecar() {
+fn the_delete_command_soft_deletes_one_clip() {
     let fixture = Fixture::new();
     let video = fixture.video();
     assert!(video.is_file(), "the clip should be filed in the library");
@@ -70,7 +71,11 @@ fn the_delete_command_removes_one_clip_and_its_sidecar() {
         other => panic!("expected Deleted, got {other:?}"),
     }
 
-    assert!(!video.exists(), "the recording file is gone");
+    assert!(!video.exists(), "the recording left its live path");
+    assert!(
+        fixture.root.join(".laqtah").join("trash").join("clips").is_dir(),
+        "the clip moved into durable trash"
+    );
 
     match fixture.controller.handle(Command::ListClips) {
         Reply::Clips { clips } => assert!(clips.is_empty()),
@@ -79,11 +84,73 @@ fn the_delete_command_removes_one_clip_and_its_sidecar() {
 }
 
 #[test]
-fn the_delete_command_reports_an_unknown_clip() {
+fn the_delete_and_restore_commands_round_trip_a_clip_with_its_sidecars() {
+    let fixture = Fixture::new();
+    let video = fixture.video();
+    match fixture
+        .controller
+        .handle(Command::SetFavorite { clip_id: fixture.clip_id.clone(), favorite: true })
+    {
+        Reply::Clips { .. } => {}
+        other => panic!("expected Clips, got {other:?}"),
+    }
+    let mut clip_edits = edits::initial_for(&fixture.clip_id, 8.0, &[1]);
+    clip_edits.trim_start = 1.0;
+    clip_edits.trim_end = 6.0;
+    edits::save(&clip_edits, &video).expect("save clip edits");
+    let draft = EditorDraft {
+        draft_id: "draft-test-1".into(),
+        clip_id: fixture.clip_id.clone(),
+        created_at_unix: 10,
+        updated_at_unix: 20,
+        edits: clip_edits.clone(),
+    };
+    edits::save_draft(&fixture.root, &draft).expect("save draft");
+    let cover = Catalog::dir(&fixture.root)
+        .join("covers")
+        .join(format!("cover-{:x}-1.png", id_hash(&fixture.clip_id)));
+    std::fs::create_dir_all(cover.parent().unwrap()).unwrap();
+    std::fs::write(&cover, b"cover bytes").unwrap();
+
+    match fixture.controller.handle(Command::DeleteClip { clip_id: fixture.clip_id.clone() }) {
+        Reply::Deleted { clip_id } => assert_eq!(clip_id, fixture.clip_id),
+        other => panic!("expected Deleted, got {other:?}"),
+    }
+    assert!(!video.exists());
+    assert!(!cover.exists());
+    assert!(edits::list_drafts(&fixture.root).is_empty());
+
+    let restored = match fixture
+        .controller
+        .handle(Command::RestoreClip { clip_id: fixture.clip_id.clone() })
+    {
+        Reply::Restored { clip } => clip,
+        other => panic!("expected Restored, got {other:?}"),
+    };
+    assert_eq!(restored.clip_id, fixture.clip_id);
+    assert!(restored.favorite, "favorite metadata is restored");
+    assert_eq!(std::path::PathBuf::from(&restored.path), video);
+    assert_eq!(edits::load_for(&video, &fixture.clip_id, 8.0, &[1]), clip_edits);
+    assert_eq!(edits::list_drafts(&fixture.root), vec![draft]);
+    assert_eq!(covers_of(&video, &fixture.clip_id), vec![cover]);
+    match fixture.controller.handle(Command::ListClips) {
+        Reply::Clips { clips } if clips.len() == 1 && clips[0].favorite => {}
+        other => panic!("expected one favorite clip, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_delete_and_restore_commands_report_unknown_clips() {
     let fixture = Fixture::new();
     match fixture.controller.handle(Command::DeleteClip { clip_id: "clip-none".into() }) {
         Reply::Error { message } => {
             assert!(message.contains("clip-none"), "the failure should name the id, got {message}",)
+        }
+        other => panic!("expected Error, got {other:?}"),
+    }
+    match fixture.controller.handle(Command::RestoreClip { clip_id: "clip-never".into() }) {
+        Reply::Error { message } => {
+            assert!(message.contains("clip-never"), "the failure should name the id, got {message}",)
         }
         other => panic!("expected Error, got {other:?}"),
     }

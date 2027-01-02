@@ -16,8 +16,8 @@ use crate::state::{
 };
 use crate::viewer_timeline::frames_to_seconds;
 use laqtah_contract::{
-    CaptureStatus, ClipSummary, EditorDraft, MemoryInfo, PreparedTrack, Quality, RecordingChange,
-    ReplayStorage, VideoCodec, VideoEncoder,
+    CaptureMode, CaptureStatus, ClipSummary, EditorDraft, MemoryInfo, PreparedTrack, Quality,
+    RecordingChange, ReplayStorage, VideoCodec, VideoEncoder,
 };
 use laqtah_storage::appearance::{AppearanceMode, MotionChoice, PalettePreset, ThemeChoice};
 use rune::tok::{self, type_};
@@ -61,6 +61,11 @@ static ICON_MUTED: Icon = Icon {
     view: 24.0,
     body: r#"<path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3 3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z" fill="currentColor"/>"#,
 };
+static ICON_STAR: Icon = Icon {
+    name: "favorite-star",
+    view: 24.0,
+    body: r#"<path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z" fill="currentColor"/>"#,
+};
 const VIEWER_SCRIM: f32 = 112.0;
 const VIEWER_TIMELINE_HEIGHT: f32 = 52.0;
 /// Side breathing room for the ruler, filmstrip and its outside trim caps.
@@ -93,10 +98,16 @@ const INSPECTOR_TITLE: TextStyle = TextStyle::new(16.0, 650.0);
 /// The height of the app's own title bar, where the recording controls sit.
 pub const TITLEBAR_HEIGHT: f32 = 46.0;
 
+/// Horizontal padding on each side of the library content.
+const LIBRARY_PADDING: f32 = 26.0;
+/// Space between library card columns and rows.
+const LIBRARY_CARD_GAP: f32 = 16.0;
 /// Keeps library stills near 260 points wide instead of stretching four huge cards across a
 /// wide window: about six columns at 1760 points, up to eight on an ultrawide display.
+///
+/// `width` is the usable content width inside the library padding, not the workspace width.
 fn library_columns(width: f32) -> usize {
-    let columns = ((width + 16.0) / 276.0).floor() as usize;
+    let columns = ((width + LIBRARY_CARD_GAP) / (260.0 + LIBRARY_CARD_GAP)).floor() as usize;
     columns.clamp(2, 8)
 }
 
@@ -115,7 +126,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let compact = cx.window_layout_with("workspace", |rect| rect[2] < 860.0).unwrap_or(false);
     let wide_settings =
         cx.window_layout_with("workspace", |rect| rect[2] >= 1020.0).unwrap_or(false);
-    let columns = cx.window_layout_with("workspace", |rect| library_columns(rect[2])).unwrap_or(3);
+    let columns = cx
+        .window_layout_with("workspace", |rect| {
+            library_columns((rect[2] - LIBRARY_PADDING * 2.0).max(0.0))
+        })
+        .unwrap_or(3);
     let mut overlays = Vec::new();
     let body = if let Some(step) = s.onboarding {
         onboarding(&t, kit, s, step, cx, &mut overlays)
@@ -753,7 +768,10 @@ fn inspector_delete_row(t: &tok::Theme, kit: &Kit, s: &State) -> El {
     if s.viewer_delete_confirm {
         content = content
             .child(
-                text("Delete this clip and its file?").font(CAPTION).color(t.text_secondary).wrap(),
+                text("Delete this clip and its edits? You can undo this.")
+                    .font(CAPTION)
+                    .color(t.text_secondary)
+                    .wrap(),
             )
             .child(
                 row()
@@ -2113,9 +2131,10 @@ fn library(
         .child(el().grow(1.0));
     let mut body = col()
         .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
-        .padding(26.0)
-        .gap(16.0)
+        .padding(LIBRARY_PADDING)
+        .gap(LIBRARY_CARD_GAP)
         .fill(t.bg)
         .child(
             page_header(
@@ -2257,9 +2276,11 @@ fn grid_scroll(s: &State) -> El {
     let offset = s.library_scroll.clone();
     col()
         .key("clip-grid")
+        .w_full()
         .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
-        .gap(16.0)
+        .gap(LIBRARY_CARD_GAP)
         .scroll(ScrollSpec { stick_bottom: false })
         .on_scroll_offset(move |at| offset.set(at.offset[1]))
 }
@@ -2275,7 +2296,7 @@ fn library_rows(
 ) -> Vec<El> {
     let mut rows = Vec::new();
     for row_of_entries in entries.chunks(columns) {
-        let mut row = row().w_full().gap(16.0);
+        let mut row = row().w_full().min_w(0.0).gap(LIBRARY_CARD_GAP);
         for entry in row_of_entries {
             let card = match *entry {
                 LibraryEntry::Clip(clip) => clip_card(t, kit, s, clip, reduced_motion),
@@ -2326,7 +2347,7 @@ fn date_grouped_library_grid(
                     )
                     .child(chip(kit, &count_label, t.text_secondary)),
             )
-            .child(col().w_full().gap(16.0).children(library_rows(
+            .child(col().w_full().min_w(0.0).gap(LIBRARY_CARD_GAP).children(library_rows(
                 t,
                 kit,
                 s,
@@ -2361,9 +2382,7 @@ fn draft_card(
         .key(format!("draft-picture-{id}"))
         .w_full()
         .aspect_ratio(16.0 / 9.0)
-        .radius(tok::radius::MD)
-        .clip_rounded(tok::radius::MD)
-        .border(1.0, t.card_border)
+        .clip_corners([tok::radius::LG, tok::radius::LG, 0.0, 0.0])
         .linear_gradient(std::f32::consts::PI, [(0.0, t.card), (1.0, t.bg)])
         .center()
         .child(
@@ -2382,20 +2401,39 @@ fn draft_card(
     let open = col()
         .key(format!("draft-open-{id}"))
         .w_full()
-        .gap(9.0)
+        .min_w(0.0)
+        .gap(0.0)
         .role("button")
         .label(format!("Open {title} in editor"))
         .focusable(true)
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut State| s.open_draft(open_id.clone()))
         .child(picture)
-        .child(text(title).font(type_::TITLE).color(t.text).truncate())
-        .child(text(details).font(CAPTION).color(t.text_secondary).truncate());
-    let mut footer =
-        row().key(format!("draft-footer-{id}")).w_full().min_h(26.0).center_y().gap(6.0);
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(3.0)
+                .px(11.0)
+                .pt(9.0)
+                .pb(4.0)
+                .child(text(title).font(type_::TITLE).color(t.text).truncate())
+                .child(text(details).font(CAPTION).color(t.text_secondary).truncate()),
+        );
+    let mut footer = row()
+        .key(format!("draft-footer-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .min_h(26.0)
+        .center_y()
+        .gap(6.0)
+        .px(11.0)
+        .pb(10.0);
     if s.draft_delete_confirm.as_deref() == Some(draft.draft_id.as_str()) {
         footer = footer
-            .child(text("Delete this draft?").font(CAPTION).color(t.text_secondary))
+            .child(
+                text("Delete this draft? You can undo this.").font(CAPTION).color(t.text_secondary),
+            )
             .child(el().grow(1.0))
             .child(
                 Button::new("Cancel")
@@ -2440,8 +2478,8 @@ fn draft_card(
     col()
         .key(format!("draft-card-{id}"))
         .w_full()
-        .gap(6.0)
-        .padding(10.0)
+        .min_w(0.0)
+        .gap(0.0)
         .radius(tok::radius::LG)
         .fill(t.card)
         .border(1.0, t.card_border)
@@ -2466,8 +2504,7 @@ fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary, reduced_m
         .key(format!("clip-picture-{id}"))
         .w_full()
         .aspect_ratio(16.0 / 9.0)
-        .radius(tok::radius::MD)
-        .clip_rounded(tok::radius::MD)
+        .clip_corners([tok::radius::LG, tok::radius::LG, 0.0, 0.0])
         .fill(t.bg);
     // A ready hover preview replaces the still for the one card under the pointer. A slow or
     // failed decode simply leaves the still in place, with no notice. Reduced motion keeps the
@@ -2489,7 +2526,7 @@ fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary, reduced_m
         picture = picture.child(
             Skeleton::new()
                 .size(0.0, 0.0)
-                .radius(tok::radius::MD)
+                .radius(0.0)
                 .build(kit)
                 .absolute(0.0, 0.0)
                 .w_full()
@@ -2519,14 +2556,60 @@ fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary, reduced_m
             .padding(BADGE_INSET)
             .child(badge),
     );
+    let favorite = clip.favorite;
+    let favorite_label = if favorite { "Remove from favorites" } else { "Add to favorites" };
+    let favorite_id = clip.clip_id.clone();
+    let favorite_button = IconButton::new(&ICON_STAR)
+        .variant(if favorite { IconButtonVariant::Contrast } else { IconButtonVariant::Neutral })
+        .control_size(ControlSize::Small)
+        .label(favorite_label)
+        .help(favorite_label)
+        .pressed(favorite)
+        .disabled(s.connection != Connection::Ready)
+        .skin_with(move |skin| {
+            let icon = if favorite { Color::srgba_u8(246, 196, 83, 255) } else { Color::WHITE };
+            let (fill, hover, pressed) = if favorite {
+                (
+                    Color::srgba_u8(58, 43, 16, 255).alpha(0.82),
+                    Color::srgba_u8(83, 62, 21, 255).alpha(0.9),
+                    Color::srgba_u8(104, 77, 25, 255).alpha(0.95),
+                )
+            } else {
+                (Color::BLACK.alpha(0.44), Color::BLACK.alpha(0.72), Color::BLACK.alpha(0.82))
+            };
+            skin.fill(fill)
+                .sheen(None)
+                .shadows(Vec::new())
+                .ring(Some((1.0, Color::WHITE.alpha(0.18))))
+                .hover(hover)
+                .pressed(pressed)
+                .ink(icon)
+                .icon(icon)
+                .icon_hover(Color::srgba_u8(252, 218, 130, 255))
+                .icon_pressed(icon)
+                .disabled_opacity(0.38)
+        })
+        .on_press(move |s: &mut State| s.toggle_favorite(favorite_id.clone()))
+        .build(kit)
+        .key(format!("clip-favorite-{}", clip.clip_id));
+    let picture = picture.child(
+        el().absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .justify_end()
+            .items_start()
+            .padding(BADGE_INSET)
+            .child(favorite_button),
+    );
 
     let mut card = col()
         .key(format!("clip-card-{id}"))
+        .w_full()
+        .min_w(0.0)
         .role("button")
         .label(format!("Open {title}"))
         .focusable(true)
-        .gap(9.0)
-        .padding(10.0)
+        .gap(0.0)
         .radius(tok::radius::LG)
         .fill(t.card)
         .border(1.0, t.card_border)
@@ -2537,9 +2620,17 @@ fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary, reduced_m
             move |s: &mut State, inside, _| s.hover_card(inside.then(|| hover_id.clone())),
         );
     }
-    card.child(picture)
-        .child(text(title).font(type_::TITLE).color(t.text).truncate())
-        .child(text(details).font(CAPTION).color(t.text_secondary).truncate())
+    card.child(picture).child(
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(3.0)
+            .px(11.0)
+            .pt(9.0)
+            .pb(11.0)
+            .child(text(title).font(type_::TITLE).color(t.text).truncate())
+            .child(text(details).font(CAPTION).color(t.text_secondary).truncate()),
+    )
 }
 
 // ------------------------------------------------------------------ editor
@@ -3688,6 +3779,35 @@ fn settings_message(message: &str, color: Color) -> El {
     text(message).font(type_::BODY).color(color).wrap().padding(12.0)
 }
 
+/// The Replay buffer / Full session choice at the top of Settings -> Recording.
+fn recording_mode_picker(kit: &Kit, s: &State, mode: CaptureMode, session_supported: bool) -> El {
+    let selected = CaptureMode::ALL.iter().position(|choice| *choice == mode).unwrap_or(0);
+    let mut control = SegmentedControl::new(&["Replay buffer", "Full session"], Some(selected))
+        .label("Recording mode")
+        .fit()
+        .on_pick(|s: &mut State, index, _| {
+            let Some(mode) = CaptureMode::ALL.get(index).copied() else {
+                return;
+            };
+            if s.defaults.as_ref().is_some_and(|defaults| defaults.capture.mode == mode) {
+                return;
+            }
+            if mode.is_session()
+                && s.capabilities.as_ref().is_some_and(|caps| !caps.supports_session_recording)
+            {
+                return;
+            }
+            s.change_recording(RecordingChange::CaptureMode(mode));
+        });
+    if !s.can_change_capture() {
+        control = control.aria_disabled(true);
+    }
+    if !session_supported {
+        control = control.segment_aria_disabled(CaptureMode::ALL.len() - 1, true);
+    }
+    control.build(kit).key("settings-recording-mode")
+}
+
 fn recording_settings(
     t: &tok::Theme,
     kit: &Kit,
@@ -3705,6 +3825,7 @@ fn recording_settings(
     };
     let capture = &defaults.capture;
     let session = capture.mode.is_session();
+    let session_supported = caps.supports_session_recording;
     let running = s.running();
     let subtitle = if running {
         s.capture.as_ref().and_then(|capture| capture.settings.as_ref()).map_or_else(
@@ -3725,13 +3846,19 @@ fn recording_settings(
     } else {
         "Replay buffer".to_string()
     };
-    let header = row().w_full().items_start().gap(12.0).child(
-        col()
-            .gap(3.0)
-            .min_w(0.0)
-            .child(text("Recording").font(HEADING).color(t.text))
-            .child(text(subtitle).font(SETTINGS_HINT).color(t.text_secondary).wrap()),
-    );
+    let header = row()
+        .w_full()
+        .items_start()
+        .gap(12.0)
+        .child(
+            col()
+                .grow(1.0)
+                .gap(3.0)
+                .min_w(0.0)
+                .child(text("Recording").font(HEADING).color(t.text))
+                .child(text(subtitle).font(SETTINGS_HINT).color(t.text_secondary).wrap()),
+        )
+        .child(recording_mode_picker(kit, s, capture.mode, session_supported));
 
     let [resolution, fps] = quality_selects(
         kit,
@@ -3876,13 +4003,17 @@ fn recording_settings(
     }
     .key("settings-recording-encoding");
 
-    let mut page = col()
-        .key("settings-recording-page")
-        .w_full()
-        .gap(14.0)
-        .child(header)
-        .child(columns)
-        .child(encoding);
+    let mut page = col().key("settings-recording-page").w_full().gap(14.0).child(header);
+    if !session_supported {
+        page = page.child(
+            text("Full session recording is not available with this capture engine yet.")
+                .font(SETTINGS_HINT)
+                .color(t.text_secondary)
+                .wrap()
+                .px(2.0),
+        );
+    }
+    page = page.child(columns).child(encoding);
     if session {
         page = page.child(session_disk_note(t, capture, caps.memory.as_ref()));
     } else {
@@ -4587,6 +4718,55 @@ fn storage_limit_select(kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
         .build(kit, overlays)
 }
 
+fn trash_retention_label(days: u32) -> String {
+    match days {
+        0 => "Never".into(),
+        1 => "1 day".into(),
+        _ => format!("{days} days"),
+    }
+}
+
+fn trash_retention_select(kit: &Kit, s: &State, overlays: &mut Vec<El>) -> El {
+    const KEY: &str = "trash-retention";
+    const CHOICES: [u32; 7] = [0, 1, 3, 7, 14, 30, 90];
+    let current = s.library.as_ref().map(|info| info.trash_retention_days);
+    let mut options = CHOICES.to_vec();
+    if let Some(days) = current {
+        options.push(days);
+        options.sort_unstable();
+        options.dedup();
+    }
+    let labels: Vec<_> = options.iter().copied().map(trash_retention_label).collect();
+    let selected = current
+        .and_then(|days| options.iter().position(|&option| option == days))
+        .map(|index| labels[index].as_str());
+    Select::new(KEY, &labels)
+        .appearance(SelectAppearance::Field)
+        .width(218.0)
+        .label("Trash retention")
+        .current(selected)
+        .placeholder(current.map_or_else(
+            || trash_retention_label(laqtah_contract::DEFAULT_TRASH_RETENTION_DAYS),
+            trash_retention_label,
+        ))
+        .disabled(s.connection != Connection::Ready || s.library.is_none() || s.settings_saving)
+        .open(s.settings_menu.as_deref() == Some(KEY))
+        .on_toggle(|s: &mut State| {
+            s.settings_menu = (s.settings_menu.as_deref() != Some(KEY)).then(|| KEY.to_string());
+        })
+        .on_close(|s: &mut State| s.settings_menu = None)
+        .on_choose(move |s: &mut State, label, _| {
+            s.settings_menu = None;
+            if let Some(index) = labels.iter().position(|option| option == label) {
+                let days = options[index];
+                if current != Some(days) {
+                    s.set_trash_retention_days(days);
+                }
+            }
+        })
+        .build(kit, overlays)
+}
+
 fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>, wide: bool) -> El {
     use SettingsSection::*;
     use rune_theme_opencode::icons;
@@ -4621,6 +4801,7 @@ fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>, wide: 
             &icons::OUTLINE_VIDEO,
             "settings-recording",
             &[
+                ("Recording mode", "replay buffer full session continuous"),
                 ("Quality preset", "preset quality low standard high smooth qhd 4k custom"),
                 ("Resolution", "quality"),
                 ("Frame rate", "fps hz"),
@@ -4656,6 +4837,7 @@ fn settings(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>, wide: 
                 ("Change folder", "path location"),
                 ("Used and free space", "disk"),
                 ("Storage limit", "disk quota"),
+                ("Trash retention", "trash recycle bin purge auto delete days retention"),
             ],
         ),
         (
@@ -4811,8 +4993,9 @@ fn settings_library(t: &tok::Theme, kit: &Kit, s: &State, overlays: &mut Vec<El>
                 bytes_label(s.library.as_ref().and_then(|info| info.free_bytes)),
             ),
             settings_row(t, "Storage limit", storage_limit_select(kit, s, overlays)),
+            settings_row(t, "Trash retention", trash_retention_select(kit, s, overlays)),
             settings_message(
-                "At the limit, new replay saves pause until you free space or raise the limit. Saved clips are kept.",
+                "Trashed clips and drafts are permanently deleted after the retention time; Never keeps them until deleted manually. At the storage limit, new replay saves pause until you free space or raise the limit. Saved clips are kept.",
                 t.text_secondary,
             ),
         ],
@@ -5553,11 +5736,12 @@ fn status_copy(t: &tok::Theme, s: &State) -> StatusCopy {
 }
 
 fn page_header(t: &tok::Theme, title: &str, subtitle: &str, right: El) -> El {
-    let mut heading = col().grow(1.0).gap(3.0).child(text(title).font(DISPLAY).color(t.text));
+    let mut heading =
+        col().grow(1.0).min_w(0.0).gap(3.0).child(text(title).font(DISPLAY).color(t.text));
     if !subtitle.is_empty() {
         heading = heading.child(text(subtitle).font(SUBTITLE).color(t.text_secondary).truncate());
     }
-    row().w_full().gap(12.0).center_y().child(heading).child(right)
+    row().w_full().min_w(0.0).gap(12.0).center_y().child(heading).child(right)
 }
 
 fn section(t: &tok::Theme, title: &str) -> El {
@@ -5626,6 +5810,24 @@ pub(crate) fn notice_bar(kit: &Kit, notice: &crate::state::Notice) -> El {
                         .build(kit)
                         .key("notice-open-folder")
                 }
+                crate::state::NoticeAction::RestoreClip(clip_id) => {
+                    let clip_id = clip_id.clone();
+                    Button::new("Undo")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| s.restore_deleted_clip(clip_id.clone()))
+                        .build(kit)
+                        .key("notice-undo")
+                }
+                crate::state::NoticeAction::RestoreDraft(draft) => {
+                    let draft = draft.clone();
+                    Button::new("Undo")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| s.restore_deleted_draft(draft.clone()))
+                        .build(kit)
+                        .key("notice-undo")
+                }
             });
         }
         callout = callout.action(actions);
@@ -5640,6 +5842,9 @@ mod tests {
     #[test]
     fn the_library_keeps_cards_small_as_the_window_grows() {
         assert_eq!(library_columns(680.0), 2);
+        assert_eq!(library_columns(1036.0), 3);
+        assert_eq!(library_columns(1087.9), 3);
+        assert_eq!(library_columns(1088.0), 4);
         assert_eq!(library_columns(1100.0), 4);
         assert_eq!(library_columns(1660.0), 6);
         assert_eq!(library_columns(4000.0), 8);

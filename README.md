@@ -22,8 +22,16 @@ of the interface and are wired to it through the typed client.
   the save shortcut. Approve the key in the desktop dialog. Change replay
   length or quality while the recorder is stopped. Open
   **Recording** to check the replay buffer, save a replay, or switch between a game window and a display.
-- Library cards show cached thumbnails and recording details. Select a card to open the clip
-  viewer over the library, preview it, or save a simple trim. **Open in Editor** opens the
+- Library cards use an image-first cinema layout on a uniform card surface: a flush 16:9
+  thumbnail with the favorite star and duration overlaid, then the title and game/details below.
+  The favorite star on each recording card toggles the star without opening the viewer. Select a card to open the clip
+  viewer over the library, preview it, or save a simple trim. Deleting a clip moves its recording,
+  catalog entry, favorite state, edits, covers and related drafts into `.laqtah/trash/`; the
+  Library notice offers **Undo** to restore them together (using a unique restored filename if the
+  original path is occupied). Deleting a standalone draft also moves its JSON to the trash with
+  the same **Undo** action. Trash is purged automatically after **7 days** by default; the
+  **Trash retention** selector in Settings → Library sits alongside **Storage limit** and offers
+  Never, 1, 3, 7, 14, 30 or 90 days. **Open in Editor** opens the
   full-window Medal-style timeline editor and saves a standalone **Draft** card beside the
   recording in the library (dark placeholder, timestamped name, source details, **Open in
   Editor** and delete), so the original clip stays untouched and drafts can be continued from
@@ -72,13 +80,19 @@ of the interface and are wired to it through the typed client.
   flat two-line track rows with mute beside the volume slider and the waveform icon on the
   track line. There are no ducking,
   cleanup, loudness-levelling or
-  voice-over controls in the editor. The typed protocol contract is version 38.
+  voice-over controls in the editor. The typed protocol contract is version 40.
   Viewer trim/mute edits stay in `.laqtah/editor/`, while standalone drafts autosave under
-  `.laqtah/drafts/` as you change them. The viewer reads saved trim edits without extracting
+  `.laqtah/drafts/` as you change them; deleted clips and drafts wait in `.laqtah/trash/` until
+  restored, permanently removed, or auto-purged after the configured retention time. The viewer
+  reads saved trim edits without extracting
   tracks; playback prepares cached audio tracks on first play for per-track muting, volume and
   waveform control. Preview mute applies during playback.
-- In **Settings**, choose the capture target, quality, replay duration, bitrate, audio
-  sources, and library folder. **All PC audio** records every detected playback output as its
+- In **Settings**, choose the capture target, recording mode (**Replay buffer** or **Full
+  session**), quality, replay duration, bitrate, audio sources, library folder, storage limit and
+  trash retention. The mode
+  selector sits at the top of Settings → Recording, switches through the normal settings
+  transaction, disables Full session when the capture engine lacks session support, and locks
+  while recording. **All PC audio** records every detected playback output as its
   own track (the default output plus other playback devices); **Separate sources** selects
   explicit devices and applications, refreshes active app discovery, remembers recently seen
   apps, and warns when an app and output device can capture the same sound twice. Recording

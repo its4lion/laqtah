@@ -282,6 +282,11 @@ fn run_loop(
                                 used_bytes: Some(used),
                                 free_bytes: free,
                                 limit_bytes: None,
+                                trash_retention_days:
+                                    laqtah_storage::settings::StoredSettings::load().map_or(
+                                        laqtah_contract::DEFAULT_TRASH_RETENTION_DAYS,
+                                        |settings| settings.trash_retention_days,
+                                    ),
                             })
                         }
                         Action::Start(mut settings) => {

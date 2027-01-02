@@ -7,8 +7,13 @@ use crate::catalog::{self, Catalog};
 use anyhow::{Context, Result, bail};
 use laqtah_contract::{EditModel, EditorDraft, PreparedClip, TrackEdit};
 use laqtah_storage::storage;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 pub const MIN_TRIM_SECONDS: f64 = 0.03;
+
+/// Folder under the hidden catalog folder that holds durable soft-deleted items.
+pub const TRASH_DIR: &str = "trash";
+const TRASH_VERSION: u32 = 1;
 
 pub fn initial(clip: &PreparedClip) -> EditModel {
     let streams = clip.tracks.iter().map(|track| track.stream_index).collect::<Vec<_>>();
@@ -366,8 +371,60 @@ pub fn drafts_dir(root: &Path) -> PathBuf {
     Catalog::dir(root).join("drafts")
 }
 
-fn draft_path(root: &Path, draft_id: &str) -> PathBuf {
+/// Durable trash folder shared by soft-deleted clips and standalone drafts.
+pub fn trash_dir(root: &Path) -> PathBuf {
+    Catalog::dir(root).join(TRASH_DIR)
+}
+
+/// Folder holding soft-deleted standalone drafts.
+pub fn drafts_trash_dir(root: &Path) -> PathBuf {
+    trash_dir(root).join("drafts")
+}
+
+pub(crate) fn draft_path(root: &Path, draft_id: &str) -> PathBuf {
     drafts_dir(root).join(format!("{}.json", key(draft_id)))
+}
+
+/// Manifest stored beside the archived JSON of one soft-deleted draft.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftTrashManifest {
+    pub version: u32,
+    pub draft_id: String,
+    pub clip_id: String,
+    pub trashed_at_unix: u64,
+    /// File inside the trash entry holding the draft JSON.
+    pub payload: String,
+}
+
+/// Moves a file to a new path, creating the destination folder when needed.
+pub(crate) fn move_file(source: &Path, destination: &Path) -> Result<()> {
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    std::fs::rename(source, destination).with_context(|| {
+        format!("Could not move {} to {}", source.display(), destination.display())
+    })
+}
+
+fn draft_trash_entries(root: &Path) -> Vec<(PathBuf, DraftTrashManifest)> {
+    let Ok(entries) = std::fs::read_dir(drafts_trash_dir(root)) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(manifest) = storage::read_json::<DraftTrashManifest>(&path.join("manifest.json"))
+        else {
+            continue;
+        };
+        found.push((path, manifest));
+    }
+    found.sort_by(|a, b| b.1.trashed_at_unix.cmp(&a.1.trashed_at_unix).then_with(|| a.0.cmp(&b.0)));
+    found
 }
 
 /// Saves a standalone draft under its own id without touching the source clip's edits.
@@ -408,19 +465,154 @@ pub fn list_drafts(root: &Path) -> Vec<EditorDraft> {
     drafts
 }
 
-/// Removes one standalone draft from the library catalog.
-pub fn remove_draft(root: &Path, draft_id: &str) {
-    let path = draft_path(root, draft_id);
-    if path.is_file() {
-        let _ = std::fs::remove_file(path);
-    }
+/// Whether a live draft JSON file exists for `draft_id`.
+pub fn draft_exists(root: &Path, draft_id: &str) -> bool {
+    draft_path(root, draft_id).is_file()
 }
 
-/// Removes every standalone draft that references a deleted recording.
+/// Moves one standalone draft into durable trash under `.laqtah/trash/drafts/`.
+pub fn trash_draft(root: &Path, draft_id: &str) -> Result<EditorDraft> {
+    if draft_id.trim().is_empty() {
+        bail!("Choose a draft to delete");
+    }
+    let source = draft_path(root, draft_id);
+    if !source.is_file() {
+        bail!("no draft with the id {draft_id}");
+    }
+    let draft: EditorDraft =
+        storage::read_json(&source).with_context(|| format!("Failed to read draft {draft_id}"))?;
+    if draft.draft_id != draft_id {
+        bail!("the draft file does not match the id {draft_id}");
+    }
+    let entry =
+        drafts_trash_dir(root).join(format!("{}-{}", key(draft_id), storage::new_clip_id()));
+    std::fs::create_dir_all(&entry)?;
+    let payload_name = "draft.json";
+    let payload_path = entry.join(payload_name);
+    if let Err(error) = move_file(&source, &payload_path) {
+        let _ = std::fs::remove_dir_all(&entry);
+        return Err(error);
+    }
+    let manifest = DraftTrashManifest {
+        version: TRASH_VERSION,
+        draft_id: draft.draft_id.clone(),
+        clip_id: draft.clip_id.clone(),
+        trashed_at_unix: storage::unix_seconds(),
+        payload: payload_name.to_string(),
+    };
+    if let Err(error) = storage::write_json(&entry.join("manifest.json"), &manifest) {
+        let _ = std::fs::rename(&payload_path, &source);
+        let _ = std::fs::remove_dir_all(&entry);
+        return Err(error);
+    }
+    Ok(draft)
+}
+
+/// Restores a soft-deleted standalone draft to the live drafts folder.
+pub fn restore_draft(root: &Path, draft_id: &str) -> Result<EditorDraft> {
+    if draft_id.trim().is_empty() {
+        bail!("Choose a draft to restore");
+    }
+    let (entry, manifest) = draft_trash_entries(root)
+        .into_iter()
+        .find(|(_, manifest)| manifest.draft_id == draft_id)
+        .with_context(|| format!("no deleted draft with the id {draft_id}"))?;
+    if manifest.version > TRASH_VERSION {
+        bail!("the deleted draft was saved by a newer Laqtah version");
+    }
+    let source = catalog::resolve_path(&entry, &manifest.payload)
+        .with_context(|| format!("invalid trash path for draft {draft_id}"))?;
+    let draft = restore_archived_draft(root, draft_id, &source)?;
+    std::fs::remove_dir_all(&entry)
+        .with_context(|| format!("Could not remove {}", entry.display()))?;
+    Ok(draft)
+}
+
+/// Permanently removes trashed copies of a standalone draft.
+pub fn purge_draft(root: &Path, draft_id: &str) -> Result<()> {
+    let entries: Vec<PathBuf> = draft_trash_entries(root)
+        .into_iter()
+        .filter(|(_, manifest)| manifest.draft_id == draft_id)
+        .map(|(entry, _)| entry)
+        .collect();
+    if entries.is_empty() {
+        bail!("no deleted draft with the id {draft_id}");
+    }
+    for entry in entries {
+        std::fs::remove_dir_all(&entry)
+            .with_context(|| format!("Could not remove {}", entry.display()))?;
+    }
+    Ok(())
+}
+
+/// Permanently removes standalone draft trash entries deleted at or before `cutoff_unix`.
+pub fn purge_expired_drafts(root: &Path, cutoff_unix: u64) -> usize {
+    let mut removed = 0;
+    for (entry, manifest) in draft_trash_entries(root) {
+        if manifest.version <= TRASH_VERSION
+            && manifest.trashed_at_unix <= cutoff_unix
+            && std::fs::remove_dir_all(&entry).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Moves one live draft's JSON file to an explicit archive path for a clip trash entry.
+pub(crate) fn archive_draft_to(
+    root: &Path,
+    draft_id: &str,
+    destination: &Path,
+) -> Result<EditorDraft> {
+    let source = draft_path(root, draft_id);
+    if !source.is_file() {
+        bail!("no draft with the id {draft_id}");
+    }
+    let draft: EditorDraft =
+        storage::read_json(&source).with_context(|| format!("Failed to read draft {draft_id}"))?;
+    if draft.draft_id != draft_id {
+        bail!("the draft file does not match the id {draft_id}");
+    }
+    move_file(&source, destination)?;
+    Ok(draft)
+}
+
+/// Moves an archived draft JSON file back into the live drafts folder.
+pub(crate) fn restore_archived_draft(
+    root: &Path,
+    draft_id: &str,
+    source: &Path,
+) -> Result<EditorDraft> {
+    if draft_id.trim().is_empty() {
+        bail!("Choose a draft to restore");
+    }
+    if !source.is_file() {
+        bail!("the trashed draft for {draft_id} is missing");
+    }
+    let draft: EditorDraft = storage::read_json(source)
+        .with_context(|| format!("Failed to read trashed draft {draft_id}"))?;
+    if draft.draft_id != draft_id {
+        bail!("the trashed draft does not match the id {draft_id}");
+    }
+    let destination = draft_path(root, draft_id);
+    if destination.exists() {
+        bail!("a draft with the id {draft_id} already exists");
+    }
+    move_file(source, &destination)?;
+    Ok(draft)
+}
+
+/// Moves one standalone draft to durable trash. Kept for callers that only need removal.
+pub fn remove_draft(root: &Path, draft_id: &str) {
+    let _ = trash_draft(root, draft_id);
+}
+
+/// Moves every standalone draft that references a deleted recording into durable trash.
 pub fn remove_drafts_for_clip(root: &Path, clip_id: &str) {
     for draft in list_drafts(root) {
         if draft.clip_id == clip_id {
-            remove_draft(root, &draft.draft_id);
+            let _ = trash_draft(root, &draft.draft_id);
         }
     }
 }
@@ -736,9 +928,58 @@ mod tests {
         assert_eq!(list_drafts(&root)[0].draft_id, "draft-ace-2");
 
         remove_draft(&root, "draft-ace-2");
-        assert_eq!(list_drafts(&root), vec![draft]);
+        assert_eq!(list_drafts(&root), vec![draft.clone()]);
+        let restored = restore_draft(&root, "draft-ace-2").expect("restore removed draft");
+        assert_eq!(restored, second);
+        assert_eq!(list_drafts(&root)[0].draft_id, "draft-ace-2");
+
         remove_drafts_for_clip(&root, "clip-ace");
         assert!(list_drafts(&root).is_empty());
+        let restored = restore_draft(&root, "draft-ace").expect("restore clip draft");
+        assert_eq!(restored, draft);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn standalone_draft_delete_is_recoverable_and_purge_is_permanent() {
+        let root = std::env::temp_dir()
+            .join(format!("laqtah-draft-trash-{}", laqtah_storage::storage::new_clip_id()));
+        let video = root.join("Valorant").join("ace.mp4");
+        std::fs::create_dir_all(video.parent().unwrap()).unwrap();
+        std::fs::write(&video, b"video bytes").unwrap();
+        Catalog::default().save(&root).unwrap();
+
+        let mut edits = initial_for("clip-ace", 10.0, &[1]);
+        edits.trim_end = 6.0;
+        let draft = EditorDraft {
+            draft_id: "draft-ace".into(),
+            clip_id: "clip-ace".into(),
+            created_at_unix: 100,
+            updated_at_unix: 120,
+            edits,
+        };
+        save_draft(&root, &draft).unwrap();
+
+        assert_eq!(trash_draft(&root, &draft.draft_id).unwrap(), draft);
+        assert!(!draft_path(&root, &draft.draft_id).exists());
+        assert!(list_drafts(&root).is_empty());
+        let manifests: Vec<PathBuf> = std::fs::read_dir(drafts_trash_dir(&root))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path().join("manifest.json"))
+            .collect();
+        assert_eq!(manifests.len(), 1);
+        assert!(manifests[0].is_file(), "the trash entry has a JSON manifest");
+
+        assert_eq!(restore_draft(&root, &draft.draft_id).unwrap(), draft);
+        assert_eq!(list_drafts(&root), vec![draft.clone()]);
+        assert!(restore_draft(&root, &draft.draft_id).is_err());
+
+        trash_draft(&root, &draft.draft_id).unwrap();
+        purge_draft(&root, &draft.draft_id).unwrap();
+        assert!(restore_draft(&root, &draft.draft_id).is_err());
+        let missing = trash_draft(&root, "draft-missing").expect_err("unknown draft");
+        assert!(format!("{missing:#}").contains("draft-missing"));
         let _ = std::fs::remove_dir_all(root);
     }
 }

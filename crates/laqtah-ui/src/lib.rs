@@ -1064,6 +1064,7 @@ fn library() -> state::LibraryInfo {
         used_bytes: Some(9_800_000_000),
         free_bytes: Some(214_000_000_000),
         limit_bytes: Some(0),
+        trash_retention_days: laqtah_contract::DEFAULT_TRASH_RETENTION_DAYS,
     }
 }
 
@@ -1457,6 +1458,26 @@ mod tests {
         click(&mut rt, "option2");
         assert_eq!(actions.try_recv(), Ok(Action::SetStorageLimit(10)));
         assert_eq!(rt.state.library.unwrap().limit_bytes, Some(0));
+    }
+
+    #[test]
+    fn trash_retention_sits_alongside_storage_limit_and_sends_the_chosen_days() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Library;
+        let mut rt = Runtime::new(state, view::view, view::MIN_WINDOW, Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("storage-limit-trigger").is_some());
+        assert!(rt.find("trash-retention-trigger").is_some());
+        click(&mut rt, "trash-retention-trigger");
+        click(&mut rt, "option2");
+        assert_eq!(actions.try_recv(), Ok(Action::SetTrashRetentionDays(3)));
+        assert!(actions.try_recv().is_err(), "one choice sends one retention change");
+        assert_eq!(
+            rt.state.library.as_ref().unwrap().trash_retention_days,
+            7,
+            "the controller's library reply is the source of truth"
+        );
     }
 
     #[test]
@@ -1891,7 +1912,7 @@ mod tests {
     }
 
     #[test]
-    fn recording_settings_use_a_split_grouped_layout_without_a_mode_selector() {
+    fn recording_settings_use_a_split_grouped_layout_with_a_mode_selector() {
         let (mut state, _actions) = connected(CaptureStatus::Stopped);
         let sample = sample_settings();
         state.view = state::View::Settings;
@@ -1900,15 +1921,12 @@ mod tests {
         state.capabilities = sample.capabilities;
         let mut rt = Runtime::new(state, view::view, (1320.0, 900.0), Env::new(true, 1.0));
         rt.frame(0.0);
+        assert!(rt.find("settings-recording-mode").is_some());
         assert!(rt.find("settings-recording-capture").is_some());
         assert!(rt.find("settings-recording-replay").is_some());
         assert!(rt.find("settings-recording-encoding").is_some());
         assert!(rt.find("settings-recording-budget").is_some());
         assert!(rt.find("settings-recording-ring").is_some());
-        assert!(
-            rt.find("settings-recording-mode-trigger").is_none(),
-            "the recording mode selector is gone from the page"
-        );
         assert!(
             rt.find("settings-target-trigger").is_none(),
             "capture target stays in the Recording menu"
@@ -1928,11 +1946,11 @@ mod tests {
         state.capabilities = sample.capabilities;
         let mut rt = Runtime::new(state, view::view, view::MIN_WINDOW, Env::new(true, 1.0));
         rt.frame(0.0);
+        assert!(rt.find("settings-recording-mode").is_some());
         assert!(rt.find("settings-recording-capture").is_some());
         assert!(rt.find("settings-recording-replay").is_some());
         assert!(rt.find("settings-recording-encoding").is_some());
         assert!(rt.find("settings-recording-budget").is_some());
-        assert!(rt.find("settings-recording-mode-trigger").is_none());
         assert!(rt.find("settings-target-trigger").is_none());
         assert!(rt.find("settings-replay-storage-trigger").is_some());
         assert!(rt.find("settings-bitrate-trigger").is_some());
@@ -1940,7 +1958,7 @@ mod tests {
 
     #[test]
     fn recording_settings_replace_duplicate_active_rows_with_a_compact_status() {
-        let (mut state, _actions) = connected(CaptureStatus::Ready);
+        let (mut state, actions) = connected(CaptureStatus::Ready);
         let sample = sample_settings();
         state.view = state::View::Settings;
         state.settings_section = state::SettingsSection::Recording;
@@ -1958,6 +1976,9 @@ mod tests {
             "the compact header still explains why controls are locked"
         );
         assert!(rt.find("settings-recording-budget").is_some());
+        assert!(rt.find("settings-recording-mode").is_some());
+        pick_segment(&mut rt, "settings-recording-mode", 1, 2);
+        assert!(actions.try_recv().is_err(), "the mode selector is locked while recording");
     }
 
     #[test]
@@ -1972,12 +1993,149 @@ mod tests {
         state.capabilities = sample.capabilities;
         let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(rt.find("settings-recording-mode-trigger").is_none());
+        assert!(rt.find("settings-recording-mode").is_some());
         assert!(rt.find("settings-replay-storage-trigger").is_none());
         assert!(rt.find("settings-replay-trigger").is_none());
         assert!(rt.find("settings-recording-budget").is_none());
         assert!(rt.find("settings-session-disk").is_some());
         assert!(rt.find("bar-replay-trigger").is_none());
+    }
+
+    #[test]
+    fn recording_mode_selector_switches_between_replay_and_full_session() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        let sample = sample_settings();
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Recording;
+        state.defaults = sample.defaults;
+        state.capabilities = sample.capabilities;
+        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("settings-recording-mode").is_some());
+        assert!(rt.find("settings-recording-budget").is_some());
+        assert!(rt.find("settings-replay-storage-trigger").is_some());
+        assert!(rt.find("settings-session-disk").is_none());
+
+        // Picking the already selected mode does not send a duplicate change.
+        pick_segment(&mut rt, "settings-recording-mode", 0, 2);
+        assert!(actions.try_recv().is_err());
+
+        pick_segment(&mut rt, "settings-recording-mode", 1, 2);
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::CaptureMode(
+                laqtah_contract::CaptureMode::Session
+            )))
+        );
+        assert!(actions.try_recv().is_err(), "picking Full session sends exactly one change");
+
+        let mut defaults = rt.state.defaults.clone().unwrap();
+        defaults.capture.mode = laqtah_contract::CaptureMode::Session;
+        rt.state.apply(state::Update::Defaults(defaults));
+        rt.state.apply(state::Update::SettingsFinished { toast_until: None });
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-recording-mode").is_some());
+        assert!(rt.find("settings-replay-storage-trigger").is_none());
+        assert!(rt.find("settings-replay-trigger").is_none());
+        assert!(rt.find("settings-recording-budget").is_none());
+        assert!(rt.find("settings-session-disk").is_some());
+        assert!(rt.find("settings-recording-capture").is_some());
+        assert!(rt.find("settings-recording-encoding").is_some());
+        assert!(rt.find("bar-replay-trigger").is_none());
+        let texts: Vec<&str> =
+            rt.elements().iter().filter_map(|element| element.text.as_deref()).collect();
+        assert!(
+            texts.iter().filter(|text| **text == "Full session").count() >= 2,
+            "header subtitle and replay group label follow the mode"
+        );
+        assert!(texts.contains(&"Full session disk use"));
+
+        // The recording menu switches its primary action to Start session.
+        rt.state.view = state::View::Library;
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "bar-recording-menu");
+        let label = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("quick-start"))
+            .and_then(|element| element.label.or(element.text))
+            .unwrap_or_default();
+        assert_eq!(label, "Start session");
+        rt.state.recording_menu_open = false;
+        rt.state.view = state::View::Settings;
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+
+        pick_segment(&mut rt, "settings-recording-mode", 0, 2);
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::CaptureMode(
+                laqtah_contract::CaptureMode::Replay
+            )))
+        );
+        assert!(actions.try_recv().is_err(), "picking Replay buffer sends exactly one change");
+
+        let mut defaults = rt.state.defaults.clone().unwrap();
+        defaults.capture.mode = laqtah_contract::CaptureMode::Replay;
+        rt.state.apply(state::Update::Defaults(defaults));
+        rt.state.apply(state::Update::SettingsFinished { toast_until: None });
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-replay-storage-trigger").is_some());
+        assert!(rt.find("settings-recording-budget").is_some());
+        assert!(rt.find("settings-session-disk").is_none());
+        assert!(rt.find("bar-replay-trigger").is_some());
+    }
+
+    #[test]
+    fn recording_mode_selector_disables_unavailable_or_locked_choices() {
+        // Unsupported Full session stays visible but disabled with a clear hint.
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        let sample = sample_settings();
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Recording;
+        state.defaults = sample.defaults;
+        state.capabilities = sample.capabilities;
+        state.capabilities.as_mut().unwrap().supports_session_recording = false;
+        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("settings-recording-mode").is_some());
+        assert!(
+            rt.elements().iter().filter_map(|element| element.text.as_deref()).any(|text| {
+                text == "Full session recording is not available with this capture engine yet."
+            }),
+            "the hint explains why Full session is unavailable"
+        );
+        pick_segment(&mut rt, "settings-recording-mode", 1, 2);
+        assert!(actions.try_recv().is_err(), "unsupported Full session is disabled");
+
+        // Replay stays available from a session default even when Full session is unsupported.
+        rt.state.defaults.as_mut().unwrap().capture.mode = laqtah_contract::CaptureMode::Session;
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        pick_segment(&mut rt, "settings-recording-mode", 0, 2);
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::ChangeRecording(laqtah_contract::RecordingChange::CaptureMode(
+                laqtah_contract::CaptureMode::Replay
+            )))
+        );
+        assert!(actions.try_recv().is_err());
+
+        // A pending settings write locks the selector even while stopped.
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        let sample = sample_settings();
+        state.view = state::View::Settings;
+        state.settings_section = state::SettingsSection::Recording;
+        state.defaults = sample.defaults;
+        state.capabilities = sample.capabilities;
+        state.settings_saving = true;
+        let mut rt = Runtime::new(state, view::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        pick_segment(&mut rt, "settings-recording-mode", 1, 2);
+        assert!(actions.try_recv().is_err(), "saving settings locks the mode selector");
     }
 
     #[test]
@@ -3296,6 +3454,36 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_draft_moves_it_to_trash_and_undo_restores_it() {
+        let root = std::env::temp_dir()
+            .join(format!("laqtah-ui-draft-undo-{}", laqtah_storage::storage::new_clip_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = sample_library();
+        state.library.as_mut().unwrap().root = root.to_string_lossy().into_owned();
+        let draft = sample_drafts(&state.clips).into_iter().next().expect("sample draft");
+        laqtah_media::edits::save_draft(&root, &draft).unwrap();
+        state.drafts = vec![draft.clone()];
+        let mut rt = Runtime::new(state, view::view, (1180.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        click(&mut rt, &format!("draft-delete-{}", draft.draft_id));
+        click(&mut rt, &format!("draft-delete-confirm-{}", draft.draft_id));
+        assert!(rt.state.drafts.is_empty());
+        assert!(laqtah_media::edits::list_drafts(&root).is_empty());
+        assert!(
+            rt.state.notice.as_ref().is_some_and(|notice| notice.message.contains("deleted")),
+            "deleting a draft shows a notice"
+        );
+        assert!(rt.find("notice-undo").is_some(), "the draft notice offers undo");
+
+        click(&mut rt, "notice-undo");
+        assert_eq!(rt.state.drafts, vec![draft.clone()], "undo restores the draft card");
+        assert_eq!(laqtah_media::edits::list_drafts(&root), vec![draft]);
+        assert!(rt.state.notice.as_ref().is_some_and(|notice| notice.message.contains("restored")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn starting_viewer_playback_prepares_track_audio_once() {
         let (mut state, actions) = connected(CaptureStatus::Stopped);
         state.clips = sample_clips();
@@ -3442,7 +3630,21 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.view, state::View::Library);
         assert!(rt.state.clips.iter().all(|clip| clip.clip_id != "sample-0"));
-        assert!(rt.state.notice.as_ref().is_some_and(|notice| notice.message.contains("deleted")));
+        let notice = rt.state.notice.as_ref().expect("delete notice");
+        assert!(notice.message.contains("deleted"));
+        assert!(notice.actions.iter().any(
+            |action| matches!(action, state::NoticeAction::RestoreClip(id) if id == "sample-0")
+        ));
+        assert!(rt.find("notice-undo").is_some(), "the delete notice offers undo");
+        click(&mut rt, "notice-undo");
+        assert_eq!(actions.try_recv(), Ok(Action::RestoreClip("sample-0".into())));
+        assert!(rt.state.notice.is_none(), "sending undo clears the old notice");
+
+        assert!(rt.state.apply(state::Update::ClipRestored { clip: sample_clips()[0].clone() }));
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.clips.iter().any(|clip| clip.clip_id == "sample-0"));
+        assert!(rt.state.notice.as_ref().is_some_and(|notice| notice.message.contains("restored")));
     }
 
     #[test]
@@ -5803,6 +6005,103 @@ mod tests {
         click(&mut rt, "library-game-select-option-all");
         assert_eq!(rt.state.library_game_filter, state::GameFilter::All);
         assert_eq!(rt.state.visible_clips().count(), 3);
+    }
+
+    #[test]
+    fn clip_favorite_star_sends_set_favorite_without_opening_the_viewer() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.clips = sample_clips();
+        state.clips_loaded = true;
+        let mut rt = Runtime::new(state, view::view, (1180.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        click(&mut rt, "clip-favorite-sample-0");
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::SetFavorite { clip_id: "sample-0".into(), favorite: false })
+        );
+        assert!(actions.try_recv().is_err(), "one star press sends one favorite change");
+        assert_eq!(rt.state.view, state::View::Library, "the star must not open the viewer");
+        assert!(rt.state.selected_clip.is_none());
+
+        click(&mut rt, "clip-favorite-sample-1");
+        assert_eq!(
+            actions.try_recv(),
+            Ok(Action::SetFavorite { clip_id: "sample-1".into(), favorite: true })
+        );
+        assert_eq!(rt.state.view, state::View::Library);
+    }
+
+    #[test]
+    fn clip_favorite_star_follows_the_controller_clip_update() {
+        let mut rt =
+            Runtime::new(sample_library(), view::view, (1180.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let star = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("clip-favorite-sample-0"))
+                .expect("the favorite star is on the first card")
+        };
+        let before = star(&rt);
+        assert_eq!(before.role, "button");
+        assert_eq!(before.label.as_deref(), Some("Remove from favorites"));
+        assert_eq!(before.help.as_deref(), Some("Remove from favorites"));
+
+        let mut clips = rt.state.clips.clone();
+        clips[0].favorite = false;
+        rt.state.apply(state::Update::Clips(clips));
+        rt.invalidate();
+        rt.frame(0.0);
+        let after = star(&rt);
+        assert_eq!(after.label.as_deref(), Some("Add to favorites"));
+        assert_eq!(after.help.as_deref(), Some("Add to favorites"));
+        assert_ne!(
+            before.effective_fill, after.effective_fill,
+            "a favorite clip's star keeps its active fill"
+        );
+    }
+
+    #[test]
+    fn clip_favorite_star_is_disabled_offline() {
+        let (mut state, actions) = connected(CaptureStatus::Stopped);
+        state.clips = sample_clips();
+        state.clips_loaded = true;
+        state.apply(state::Update::Offline("Recorder unavailable".into()));
+        let mut rt = Runtime::new(state, view::view, (1180.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let star = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("clip-favorite-sample-0"))
+            .expect("the favorite star is on the first card");
+        assert!(star.disabled);
+        click(&mut rt, "clip-favorite-sample-0");
+        assert!(actions.try_recv().is_err(), "an offline star sends no action");
+        assert_eq!(rt.state.view, state::View::Library);
+    }
+
+    #[test]
+    fn draft_cards_have_no_favorite_star() {
+        let mut state = sample_library();
+        state.drafts = sample_drafts(&state.clips);
+        let mut rt = Runtime::new(state, view::view, (1180.0, 1200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let drafts: Vec<String> =
+            rt.state.drafts.iter().map(|draft| draft.draft_id.clone()).collect();
+        assert_eq!(drafts.len(), 2);
+        for draft_id in &drafts {
+            assert!(rt.find(&format!("draft-card-{draft_id}")).is_some());
+            assert!(rt.find(&format!("clip-favorite-{draft_id}")).is_none());
+        }
+        let stars = rt
+            .elements()
+            .into_iter()
+            .filter(|element| {
+                element.key.as_deref().is_some_and(|key| key.starts_with("clip-favorite-"))
+            })
+            .count();
+        assert_eq!(stars, rt.state.clips.len(), "only real clips get favorite stars");
     }
 
     #[test]

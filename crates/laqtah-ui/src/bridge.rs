@@ -80,13 +80,22 @@ pub enum Action {
     },
     SetLibrary(String),
     SetStorageLimit(u32),
+    /// Days trashed clips and drafts are kept before permanent deletion; zero keeps forever.
+    SetTrashRetentionDays(u32),
     /// Reads a clip's trim edits for the viewer without preparing editor media.
     LoadClipEdits(String),
     /// Opens a clip in the editor: the controller prepares its tracks and peaks.
     OpenClip(String),
     /// Prepares a clip's saved audio tracks for per-track viewer playback.
     PrepareViewerPlayback(String),
+    /// Stars or unstars a clip in the library.
+    SetFavorite {
+        clip_id: String,
+        favorite: bool,
+    },
     DeleteClip(String),
+    /// Restores a soft-deleted clip from durable trash.
+    RestoreClip(String),
     OpenFolder(std::path::PathBuf),
     /// Asks for a still of a clip, for the library's grid.
     Thumbnail(String),
@@ -303,6 +312,9 @@ fn worker(handle: AppHandle<State>, actions: Receiver<Action>) {
                     Action::SetStorageLimit(gigabytes) => {
                         write_setting(&handle, &mut link, Command::SetStorageLimit { gigabytes });
                     }
+                    Action::SetTrashRetentionDays(days) => {
+                        write_setting(&handle, &mut link, Command::SetTrashRetentionDays { days });
+                    }
                     Action::LoadClipEdits(clip_id) => {
                         match request(Command::ClipEdits { clip_id }) {
                             Ok(Reply::ClipEdits { clip_id, edits }) => {
@@ -324,6 +336,16 @@ fn worker(handle: AppHandle<State>, actions: Receiver<Action>) {
                     Action::PrepareEditorSource(clip_id) => {
                         prepare_editor_source(&handle, &mut link, clip_id)
                     }
+                    Action::SetFavorite { clip_id, favorite } => {
+                        match request(Command::SetFavorite { clip_id, favorite }) {
+                            Ok(Reply::Clips { clips }) => send(&handle, Update::Clips(clips)),
+                            Ok(_) => send(
+                                &handle,
+                                Update::Error("Could not update the clip's favorite state.".into()),
+                            ),
+                            Err(failure) => fail(&handle, &mut link, failure),
+                        }
+                    }
                     Action::DeleteClip(clip_id) => match request(Command::DeleteClip { clip_id }) {
                         Ok(Reply::Deleted { clip_id }) => {
                             send(&handle, Update::ClipDeleted { clip_id });
@@ -333,6 +355,19 @@ fn worker(handle: AppHandle<State>, actions: Receiver<Action>) {
                         Ok(_) => send(&handle, Update::Error("Could not delete the clip.".into())),
                         Err(failure) => fail(&handle, &mut link, failure),
                     },
+                    Action::RestoreClip(clip_id) => {
+                        match request(Command::RestoreClip { clip_id }) {
+                            Ok(Reply::Restored { clip }) => {
+                                clips(&handle, &mut link);
+                                send(&handle, Update::ClipRestored { clip });
+                                library(&handle, &mut link);
+                            }
+                            Ok(_) => {
+                                send(&handle, Update::Error("Could not restore the clip.".into()))
+                            }
+                            Err(failure) => fail(&handle, &mut link, failure),
+                        }
+                    }
                     Action::Thumbnail(clip_id) => thumbnail(&handle, &mut link, clip_id),
                     Action::Export(_)
                     | Action::ExportProject { .. }
@@ -446,10 +481,16 @@ fn clips(handle: &AppHandle<State>, link: &mut Link) {
 
 fn library(handle: &AppHandle<State>, link: &mut Link) {
     match request(Command::LibraryRoot) {
-        Ok(Reply::Library { root, used_bytes, free_bytes, limit_bytes }) => {
+        Ok(Reply::Library { root, used_bytes, free_bytes, limit_bytes, trash_retention_days }) => {
             send(
                 handle,
-                Update::Library(LibraryInfo { root, used_bytes, free_bytes, limit_bytes }),
+                Update::Library(LibraryInfo {
+                    root,
+                    used_bytes,
+                    free_bytes,
+                    limit_bytes,
+                    trash_retention_days,
+                }),
             );
         }
         Ok(_) => {}
@@ -639,10 +680,16 @@ fn write_setting(handle: &AppHandle<State>, link: &mut Link, command: Command) {
             send(handle, Update::Defaults(defaults));
             true
         }
-        Ok(Reply::Library { root, used_bytes, free_bytes, limit_bytes }) => {
+        Ok(Reply::Library { root, used_bytes, free_bytes, limit_bytes, trash_retention_days }) => {
             send(
                 handle,
-                Update::Library(LibraryInfo { root, used_bytes, free_bytes, limit_bytes }),
+                Update::Library(LibraryInfo {
+                    root,
+                    used_bytes,
+                    free_bytes,
+                    limit_bytes,
+                    trash_retention_days,
+                }),
             );
             if refresh_clips {
                 clips(handle, link);

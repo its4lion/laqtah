@@ -8,7 +8,12 @@
 use serde::{Deserialize, Serialize};
 
 /// Version of the wire contract.
-pub const CONTRACT_VERSION: u32 = 38;
+pub const CONTRACT_VERSION: u32 = 40;
+/// Days a trashed clip or draft is kept before automatic permanent deletion.
+pub const DEFAULT_TRASH_RETENTION_DAYS: u32 = 7;
+fn default_trash_retention_days() -> u32 {
+    DEFAULT_TRASH_RETENTION_DAYS
+}
 /// Maximum size of one JSON request or reply line on the private controller socket.
 pub const MAX_IPC_LINE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -2240,8 +2245,13 @@ pub enum Command {
     },
     /// The clips in the library.
     ListClips,
-    /// Delete a clip. This is an explicit action of the user.
+    /// Soft-delete a clip. This is an explicit action of the user and can be undone with
+    /// [`Command::RestoreClip`].
     DeleteClip {
+        clip_id: String,
+    },
+    /// Restore a soft-deleted clip with its edits, drafts, covers and favorite metadata.
+    RestoreClip {
         clip_id: String,
     },
     /// Read a clip's saved edit model without preparing tracks or waveforms.
@@ -2324,6 +2334,10 @@ pub enum Command {
     SetStorageLimit {
         gigabytes: u32,
     },
+    /// Days trashed clips and drafts are kept before permanent deletion. Zero disables purge.
+    SetTrashRetentionDays {
+        days: u32,
+    },
     Thumbnail {
         clip_id: String,
     },
@@ -2385,6 +2399,10 @@ pub enum Reply {
     Deleted {
         clip_id: String,
     },
+    /// A soft-deleted clip that was restored to the library.
+    Restored {
+        clip: ClipSummary,
+    },
     ClipEdits {
         clip_id: String,
         edits: EditModel,
@@ -2427,6 +2445,9 @@ pub enum Reply {
         /// The configured library limit. Zero means unlimited.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit_bytes: Option<u64>,
+        /// How many days trashed clips and drafts are kept. Zero keeps them indefinitely.
+        #[serde(default = "default_trash_retention_days")]
+        trash_retention_days: u32,
     },
     Thumbnail {
         clip_id: String,
