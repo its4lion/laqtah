@@ -2382,9 +2382,7 @@ fn draft_card(
         .key(format!("draft-picture-{id}"))
         .w_full()
         .aspect_ratio(16.0 / 9.0)
-        .radius(tok::radius::MD)
-        .clip_rounded(tok::radius::MD)
-        .border(1.0, t.card_border)
+        .clip_corners([tok::radius::LG, tok::radius::LG, 0.0, 0.0])
         .linear_gradient(std::f32::consts::PI, [(0.0, t.card), (1.0, t.bg)])
         .center()
         .child(
@@ -2403,17 +2401,34 @@ fn draft_card(
     let open = col()
         .key(format!("draft-open-{id}"))
         .w_full()
-        .gap(9.0)
+        .min_w(0.0)
+        .gap(0.0)
         .role("button")
         .label(format!("Open {title} in editor"))
         .focusable(true)
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut State| s.open_draft(open_id.clone()))
         .child(picture)
-        .child(text(title).font(type_::TITLE).color(t.text).truncate())
-        .child(text(details).font(CAPTION).color(t.text_secondary).truncate());
-    let mut footer =
-        row().key(format!("draft-footer-{id}")).w_full().min_h(26.0).center_y().gap(6.0);
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(3.0)
+                .px(11.0)
+                .pt(9.0)
+                .pb(4.0)
+                .child(text(title).font(type_::TITLE).color(t.text).truncate())
+                .child(text(details).font(CAPTION).color(t.text_secondary).truncate()),
+        );
+    let mut footer = row()
+        .key(format!("draft-footer-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .min_h(26.0)
+        .center_y()
+        .gap(6.0)
+        .px(11.0)
+        .pb(10.0);
     if s.draft_delete_confirm.as_deref() == Some(draft.draft_id.as_str()) {
         footer = footer
             .child(
@@ -2464,8 +2479,7 @@ fn draft_card(
         .key(format!("draft-card-{id}"))
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
-        .padding(10.0)
+        .gap(0.0)
         .radius(tok::radius::LG)
         .fill(t.card)
         .border(1.0, t.card_border)
@@ -2490,8 +2504,7 @@ fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary, reduced_m
         .key(format!("clip-picture-{id}"))
         .w_full()
         .aspect_ratio(16.0 / 9.0)
-        .radius(tok::radius::MD)
-        .clip_rounded(tok::radius::MD)
+        .clip_corners([tok::radius::LG, tok::radius::LG, 0.0, 0.0])
         .fill(t.bg);
     // A ready hover preview replaces the still for the one card under the pointer. A slow or
     // failed decode simply leaves the still in place, with no notice. Reduced motion keeps the
@@ -2513,7 +2526,7 @@ fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary, reduced_m
         picture = picture.child(
             Skeleton::new()
                 .size(0.0, 0.0)
-                .radius(tok::radius::MD)
+                .radius(0.0)
                 .build(kit)
                 .absolute(0.0, 0.0)
                 .w_full()
@@ -2553,6 +2566,29 @@ fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary, reduced_m
         .help(favorite_label)
         .pressed(favorite)
         .disabled(s.connection != Connection::Ready)
+        .skin_with(move |skin| {
+            let icon = if favorite { Color::srgba_u8(246, 196, 83, 255) } else { Color::WHITE };
+            let (fill, hover, pressed) = if favorite {
+                (
+                    Color::srgba_u8(58, 43, 16, 255).alpha(0.82),
+                    Color::srgba_u8(83, 62, 21, 255).alpha(0.9),
+                    Color::srgba_u8(104, 77, 25, 255).alpha(0.95),
+                )
+            } else {
+                (Color::BLACK.alpha(0.44), Color::BLACK.alpha(0.72), Color::BLACK.alpha(0.82))
+            };
+            skin.fill(fill)
+                .sheen(None)
+                .shadows(Vec::new())
+                .ring(Some((1.0, Color::WHITE.alpha(0.18))))
+                .hover(hover)
+                .pressed(pressed)
+                .ink(icon)
+                .icon(icon)
+                .icon_hover(Color::srgba_u8(252, 218, 130, 255))
+                .icon_pressed(icon)
+                .disabled_opacity(0.38)
+        })
         .on_press(move |s: &mut State| s.toggle_favorite(favorite_id.clone()))
         .build(kit)
         .key(format!("clip-favorite-{}", clip.clip_id));
@@ -2573,8 +2609,7 @@ fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary, reduced_m
         .role("button")
         .label(format!("Open {title}"))
         .focusable(true)
-        .gap(9.0)
-        .padding(10.0)
+        .gap(0.0)
         .radius(tok::radius::LG)
         .fill(t.card)
         .border(1.0, t.card_border)
@@ -2585,9 +2620,17 @@ fn clip_card(t: &tok::Theme, kit: &Kit, s: &State, clip: &ClipSummary, reduced_m
             move |s: &mut State, inside, _| s.hover_card(inside.then(|| hover_id.clone())),
         );
     }
-    card.child(picture)
-        .child(text(title).font(type_::TITLE).color(t.text).truncate())
-        .child(text(details).font(CAPTION).color(t.text_secondary).truncate())
+    card.child(picture).child(
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(3.0)
+            .px(11.0)
+            .pt(9.0)
+            .pb(11.0)
+            .child(text(title).font(type_::TITLE).color(t.text).truncate())
+            .child(text(details).font(CAPTION).color(t.text_secondary).truncate()),
+    )
 }
 
 // ------------------------------------------------------------------ editor

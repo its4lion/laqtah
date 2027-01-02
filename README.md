@@ -22,8 +22,9 @@ of the interface and are wired to it through the typed client.
   the save shortcut. Approve the key in the desktop dialog. Change replay
   length or quality while the recorder is stopped. Open
   **Recording** to check the replay buffer, save a replay, or switch between a game window and a display.
-- Library cards show cached thumbnails and recording details, with a favorite star on each
-  recording card that toggles the star without opening the viewer. Select a card to open the clip
+- Library cards use an image-first cinema layout on a uniform card surface: a flush 16:9
+  thumbnail with the favorite star and duration overlaid, then the title and game/details below.
+  The favorite star on each recording card toggles the star without opening the viewer. Select a card to open the clip
   viewer over the library, preview it, or save a simple trim. Deleting a clip moves its recording,
   catalog entry, favorite state, edits, covers and related drafts into `.laqtah/trash/`; the
   Library notice offers **Undo** to restore them together (using a unique restored filename if the
